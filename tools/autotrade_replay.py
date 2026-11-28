@@ -696,7 +696,7 @@ def summary(a: argparse.Namespace, rp: Replay, since: int, now: int) -> dict[str
         "per_day": round(len(trades) / max(1.0, (now - since) / core.DAY_MS), 2),
         "trades": [row(t) for t in sorted(trades, key=lambda x: x.entry_t)[-100:]],
         # Открытая позиция модели (не дошла до выхода к концу данных — это «сейчас»).
-        "active": [{**row(t), "to_tp_pct": round(t.side * (t.tp / t.exit_px - 1) * 100, 3) if t.exit_px else None}
+        "active": [{**row(t), "to_tp_pct": round(t.side * (t.tp / t.exit_px - 1) * 100, 3) if t.exit_px and t.tp > 0 else None}
                    for t in trades if t.open],
     }
 

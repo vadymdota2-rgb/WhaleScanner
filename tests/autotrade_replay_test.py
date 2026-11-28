@@ -708,6 +708,7 @@ class LeadersReplayTest(unittest.TestCase):
         r = self.go([*self.whales(), *self.history()], step_price(100_000, [(T + 60 * MIN, -0.2)]))
         [tr] = r["trades"]
         self.assertEqual(tr.why, "открыта")
+        self.assertIsNone(r["summary"]["active"][0]["to_tp_pct"], "тейка нет — и «до тейка» нет")
 
 
 if __name__ == "__main__":
