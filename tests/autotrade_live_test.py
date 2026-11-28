@@ -194,6 +194,11 @@ class Base(unittest.TestCase):
             patcher = mock.patch.object(lv, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
+        # Сценарии считают стоп 1,5 % (98 500 от 100 000); в коде — 3,5 %
+        # (правило владельца 28.11.2026) — test_default_stop_in_code.
+        patcher = mock.patch.object(lv.core, "STOP_PCT", 0.015)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.db = os.path.join(self.tmp.name, "hl.db")
@@ -1358,6 +1363,17 @@ class AgainstTest(Base):
     def setUp(self) -> None:
         super().setUp()
         self.ex.last["BTC-USDT-SWAP"] = 101_000.0   # +1 % к средней цене китов (100 000)
+
+    def test_default_stop_in_code(self) -> None:
+        """Так в коде: стоп 3,5 % от входа (правило владельца 28.11.2026,
+        вечер); сценарии тестов ставят 1,5 % сами."""
+        import ast
+        with open(lv.core.__file__, encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+        got = [ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
+               for x in n.targets if isinstance(x, ast.Name) and x.id == "STOP_PCT"]
+        self.assertEqual(got, [0.035])
+        self.assertAlmostEqual(lv.core.fixed_stop(100_000.0, 1, 0.035), 96_500.0)
 
     def test_default_rules_in_code(self) -> None:
         """Так в коде службы: по китам — AGAINST = False, CHASE = 0 (правило

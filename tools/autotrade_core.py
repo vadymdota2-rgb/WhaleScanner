@@ -58,10 +58,10 @@ def okx_candidate(coin: str) -> tuple[str, float]:
     return (OKX_ALIASES.get(base, base) if ":" in coin else base), 1.0
 
 
-# Стоп — 1,5 % от цены входа (по бэктесту с входом по рынку 27.11.2026: стоп
-# 1,5 % — итог на 17 $ лучше 3 % и просадка 38 $ против 52 $; было 3 %,
-# до того — за уровнем 4ч, не дальше 1,5 %; уровни убраны 27.11.2026).
-STOP_PCT = 0.015
+# Стоп — 3,5 % от цены входа (правило владельца 28.11.2026, вечер: по китам
+# со стопом 1,5 % честный бэктест дал −17,75 $ — стопы 39 % сделок; раньше
+# 1,5 %, до того 3 %, ещё раньше — за уровнем 4ч; уровни убраны 27.11.2026).
+STOP_PCT = 0.035
 
 
 # MA30 на 15-минутном графике (правило владельца 27.11.2026): средняя 30
@@ -114,12 +114,13 @@ class Rating:
         return {w for w in self.per if (r := self.rate(w)) is not None and r > PRIORITY_WINRATE}
 
 
-def fixed_stop(px: float, side: int, pct: float = STOP_PCT) -> float:
-    """Стоп входа: pct от цены входа px (лонг — ниже, шорт — выше); цена —
-    мусор — 0 (вызывающий такое не открывает)."""
+def fixed_stop(px: float, side: int, pct: float | None = None) -> float:
+    """Стоп входа: pct (по умолчанию STOP_PCT — на момент вызова) от цены
+    входа px (лонг — ниже, шорт — выше); цена — мусор — 0 (вызывающий такое
+    не открывает)."""
     if not math.isfinite(px) or px <= 0:
         return 0.0
-    return px * (1 - side * pct)
+    return px * (1 - side * (STOP_PCT if pct is None else pct))
 
 
 def safe_name(name: str) -> str:

@@ -100,6 +100,9 @@ class ReplayTest(unittest.TestCase):
             patcher = mock.patch.object(rp.lv, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(rp.core, "STOP_PCT", 0.015)   # сценарии — стоп 1,5 %; в коде 3,5 %
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.db = os.path.join(self.tmp.name, "hl.db")
