@@ -500,7 +500,8 @@ class Signals:
 
 BT_HOUR_UTC, BT_MINUTE = 3, 17
 # Бэктест — повтор по правилам живого бота (autotrade_replay.py): свечи OKX
-# (публичное API) только под сделки трейдеров.
+# (публичное API) только под сделки трейдеров; бумаги — как у счёта
+# (live/catalog.json), и сверка с настоящими сделками бота (live/trades.jsonl).
 BT_PAUSE_SEC = 0.11               # между запросами к OKX на все потоки (публичное API: до 20 в 2 с)
 BT_DAYS = 30                      # сколько последних дней повторять
 BT_MEM_MB = 1200                  # предел памяти самого бэктеста (RLIMIT_AS)
@@ -604,7 +605,7 @@ class Backtests:
         self.proc = subprocess.Popen(  # свой скрипт, аргументы списком — без оболочки
             [sys.executable, "-I", self.script, "--db", self.db, "--out", out, "--cache",
              os.path.join(self.dir, "cache"), "--pause", str(BT_PAUSE_SEC), "--max-mem-mb", str(BT_MEM_MB),
-             "--since-days", str(BT_DAYS), "--deposit", str(self.deposit())],
+             "--since-days", str(BT_DAYS), "--deposit", str(self.deposit()), "--live-dir", os.path.join(self.dir, "live")],
             stdout=self.log, stderr=subprocess.STDOUT, preexec_fn=lambda: os.nice(19))  # noqa: PLW1509 — однопоточная служба
         self.st.update(running=True, started=int(now), error="", progress="запуск")
         self._write()
@@ -904,7 +905,23 @@ class Trader:
                     if "_XPERP" in i:
                         xperp.setdefault(i.split("-", 1)[0], i)
                 self.xperp = xperp
+                self._save_catalog()
         return self.instr
+
+    def _save_catalog(self) -> None:
+        """Бумаги счёта — для бэктеста (autotrade_replay.account): на
+        европейском OKX — его бессрочные XPERP с параметрами контракта;
+        пусто — глобальный счёт (все USDT-SWAP). Не записать — не беда."""
+        keys = ("instId", "ctVal", "ctMult", "ctValCcy", "lotSz", "minSz", "tickSz")
+        cat = {"at": self.clock(), "base": self.okx.base,
+               "xperp": {b: {k: self.instr[i].get(k) for k in keys} for b, i in self.xperp.items()}}
+        tmp = os.path.join(self.dir, "catalog.json.tmp")
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(cat, f, ensure_ascii=False)
+            os.replace(tmp, os.path.join(self.dir, "catalog.json"))
+        except OSError:
+            pass
 
     def inst_for(self, base: str) -> str:
         """Контракт для бумаги: европейский бессрочный (XPERP), если есть, иначе USDT-SWAP."""

@@ -784,6 +784,11 @@ class EeaTest(Base):
             self.assertEqual((m["instId"], m["sz"], m["posSide"]), (self.X, str(int(50_000 / ct_usd)), "long"), ccy)
             self.assertAlmostEqual(self.open()["notional"], 50_000, delta=1)
             self.assertFalse(any(c[2].get("instId") == "BTC-USDT-SWAP" for c in self.ex.calls if c[1] == "/api/v5/trade/order"))
+            # Бумаги счёта — для бэктеста (те же контракты XPERP).
+            with open(os.path.join(tr.dir, "catalog.json"), encoding="utf-8") as f:
+                cat = json.load(f)
+            self.assertEqual(cat["xperp"], {"BTC": {"instId": self.X, "ctVal": ct_val, "ctMult": "1", "ctValCcy": ccy,
+                                                    "lotSz": "1", "minSz": "1", "tickSz": "0.1"}}, ccy)
 
     def test_xperp_close_recorded_from_futures_history(self) -> None:
         self.xperp()
@@ -800,6 +805,12 @@ class EeaTest(Base):
     def test_global_account_without_xperp_keeps_usdt_swap(self) -> None:
         tr = self.go()
         self.assertEqual(tr.inst_for("BTC"), "BTC-USDT-SWAP")
+        with open(os.path.join(tr.dir, "catalog.json"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["xperp"], {}, "глобальный счёт — бэктест берёт все USDT-SWAP")
+        os.chmod(tr.dir, 0o500)   # каталог не записать — торговля идёт дальше
+        self.addCleanup(os.chmod, tr.dir, 0o700)
+        tr.instr = {}
+        self.assertIn("BTC-USDT-SWAP", tr.instruments())
 
 
 class RejectTest(Base):
@@ -2005,6 +2016,7 @@ class BacktestServiceTest(unittest.TestCase):
         b.tick(True)
         args = b.proc.args
         self.assertEqual((args[args.index("--since-days") + 1], args[args.index("--deposit") + 1]), ("30", "124.83"))
+        self.assertEqual(args[args.index("--live-dir") + 1], os.path.join(self.dir, "live"), "бумаги счёта и сверка")
         self.assertNotIn("--variants", args, "вариантов нет — один расчёт по текущим правилам")
         for _ in range(100):
             b.tick(True)

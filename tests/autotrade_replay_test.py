@@ -5,9 +5,12 @@
 повтор торгует по тем же правилам, что живой бот: отбор на сутки без
 будущего, ожидание цены 2 часа за всеми трейдерами, вход не хуже 0,2 % от
 его входа, размер по его плечу (ликвидация как у него), доливки и частичные
-закрытия, выход целиком (закрыл, развернул, 90 %), наша ликвидация; ход — в
-progress.json; итог — summary.json для вкладки; второй прогон — из кеша,
-без сети; сбой сети и порча кеша не остаются навсегда.
+закрытия, выход целиком (закрыл, развернул, 90 %), наша ликвидация; и
+точность: касание границы внутри минутной свечи, ликвидация по
+маркировочной цене, фандинг по ставкам OKX, проскальзывание по размеру,
+бумаги счёта живого бота и сверка с его сделками; ход — в progress.json;
+итог — summary.json для вкладки; второй прогон — из кеша, без сети; сбой
+сети и порча кеша не остаются навсегда.
 """
 import argparse
 import json
@@ -37,10 +40,12 @@ INSTR = [{"instId": "BTC-USDT-SWAP", "ctVal": "0.01", "ctMult": "1", "ctValCcy":
 
 
 class FakeMarket:
-    """OKX: каталог и 3-минутные свечи по функции цены."""
+    """OKX: каталог, минутные свечи по функции цены (low — свой минимум свечи,
+    vol — оборот свечи в $), маркировочная цена (mark; None — как цена;
+    «нет» — пустой ответ) и ставки фандинга [(время, ставка)]."""
 
-    def __init__(self, price) -> None:
-        self.price = price
+    def __init__(self, price, low=None, vol: float = 1e12, mark=None, funding=()) -> None:
+        self.price, self.low, self.vol, self.mark, self.funding = price, low, vol, mark, list(funding)
         self.calls: list[dict] = []
 
     def __call__(self, body: dict):
@@ -48,6 +53,15 @@ class FakeMarket:
         if body["okx"] == "/api/v5/public/instruments":
             return INSTR
         p = body["params"]
+        if body["okx"] == "/api/v5/public/funding-rate-history":
+            after = int(p.get("after") or NOW)
+            rows = sorted(((t, x) for t, x in self.funding if t < after), reverse=True)[:int(p["limit"])]
+            return [{"instId": p["instId"], "fundingTime": str(t), "fundingRate": str(x), "realizedRate": str(x)}
+                    for t, x in rows]
+        mark = body["okx"] == "/api/v5/market/history-mark-price-candles"
+        if mark and self.mark == "нет":
+            return []
+        price = self.mark if mark and self.mark is not None else self.price
         coin = p["instId"].split("-")[0]
         end = int(p["after"])
         step = rp.BAR_MS
@@ -55,8 +69,9 @@ class FakeMarket:
         for t in range(end - 100 * step, end, step):
             if t >= NOW:
                 continue
-            o, c = self.price(coin, t), self.price(coin, t + step - 1)
-            rows.append([str(t), str(o), str(max(o, c)), str(min(o, c)), str(c), "1", "1", "1", "1"])
+            o, c = price(coin, t), price(coin, t + step - 1)
+            lo = min(o, c) if self.low is None or mark else min(o, c, self.low(coin, t))
+            rows.append([str(t), str(o), str(max(o, c)), str(lo), str(c), "1", "1", str(self.vol), "1"][:6 if mark else 9])
         return list(reversed(rows))
 
 
@@ -113,14 +128,15 @@ class ReplayBase(unittest.TestCase):
     def args(self, **kw) -> argparse.Namespace:
         a = rp.parser().parse_args(["--db", self.db, "--out", self.out, "--cache", self.cache, "--pause", "0",
                                     "--deposit", "20000", "--max-mem-mb", "0",
-                                    "--slippage", "0"])   # цена ровно на его цене; проскальзывание — где проверяется
+                                    # цена ровно на его цене; проскальзывание — где проверяется
+                                    "--slippage", "0", "--impact", "0"])
         for k, v in kw.items():
             setattr(a, k, v)
         return a
 
-    def go(self, rows: list[tuple], price, **kw) -> dict:
+    def go(self, rows: list[tuple], price, market: dict | None = None, **kw) -> dict:
         make_db(self.db, rows)
-        self.market = FakeMarket(price)
+        self.market = FakeMarket(price, **(market or {}))
         return rp.run(self.args(**kw), fetch=self.market, now_ms=NOW)
 
     def his(self, wallet: str, coin: str, ts: int, start: float, sz: float, side: str, px: float,
@@ -202,7 +218,7 @@ class InfraTest(ReplayBase):
     def test_corrupted_cache_is_cleaned(self) -> None:
         price = step_price(100_000, [])
         self.go(self.copy(), price)
-        path = os.path.join(self.cache, "replay_BTC-USDT-SWAP_3m.json")
+        path = os.path.join(self.cache, f"replay_BTC-USDT-SWAP_{rp.BAR}.json")
         with open(path, encoding="utf-8") as f:
             raw = json.load(f)
         for k in raw:
@@ -228,8 +244,11 @@ class InfraTest(ReplayBase):
         s = r["summary"]
         self.assertEqual(set(s), {"generated_at", "verdict", "criteria", "period", "sizing", "data", "full", "first", "last",
                                   "halves", "equity", "by_coin", "by_exit", "by_wallet", "leaders", "skips", "per_day",
-                                  "trades", "active"})
-        self.assertEqual(set(s["sizing"]), {"deposit", "deposit_end", "leverage", "max_margin_pct", "fee_taker_pct", "slippage_pct"})
+                                  "trades", "active", "funding", "venue"})
+        self.assertEqual(set(s["sizing"]), {"deposit", "deposit_end", "leverage", "max_margin_pct", "fee_taker_pct", "slippage_pct",
+                                            "impact_pct"})
+        self.assertEqual(s["venue"], {"name": "all", "coins": 4, "blocked": 0}, "без каталога бота — все USDT-SWAP")
+        self.assertIn("Минутные свечи OKX; бумаги — все USDT-SWAP OKX (4, исключено OKX — 0)", r["text"])
         self.assertEqual(set(s["trades"][0]), {"coin", "side", "entry", "exit", "px_in", "px_out", "usd", "pct", "why", "mae", "held_h"})
         self.assertEqual([w["key"] for w in s["by_wallet"]], ["0xt"])
         self.assertIn("копирование трейдеров", r["text"])
@@ -414,6 +433,182 @@ class CopyReplayTest(ReplayBase):
         self.assertAlmostEqual(tr.fees, 2 * 0.5 * 100_000 * 0.0005, msg="2 % долива — без сделки")
         self.assertEqual((flip.side, flip.why, flip.entry_t), (-1, "открыта", tr.exit_t),
                          "его разворот — новая позиция: после выхода — в шорт вместе с ним")
+
+
+class AccuracyTest(ReplayBase):
+    """Точность повтора: минутные свечи и касание границы внутри свечи,
+    ликвидация по маркировочной цене, фандинг, проскальзывание по размеру,
+    бумаги счёта живого бота и сверка с его сделками."""
+
+    def open_close(self, side: str = "B", out: int = 60) -> list[tuple]:
+        return [*self.picked(), self.his("0xt", "BTC", T, 0, 0.5, side, 100_000.0),
+                self.his("0xt", "BTC", T + out * MIN, 0.5 if side == "B" else -0.5, 0.5, "A" if side == "B" else "B",
+                         100_000.0)]
+
+    def test_minute_bars_step_follows_within_a_minute(self) -> None:
+        """Шаг повтора — минута: вход и выход — на свече сразу после его сделки (+5 с опроса)."""
+        self.assertEqual((rp.BAR_MS, rp.BAR), (60_000, "1m"))
+        r = self.go(self.open_close(), step_price(100_000, []))
+        [tr] = r["trades"]
+        self.assertEqual((tr.entry_t, tr.exit_t), (T + MIN, T + 61 * MIN))
+
+    def test_limit_touched_inside_a_candle_enters_at_the_limit(self) -> None:
+        """Открытие свечи хуже границы, но внутри свечи цена дошла до неё —
+        IOC с границей исполнился бы: вход по границе (100 200), не по открытию
+        и не позже; не дошла (минимум выше границы) — ждём."""
+        at = T + 7 * MIN
+        rows = self.open_close()
+        r = self.go(rows, lambda c, t: 100_400.0, market={"low": lambda c, t: 100_150.0 if t == at else 100_400.0})
+        [tr] = r["trades"]
+        self.assertEqual((tr.entry_t, tr.entry_px), (at, 100_200.0))
+        os.remove(self.db)
+        self.cache += "-2"   # другие свечи — свой кеш
+        r = self.go(rows, lambda c, t: 100_400.0, market={"low": lambda c, t: 100_201.0})
+        self.assertEqual((r["trades"], r["skips"]["whale_out"]), ([], 1), "граница не достигнута — входа нет")
+        self.assertEqual(rp.touch([0, 100.0, 100.5, 99.0, 100.0], -1, 100.6), None, "шорт: максимум ниже границы — нет")
+        self.assertEqual(rp.touch([0, 100.0, 100.7, 99.0, 100.0], -1, 100.6), 100.6)
+        self.assertEqual(rp.touch([0, 100.7, 100.8, 100.7, 100.7], -1, 100.6), 100.7, "открытие не хуже — по открытию")
+
+    def test_liquidation_by_mark_price_not_last_price(self) -> None:
+        """Цена сделок −11 % (ниже нашей ликвидации), маркировочная — нет:
+        позиция жива; маркировочная −11 % — ликвидация; маркировочных свечей
+        нет — по цене сделок."""
+        rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 1.0, "B", 100_000.0, acct=10_000.0),
+                self.his("0xt", "BTC", T + 60 * MIN, 1.0, 1.0, "A", 100_000.0)]
+        dip = step_price(100_000, [(T + 30 * MIN, -0.11), (T + 40 * MIN, 0.0)])
+        r = self.go(rows, dip, market={"mark": lambda c, t: 100_000.0})
+        self.assertEqual([t.why for t in r["trades"]], ["трейдер вышел"], "маркировочная цена не дошла")
+        for mark in (dip, "нет"):
+            os.remove(self.db)
+            r = self.go(rows, step_price(100_000, []) if mark is dip else dip, market={"mark": mark})
+            [tr] = r["trades"]
+            self.assertEqual((tr.why, tr.exit_t), ("ликвидация", T + 30 * MIN), mark)
+
+    def test_funding_by_okx_rates(self) -> None:
+        """Ставки фандинга OKX в часы позиции: лонг платит rate × номинал,
+        шорт получает; ставки до входа и после выхода — не наши; второй
+        прогон — из кеша ставок без сети."""
+        rates = [(T - 60 * MIN, 0.01), (T + 30 * MIN, 0.001), (T + 59 * MIN, 0.0005), (T + 120 * MIN, 0.01)]
+        price = step_price(100_000, [(T + 45 * MIN, 0.01)])
+        r = self.go(self.open_close(), price, market={"funding": rates})
+        [tr] = r["trades"]
+        want = 0.5 * 100_000 * 0.001 + 0.5 * 101_000 * 0.0005
+        self.assertAlmostEqual(tr.funding, want, places=6)
+        fees = 0.5 * (100_000 + 101_000) * 0.0005
+        self.assertAlmostEqual(tr.pnl, 0.5 * 1000 - fees - want, places=6)
+        self.assertEqual(r["summary"]["funding"], round(want, 2))
+        os.remove(self.db)
+        r = self.go(self.open_close("A"), price, market={"funding": rates}, offline=True)
+        self.assertEqual(len(self.market.calls), 0)
+        self.assertAlmostEqual(r["trades"][0].funding, -want, places=6, msg="шорт получает; ставки — из кеша")
+
+    def test_funding_cache_kept_only_after_whole_pass(self) -> None:
+        """Сбой на второй странице ставок — кеш не пишется (иначе старые ставки
+        пропали бы навсегда); 250 ставок — три страницы по 100."""
+        lim = rp.Limiter(0)
+        rates = [(T - i * 60 * MIN, 0.0001) for i in range(250)]
+        good = FakeMarket(lambda c, t: 1.0, funding=rates)
+        calls = {"n": 0}
+
+        def flaky(body):
+            calls["n"] += 1
+            return None if calls["n"] == 2 else good(body)
+        f = rp.Funding(self.cache, flaky, lim, False, T - 300 * 60 * MIN)
+        self.assertEqual(len(f.of("BTC-USDT-SWAP")), 100)
+        self.assertEqual((f.errors, os.path.exists(f._file("BTC-USDT-SWAP"))), (1, False))
+        f = rp.Funding(self.cache, good, lim, False, T - 300 * 60 * MIN)
+        self.assertEqual((len(f.of("BTC-USDT-SWAP")), f.requests), (250, 3))
+        self.assertEqual(len(rp.Funding(self.cache, good, lim, True, 0).of("BTC-USDT-SWAP")), 250, "из кеша")
+        self.assertEqual(f.between("BTC-USDT-SWAP", T - 2 * 60 * MIN, T), [(T - 2 * 60 * MIN, 0.0001), (T - 60 * MIN, 0.0001)])
+        for bad in ({"fundingTime": "x", "fundingRate": "1"}, {"fundingTime": "1", "fundingRate": "0.5"}, [1, 2],
+                    {"fundingTime": "1"}, {"fundingTime": "1", "fundingRate": "nan"}):
+            self.assertIsNone(rp.funding_row(bad), bad)
+        self.assertEqual(rp.funding_row({"fundingTime": "5", "fundingRate": "0.001", "realizedRate": ""}), (5, 0.001))
+
+    def test_slippage_grows_with_size_against_candle_turnover(self) -> None:
+        """Проскальзывание по размеру: оборот минуты равен нашему выходу —
+        выход хуже на --impact (0,5 %); оборот в 10 000 раз больше — на 0,5 % ×
+        √0,0001 = 0,005 %. Вход — не хуже границы IOC."""
+        for vol, k in ((49_000.0, 1.0), (500_000_000.0, 0.01)):
+            if os.path.exists(self.db):
+                os.remove(self.db)
+            self.cache += "-v"   # другой оборот — свой кеш свечей
+            r = self.go(self.open_close(), step_price(100_000, []), market={"vol": vol}, impact=0.5)
+            [tr] = r["trades"]
+            coins = tr.notional / tr.entry_px
+            self.assertAlmostEqual(tr.exit_px, 100_000.0 * (1 - 0.005 * min(1.0, (coins * 100_000 / vol) ** 0.5)), places=4)
+            self.assertAlmostEqual(100_000.0 - tr.exit_px, 500.0 * k, delta=2.0 * k)
+            self.assertLessEqual(tr.entry_px, 100_200.0)
+
+    def test_account_instruments_and_blocked(self) -> None:
+        """Каталог живого бота (европейский OKX): торгуются только его XPERP —
+        размер по его контракту ($100); бумаги без XPERP — нет; исключённая
+        OKX бумага — нет. Глобальный счёт (xperp пуст) — все USDT-SWAP."""
+        live = os.path.join(self.tmp.name, "live")
+        os.makedirs(live)
+        x = {"instId": "BTC-USD_UM_XPERP-310815", "ctVal": "100", "ctMult": "1", "ctValCcy": "USD", "lotSz": "1", "minSz": "1"}
+        with open(os.path.join(live, "catalog.json"), "w", encoding="utf-8") as f:
+            json.dump({"at": 1, "base": "https://eea.okx.com", "xperp": {"BTC": x, "bad": 5}}, f)
+        r = self.go(self.copy(), step_price(100_000, []), live_dir=live)
+        [tr] = r["trades"]
+        self.assertAlmostEqual(tr.notional, 50_000.0)
+        self.assertEqual(r["summary"]["venue"], {"name": "eea", "coins": 1, "blocked": 0})
+        self.assertIn("бумаги — как у счёта: европейский OKX, бессрочные XPERP (1", r["text"])
+        os.remove(self.db)
+        r = self.go(self.copy("ETH", 3000.0), lambda c, t: 3000.0, live_dir=live)
+        self.assertEqual((r["trades"], r["skips"]["no_inst"]), ([], 1), "у счёта нет ETH XPERP")
+        with open(os.path.join(live, "state.json"), "w", encoding="utf-8") as f:
+            json.dump({"blocked": {"BTC-USD_UM_XPERP-310815": {"permanent": True}, "ETH-USDT-SWAP": {"permanent": False}}}, f)
+        os.remove(self.db)
+        r = self.go(self.copy(), step_price(100_000, []), live_dir=live)
+        self.assertEqual((r["trades"], r["skips"]["blocked"], r["summary"]["venue"]["blocked"]), ([], 1, 1))
+        with open(os.path.join(live, "catalog.json"), "w", encoding="utf-8") as f:
+            json.dump({"at": 1, "xperp": {}}, f)
+        self.assertEqual(rp.account(live)[0::2], (None, "global"))
+        with open(os.path.join(live, "catalog.json"), "w", encoding="utf-8") as f:
+            f.write("{мусор")
+        self.assertEqual(rp.account(live), (None, {"BTC-USD_UM_XPERP-310815"}, "all"))
+        self.assertEqual(rp.account(""), (None, set(), "all"))
+
+    def test_reconcile_with_live_bot_trades(self) -> None:
+        """Сверка с настоящими сделками бота: пара — та же бумага, сторона и
+        трейдер, вход рядом; разницы цен — в % (плюс — бэктест лучше); сделка
+        только у бота и только у бэктеста (после первого входа бота) —
+        счётчиками; испорченные строки и сделки до периода — не в счёт."""
+        live = os.path.join(self.tmp.name, "live")
+        os.makedirs(live)
+        tr = {"coin": "BTC", "inst": "BTC-USD_UM_XPERP-310815", "side": 1, "opened": T + 30_000, "closed": T + 61 * MIN,
+              "px_in": 100_100.0, "px_out": 99_900.0, "pnl": -20.0, "notional": 10_000.0, "why": "трейдер вышел", "wallet": "0xt"}
+        late = T + 5 * 60 * MIN   # второй вход трейдера — рядом с ним только чужие сделки бота
+        lines = [json.dumps(tr), json.dumps({**tr, "coin": "SOL", "inst": "SOL-USDT-SWAP", "opened": late + MIN}),
+                 json.dumps({**tr, "opened": T + 3 * 60 * MIN}),               # дальше 2 часов от его входов
+                 json.dumps({**tr, "opened": T - 40 * DAY}), json.dumps({**tr, "wallet": "0xother", "opened": late + 30_000}),
+                 json.dumps({**tr, "side": -1, "opened": late}),
+                 "{мусор", json.dumps({**tr, "pnl": "1"}), json.dumps({**tr, "side": 2})]
+        with open(os.path.join(live, "trades.jsonl"), "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        rows = [*self.open_close(), self.his("0xt", "BTC", late, 0, 0.5, "B", 100_000.0),
+                self.his("0xt", "BTC", late + 60 * MIN, 0.5, 0.5, "A", 100_000.0)]
+        r = self.go(rows, step_price(100_000, []), live_dir=live)
+        c = r["summary"]["check"]
+        self.assertEqual((c["live"], c["matched"], c["live_only"], c["model_only"], c["from"]), (5, 1, 4, 1, T + 30_000),
+                         "другая бумага, сторона, трейдер, дальше 2 часов — не пара")
+        self.assertAlmostEqual(c["entry_delay_min"], 0.5, places=3)
+        self.assertAlmostEqual(c["entry_diff_pct"], 0.1 / 100.1 * 100, places=3)
+        self.assertAlmostEqual(c["exit_diff_pct"], 0.1 / 99.9 * 100, places=3)
+        model_pct = r["trades"][0].pnl / r["trades"][0].notional * 100
+        self.assertAlmostEqual(c["pct_diff"], round(model_pct + 0.2, 3), places=3)
+        self.assertEqual(c["same_exit"], 1)
+        first = c["rows"][0]
+        self.assertEqual((first["coin"], first["live_px_in"], first["model_px_in"], first["model_why"]),
+                         ("BTC", 100_100.0, 100_000.0, "трейдер вышел"))
+        self.assertNotIn("model_in", c["rows"][1], "только у бота — без бэктеста")
+        self.assertIn("Сверка с живым ботом", r["text"])
+        os.remove(os.path.join(live, "trades.jsonl"))
+        os.remove(self.db)
+        r = self.go(rows, step_price(100_000, []), live_dir=live)
+        self.assertEqual((r["summary"]["check"]["live"], r["summary"]["check"]["model_only"]), (0, 0))
+        self.assertIn("Сверка с живым ботом: его сделок за период нет", r["text"])
 
 
 if __name__ == "__main__":
