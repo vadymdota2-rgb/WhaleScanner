@@ -198,7 +198,7 @@ class Base(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         # Сценарии считают стоп и тейк по 1,5 % (98 500 и 101 500 от 100 000);
-        # в коде — 0,5 % от входа кита и 1 % (правило владельца 28.11.2026,
+        # в коде — 1 % от входа кита и 2 % (правило владельца 28.11.2026,
         # вечер) — DefaultsTest.
         patcher = mock.patch.object(lv.core, "STOP_PCT", 0.015)
         patcher.start()
@@ -1396,7 +1396,7 @@ class DefaultsTest(Base):
         names = ("CHASE", "TP", "SIGNAL_MS", "WINDOW_MS", "MIN_WHALE_USD", "MAX_OPEN", "COIN_PAUSE_MS")
         got = {x.id: ast.literal_eval(n.value) if isinstance(n.value, ast.Constant) else ast.unparse(n.value)
                for n in tree.body if isinstance(n, ast.Assign) for x in n.targets if isinstance(x, ast.Name) and x.id in names}
-        self.assertEqual(got, {"CHASE": 0.008, "TP": 0.01, "SIGNAL_MS": "10 * 60000", "WINDOW_MS": "2 * 3600000",
+        self.assertEqual(got, {"CHASE": 0.008, "TP": 0.02, "SIGNAL_MS": "10 * 60000", "WINDOW_MS": "2 * 3600000",
                                "MIN_WHALE_USD": 1000, "MAX_OPEN": 3, "COIN_PAUSE_MS": "3 * 3600000"})
         got_ma = [ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
                   for x in n.targets if isinstance(x, ast.Name) and x.id == "MA_REQUIRED"]
@@ -1415,7 +1415,7 @@ class DefaultsTest(Base):
             tree = ast.parse(f.read())
         got = {x.id: ast.unparse(n.value) for n in tree.body if isinstance(n, ast.Assign)
                for x in n.targets if isinstance(x, ast.Name) and x.id in ("STOP_PCT", "MA_BAR", "MA_BARS", "MA_BAR_MS")}
-        self.assertEqual(got, {"STOP_PCT": "0.005", "MA_BAR": "'3m'", "MA_BARS": "30", "MA_BAR_MS": "3 * 60000"})
+        self.assertEqual(got, {"STOP_PCT": "0.01", "MA_BAR": "'3m'", "MA_BARS": "30", "MA_BAR_MS": "3 * 60000"})
         self.assertAlmostEqual(lv.core.fixed_stop(100_000.0, 1, 0.005), 99_500.0)
 
 class OnePositionTest(Base):
@@ -1561,14 +1561,14 @@ class CandlesErrorTest(Base):
 
 class StrategyTest(Base):
     """Стратегия владельца 28.11.2026, вечер — со значениями из кода: один
-    кит, вход от его входа до +0,8 %, стоп 0,5 % от входа КИТА, тейк +1 % от
+    кит, вход от его входа до +0,8 %, стоп 1 % от входа КИТА, тейк +2 % от
     НАШЕГО входа, сигнал ждёт цену 10 минут."""
 
     CHASE = 0.008
 
     def setUp(self) -> None:
         super().setUp()
-        for obj, name, value in ((lv, "TP", 0.01), (lv.core, "STOP_PCT", 0.005)):
+        for obj, name, value in ((lv, "TP", 0.02), (lv.core, "STOP_PCT", 0.01)):
             patcher = mock.patch.object(obj, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -1585,8 +1585,8 @@ class StrategyTest(Base):
         self.assertEqual((m["side"], m["ordType"], m["px"]), ("buy", "ioc", "100800"), "граница IOC — вход кита +0,8 %")
         op = self.state()["open"]
         self.assertEqual(op["px"], 100_400.0)
-        self.assertAlmostEqual(op["stop"], 99_500.0, msg="стоп — 0,5 % от входа кита, не от нашего")
-        self.assertAlmostEqual(op["tp"], 101_404.0, msg="тейк — +1 % от нашего входа")
+        self.assertAlmostEqual(op["stop"], 99_000.0, msg="стоп — 1 % от входа кита, не от нашего")
+        self.assertAlmostEqual(op["tp"], 102_408.0, msg="тейк — +2 % от нашего входа")
 
     def test_short_mirror(self) -> None:
         self.ex.last["BTC-USDT-SWAP"] = 99_700.0
@@ -1596,8 +1596,8 @@ class StrategyTest(Base):
         [m] = self.market_orders()
         self.assertEqual((m["side"], m["px"]), ("sell", "99200"))
         op = self.state()["open"]
-        self.assertAlmostEqual(op["stop"], 100_500.0)
-        self.assertAlmostEqual(op["tp"], 98_703.0)
+        self.assertAlmostEqual(op["stop"], 101_000.0)
+        self.assertAlmostEqual(op["tp"], 97_706.0)
 
     def test_outside_band_waits_then_enters(self) -> None:
         """Цена хуже входа кита (он в минусе) — ждём; дальше +0,8 % — ждём; в

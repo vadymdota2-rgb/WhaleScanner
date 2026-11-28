@@ -104,7 +104,7 @@ cp -r ~/WalletTracker/tests "$T/wt/"
 (cd "$T/ws/tools" && python3 - <<'EOF'
 import autotrade_live as lv
 want = {"MIN_WHALE_USD": 1000, "MATCH_TOL": 0.10, "WINDOW_MS": 7_200_000, "SIGNAL_MS": 600_000, "FRESH_MS": 600_000,
-        "CHASE": 0.008, "MA_REQUIRED": True, "MARGIN_FRAC": 0.05, "LEVERAGE": 10, "TP": 0.01, "COIN_PAUSE_MS": 10_800_000,
+        "CHASE": 0.008, "MA_REQUIRED": True, "MARGIN_FRAC": 0.05, "LEVERAGE": 10, "TP": 0.02, "COIN_PAUSE_MS": 10_800_000,
         "MAX_OPEN": 3, "ENTRY_WAIT_MS": 60_000, "LOSS_STREAK": 2, "LOSS_PAUSE_MS": 7_200_000}
 assert not hasattr(lv, "AVG_LOSS"), "усреднения быть не должно"
 for gone in ("AGAINST", "LOCK_PCT", "STALL_MS", "MIN_WHALES"):
@@ -113,8 +113,8 @@ assert not hasattr(lv.core, "level_ok") and not hasattr(lv.Okx, "range_levels"),
 bad = {k: (getattr(lv, k), v) for k, v in want.items() if getattr(lv, k) != v}
 c = lv.core
 rest = (c.STOP_PCT, c.MA_BARS, c.MA_BAR_MS, c.RATING_MIN_TRADES, c.PRIORITY_WINRATE)
-if rest != (0.005, 30, 180_000, 5, 0.75) or c.MA_BAR != "3m":
-    bad["стоп, MA30, рейтинг"] = (rest, c.MA_BAR, (0.005, 30, 180_000, 5, 0.75), "3m")
+if rest != (0.01, 30, 180_000, 5, 0.75) or c.MA_BAR != "3m":
+    bad["стоп, MA30, рейтинг"] = (rest, c.MA_BAR, (0.01, 30, 180_000, 5, 0.75), "3m")
 print("правила — как у владельца" if not bad else f"РАСХОЖДЕНИЕ: {bad}")
 EOF
 )
@@ -128,7 +128,7 @@ EOF
 его входа), по цене последней сделки, сигнал ждёт её 10 минут, вход по
 рынку ордером IOC с границей «вход кита ± 0,8 %»; MA30 3-минутного графика —
 главное условие: пробита (лонг — цена выше, шорт — ниже), MA нет или цена
-на ней — не входим; стоп — 0,5 % от входа кита; тейк — +1 % от нашего
+на ней — не входим; стоп — 1 % от входа кита; тейк — +2 % от нашего
 входа; рейтинг китов по нашим сделкам: приоритетный кит (наш винрейт с
 ним от 75 %, от 5 сделок) — первым и даже со слабой стороны; маржа 5 % ×
 10×, кросс; до 3 своих позиций, на разных бумагах; в бумагу — раз в 3
