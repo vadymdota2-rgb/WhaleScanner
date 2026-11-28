@@ -1,4 +1,4 @@
-# Автокопирование китов — полная проверка модуля на сервере (для Claude на сервере)
+# Копирование трейдеров — полная проверка модуля на сервере (для Claude на сервере)
 
 Правило для этого сервера — **только чтение**:
 - без sudo, без правок файлов бота и API, без перезапуска служб;
@@ -15,9 +15,9 @@
 закрытая вкладка владельца.
 
 Части модуля:
-- `~/WhaleScanner/tools/autotrade_replay.py` — бэктест-повтор по актуальным правилам
+- `~/WhaleScanner/tools/autotrade_replay.py` — бэктест-повтор копирования по правилам
   живого бота (его запускает служба ночью и по кнопке);
-- `~/WhaleScanner/tools/autotrade_core.py` — общее торговли и бэктеста (база только на чтение, окно китов);
+- `~/WhaleScanner/tools/autotrade_core.py` — общее торговли и бэктеста (база только на чтение, отбор трейдеров, размер по ликвидации);
 - `~/WhaleScanner/tools/autotrade_live.py` — служба `whale-autotrade`:
   реальная торговля на OKX и пересчёт бэктеста (ночью и по кнопке) — со
   своим пределом памяти, не в API;
@@ -40,8 +40,8 @@ export PYTHONDONTWRITEBYTECODE=1        # никакого __pycache__ в кат
 ## 1. Версии — дошёл ли автодеплой
 
 ```bash
-git -C ~/WhaleScanner log --oneline -1     # ожидается 9a802d5 («CI: тесты на 6 выживших мутаций…») или новее
-git -C ~/WalletTracker log --oneline -1    # ожидается 7ff2ed8 («пауза после 2 стопов во вкладке…») или новее
+git -C ~/WhaleScanner log --oneline -1     # ожидается «Автоторговля: ревизия — только копирование трейдеров…» или новее
+git -C ~/WalletTracker log --oneline -1    # ожидается «Автоторговля: вкладка — ревизия…» или новее
 systemctl show whale-autotrade -p ActiveEnterTimestamp   # служба перезапускается сама, когда меняется её код
 git -C ~/WhaleScanner log -1 --format=%ci -- tools/autotrade_live.py tools/autotrade_core.py tools/autotrade_replay.py
 git -C ~/WhaleScanner status --short | head; git -C ~/WalletTracker status --short | head   # изменённых файлов нет (?? — данные бота, это нормально)
@@ -83,10 +83,10 @@ cp ~/WhaleScanner/tests/autotrade_live_test.py ~/WhaleScanner/tests/autotrade_li
    ~/WhaleScanner/tests/autotrade_core_test.py "$T/ws/tests/"
 cp -r ~/WhaleScanner/deploy "$T/ws/"
 (cd "$T/ws" && python3 tests/autotrade_live_test.py)                  # «… проверок на поддельной OKX — без сети, ключей и денег»
-(cd "$T/ws" && python3 tests/autotrade_live_security_test.py)         # «12 атак и порч — закрыты»
+(cd "$T/ws" && python3 tests/autotrade_live_security_test.py)         # «11 атак и порч — закрыты»
 (cd "$T/ws" && nice -n 19 python3 tests/autotrade_live_props_test.py) # «1500 случаев свойств и 1500 — фаззинга»
 (cd "$T/ws" && python3 tests/autotrade_replay_test.py)                # «… проверок повтора по правилам живого бота — без сети»
-(cd "$T/ws" && nice -n 19 python3 tests/autotrade_core_test.py)       # 300 000 сделок китов — секунды, пик < 400 МБ
+(cd "$T/ws" && nice -n 19 python3 tests/autotrade_core_test.py)       # 300 000 сделок — меньше 2 минут, пик < 400 МБ
 ```
 
 Модуль API (без сети, без настоящих баз и ключей — всё подменено в тесте):
@@ -103,21 +103,16 @@ cp -r ~/WalletTracker/tests "$T/wt/"
 ```bash
 (cd "$T/ws/tools" && python3 - <<'EOF'
 import autotrade_live as lv
-want = {"MIN_WHALE_USD": 1000, "MATCH_TOL": 0.10, "WINDOW_MS": 7_200_000, "SIGNAL_MS": 600_000, "FRESH_MS": 600_000,
-        "CHASE": 0.008, "MA_REQUIRED": True, "MARGIN_FRAC": 0.05, "LEVERAGE": 10, "TP": 0.0, "COIN_PAUSE_MS": 10_800_000,
-        "MAX_OPEN": 1, "ENTRY_WAIT_MS": 60_000, "LOSS_STREAK": 2, "LOSS_PAUSE_MS": 7_200_000,
-        "LEADERS_ONLY": True, "FILTERS": False, "WHALE_EXIT": True, "MAX_SLIP": 0.005,
-        "COPY": True, "COPY_CHASE": 0.002, "COPY_WAIT_MS": 7_200_000, "COPY_MAX_MARGIN": 0.9, "COPY_MIN_STEP": 0.05, "COPY_POLL_SEC": 30}
-assert not hasattr(lv, "AVG_LOSS"), "усреднения быть не должно"
-for gone in ("AGAINST", "LOCK_PCT", "STALL_MS", "MIN_WHALES"):
-    assert not hasattr(lv, gone), f"{gone}: этого правила больше нет (стратегия 28.11.2026, вечер)"
-assert not hasattr(lv.core, "level_ok") and not hasattr(lv.Okx, "range_levels"), "уровней 4ч быть не должно"
+want = {"MATCH_TOL": 0.10, "FRESH_MS": 600_000, "COPY_WAIT_MS": 7_200_000, "MARGIN_FRAC": 0.05, "LEVERAGE": 10,
+        "MAX_OPEN": 1, "ENTRY_WAIT_MS": 60_000, "MAX_SLIP": 0.005, "COPY_CHASE": 0.002, "COPY_MAX_MARGIN": 0.9,
+        "COPY_MIN_STEP": 0.05, "COPY_POLL_SEC": 30}
+gone = [k for k in ("FILTERS", "LEADERS_ONLY", "WHALE_EXIT", "COPY", "TP", "CHASE", "MA_REQUIRED", "MIN_WHALE_USD",
+                    "COIN_PAUSE_MS", "LOSS_STREAK", "SIGNAL_MS", "WINDOW_MS") if hasattr(lv, k)]
+gone += [k for k in ("STOP_PCT", "Rating", "Window", "ma_ok", "fixed_stop", "MA_BARS", "margin_share") if hasattr(lv.core, k)]
+assert not gone, f"прежних стратегий в коде быть не должно: {gone}"
 bad = {k: (getattr(lv, k), v) for k, v in want.items() if getattr(lv, k) != v}
 c = lv.core
-rest = (c.STOP_PCT, c.MA_BARS, c.MA_BAR_MS, c.RATING_MIN_TRADES, c.PRIORITY_WINRATE)
-if rest != (0.0, 30, 180_000, 5, 0.75) or (c.MA_BAR, c.MA2_BAR, c.MA2_BAR_MS) != ("3m", "15m", 900_000):
-    bad["стоп, MA30, рейтинг"] = (rest, c.MA_BAR, c.MA2_BAR, (0.0, 30, 180_000, 5, 0.75), "3m", "15m")
-if c.COPY_MMR != 0.005 or hasattr(c, "margin_share") or c.COPY_CLOSE_PCT != 90:
+if c.COPY_MMR != 0.005 or c.COPY_CLOSE_PCT != 90:
     bad["размер копии — по ликвидации, закрыл 90 % — всё"] = (c.COPY_MMR, c.COPY_CLOSE_PCT, 0.005, 90)
 lead = (c.LEADER_DAYS, c.TRADER_MIN_TRADES, c.TRADER_MAX_TRADES, c.TRADER_WINRATE, c.TRADER_MAX_HOLD_MS)
 if lead != (30, 5, 200, 100, 86_400_000):
@@ -142,7 +137,8 @@ EOF
 закрываем всё по рынку; зеркало — по времени: раз в 30
 секунд его позиция прямо с Hyperliquid (только по трейдеру открытой
 копии) — сработал его тейк или стоп, закрыл, долил — мы так же сразу;
-своих тейка и стопа нет; кросс.
+своих тейка и стопа нет; кросс. Прежних стратегий (сильная сторона китов,
+MA30, свой тейк и стоп, рейтинг, паузы) в коде нет.
 Трейдеры дня — в state.json («leaders»: сколько и первые 30, с самой долгой
 позицией).
 
@@ -163,9 +159,10 @@ print("сигнал жизни:", round((now - st.get("heartbeat", 0)) / 1000), 
 print("ошибка:", st.get("error") or "нет")
 print("ключ OKX:", st.get("key_problem") or "в порядке")
 print("капитал:", st.get("equity"))
-print("пауза 2 стопа:", max(0, round((st.get("pause_until", 0) - now) / 60000)), "мин осталось; стопов подряд:", st.get("stops_row", 0))
-print("позиции бота:", [(o.get("inst"), "лонг" if o.get("side") == 1 else "шорт", o.get("px"), o.get("stop"), o.get("tp"),
-                        (o.get("exit") or {}).get("why")) for o in st.get("opens", [])])
+lead = st.get("leaders") or {}
+print("трейдеров на сутки:", lead.get("count"), "из", lead.get("wallets"))
+print("позиции бота:", [(o.get("inst"), "лонг" if o.get("side") == 1 else "шорт", o.get("px"), o.get("size"), o.get("wallet"),
+                        (o.get("copy") or {}).get("his_now"), (o.get("exit") or {}).get("why")) for o in st.get("opens", [])])
 print("ордер входа ждёт:", st.get("entering") or "нет")
 print("своя без записи:", st.get("own_unknown") or "нет")
 print("рынок закрыт ключу:", st.get("market_block") or "нет")
@@ -178,23 +175,23 @@ for h, b in (st.get("skips") or {}).items():
         for k, n in b.items():
             tot[k] = tot.get(k, 0) + n
 print("пропуски за сутки:", dict(sorted(tot.items(), key=lambda kv: -kv[1])))
-last_in = max((st.get("entered") or {}).items(), key=lambda kv: kv[1], default=None)
-print("последний вход:", last_in and (last_in[0], f"{round((now - last_in[1]) / 60000)} мин назад"))
 print("\n".join(st.get("events", [])[-25:]))
 PY
 D=~/WalletTracker/autotrade_data
-tail -n 15 "$D/live/trades.jsonl" 2>/dev/null   # закрытые сделки: why — тейк / замедление / стоп / закрыта
+tail -n 15 "$D/live/trades.jsonl" 2>/dev/null   # закрытые сделки: why — трейдер вышел / закрыта (руками, ликвидация)
 journalctl -u whale-autotrade --since "-6 hour" --no-pager | grep -v -iE 'key|secret|pass' \
   | grep -iE 'сбой|ошибк|не принят|отказ|traceback|error' | tail -n 20
 ```
 
-Пропуски по кодам (вкладка показывает их по-русски): `chase` — цена дальше
-+0,8 % от входа кита; `whale_loss` — цена хуже входа кита (он в минусе); `ma30` — MA30 не пробита (цена не по ту сторону, на ней, или MA нет); `bigger_against` —
-кит не на сильной стороне (объём китов за 2 часа); `whale_out` — лучший кит уже закрыл позицию; `coin_pause` — в бумагу входили < 3 ч назад;
-`own_open` — уже 3 позиции; `loss_pause` — 2 стопа подряд; `market` —
-ключу закрыт рынок; `candles` — свечи OKX не получены; `unverified`,
-`own_unknown`, `entering` — бот ждёт сверку счёта; `limit_miss` — цена
-ушла, IOC не исполнился; `stale` — китов уже меньше 2.
+Пропуски по кодам (вкладка показывает их по-русски): `chase` — цена хуже
+его входа больше чем на 0,2 % (сигнал ждёт до 2 часов); `whale_out` — трейдер
+уже закрыл, развернулся или закрыл 90 %; `own_open` — у бота уже позиция;
+`own_same` / `manual_same` — на бумаге своя / ваша позиция; `market` —
+ключу закрыт рынок; `blocked` — OKX не даёт торговать бумагой; `unverified`,
+`own_unknown`, `entering`, `unconfirmed` — бот ждёт сверку счёта;
+`limit_miss` — цена ушла, IOC не исполнился; `no_inst`, `other_asset`,
+`no_price`, `bad_params`, `min_size`, `tick`, `no_equity` — бумага или счёт
+не подходят.
 
 ## 5. Бэктест руками — не запускать
 
@@ -238,12 +235,14 @@ if "last" not in s:
 f, z = s["full"], s["sizing"]
 print("посчитан:", time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(s["generated_at"])))
 print("вердикт:", "правила окупаются" if s["verdict"] else "пока не окупаются")
-print("капитал:", z["deposit"], "→", z["deposit_end"], "$, маржа", z["margin_pct"], "% ×", z["leverage"])
+print("капитал:", z["deposit"], "→", z["deposit_end"], "$, плечо", z["leverage"], "×, маржа не больше", z["max_margin_pct"], "%")
 print("сигналы:", s["skips"], "| запросов к OKX:", s["data"]["requests"],
       "| сбоев:", s["data"]["errors"])
 print("весь период: сделок", f["trades"], "| винрейт", f["win_pct"], "% | итог", f["net"], "$ | PF", f["pf"],
       "| просадка", f["max_dd"], "$ | сделок в день", s["per_day"])
 print("последняя четверть:", s["last"])
+print("выходы:", [(g["key"], g["trades"], g["net"]) for g in s["by_exit"]])
+print("трейдеры:", [(g["key"][:10], g["trades"], g["net"]) for g in s["by_wallet"][:10]])
 print("открытая позиция модели:", s["active"] or "нет")
 EOF
 ```
@@ -294,17 +293,17 @@ rm -rf "$T"
 3. Тесты: торговля, атаки, свойства, повтор, общее и объём (время и пик
    памяти), модуль API — прошли ли.
 4. Правила в коде — «как у владельца» или расхождения.
-5. Служба торговли (шаг 4а): жива ли, ошибка, ключ OKX, капитал; позиции
-   бота (вход, стоп, тейк, выходит ли); пауза после 2 стопов; ордер входа,
-   который ждёт; когда был последний вход; пропуски за сутки по причинам —
+5. Служба торговли (шаг 4а): жива ли, ошибка, ключ OKX, капитал; сколько
+   трейдеров на сутки; позиции бота (вход, объём, трейдер, его позиция,
+   выходит ли); ордер входа, который ждёт; пропуски за сутки по причинам —
    **почему бот не входит** (главная причина и сколько раз); последние
    события журнала и закрытые сделки; сбои в журнале службы.
 6. Ночной пересчёт: включён ли модуль, когда был последний, идёт ли сейчас
    (память, приоритет), сбои из `last_run.log` и строки `[AUTO]`.
 7. Итог во вкладке: вердикт; капитал на начало и конец; общая статистика
    (сделок, винрейт, итог, PF, просадка, сделок в день); последняя четверть;
-   пропуски сигналов; выходы по причинам (тейк, замедление, стоп); открытая
-   позиция модели.
+   пропуски сигналов; выходы по причинам (трейдер вышел, ликвидация); итог
+   по трейдерам; открытая позиция модели.
 8. Вкладка закрыта (коды ответа без подписи); чужие запросы — есть или нет.
 9. Ключи — только у службы торговли (root 600), в коде их нет; у бэктеста —
    только публичное API OKX; в каталоге бота файлов бэктеста нет.

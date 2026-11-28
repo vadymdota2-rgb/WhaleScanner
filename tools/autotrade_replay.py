@@ -1,59 +1,32 @@
 #!/usr/bin/env python3
 # © 2026 Wallet Tracker. Все права защищены — см. LICENSE.
-"""Бэктест-повтор по актуальным правилам живого бота: история сделок китов из
-базы бота (только чтение) прогоняется через ТОТ ЖЕ код сигналов, что у
-службы торговли (autotrade_live.Signals), и через те же правила входа и
-выхода.
+"""Бэктест-повтор по правилам живого бота (autotrade_live.py): копирование
+трейдеров Hyperliquid по истории сделок из базы бота (только чтение).
 
-Копирование лучших китов (правило владельца 28.11.2026, ночь; lv.LEADERS_ONLY,
-lv.FILTERS = False, lv.WHALE_EXIT):
-- лучшие киты — на каждые сутки (UTC) по их закрытым сделкам за 30 дней ДО
-  начала суток (без взгляда в будущее, как живой бот): от 10 сделок, винрейт
-  от 90 %, итог в плюсе;
-- лучший кит открылся на 1000 $+ за 10 минут — вход на открытии следующей
-  свечи по рынку (± проскальзывание), без фильтров; кит уже закрылся — нет;
-- выход — на открытии свечи после первого закрытия позиции китом
-  (закрытие, разворот, ликвидация; + задержка опроса); своего тейка и стопа
-  нет (lv.TP = 0, core.STOP_PCT = 0).
-
-Прежние правила (lv.FILTERS — стратегия 28.11.2026, вечер, «1 кит, сильная
-сторона»):
-
-- сигнал — один кит (от 1000 $ за 10 минут), его вход — средняя цена его
-  сделок за эти 10 минут; сильная сторона — объём китов по бумаге за 2 часа:
-  входим только с китом сильной стороны, в его сторону;
-- цена входа — от входа кита до +0,8 % (lv.CHASE; не хуже его входа — кит
-  не в минусе); сигнал ждёт её 10 минут (lv.FRESH_MS);
-- MA30 3-минутного графика в момент входа — главное условие: пробита (лонг —
-  цена выше, шорт — ниже); MA нет или цена на ней — не входим;
-- рейтинг китов по сделкам повтора: приоритетный кит (наш винрейт от 75 %,
-  от 5 сделок) — первым и даже со слабой стороны;
-- стоп — 1 % от входа кита (core.STOP_PCT), тейк — +2 % от нашего входа
-  (lv.TP, лимитный); замедления нет;
-- в бумагу — не чаще раза в 3 часа; своих позиций — до lv.MAX_OPEN, на разных
-  бумагах; 2 стопа подряд — 2 часа без входов; маржа 5 % капитала × 10×,
-  объём — по контракту и шагу OKX (капитал — по сделкам, закрытым к моменту
-  входа).
+- трейдеры — на каждые сутки (UTC) по их сделкам за 30 дней ДО начала суток
+  (без взгляда в будущее, как живой бот): core.pick_traders;
+- новая позиция отобранного трейдера — ждущий сигнал с его точкой входа;
+  за всеми ждущими сразу, каждый до lv.COPY_WAIT_MS от его сделки (+ задержка
+  опроса): первая свеча, где цена открытия одного из них не хуже
+  lv.COPY_CHASE от входа его трейдера, — вход по ней (± проскальзывание, но не
+  хуже границы IOC), остальные сигналы снимаются; позиция одна;
+- плечо lv.LEVERAGE, размер — чтобы наша ликвидация совпала с его (истории его
+  цены ликвидации нет — по его фактическому плечу: позиция × цена / капитал
+  из сделки), не больше lv.COPY_MAX_MARGIN капитала в марже;
+- его следующие сделки по бумаге — на открытии свечи после каждой: долил —
+  доливаем до его нового плеча, закрыл часть — та же доля, закрыл 90 %
+  (core.COPY_CLOSE_PCT), всё или развернул — закрываем всё; цена дошла до
+  нашей ликвидации — позиция потеряна (как на бирже).
 
 Цены — 3-минутные свечи OKX (публичное API, без ключа; по 100 свечей за
-запрос) — те же, что у MA30 живого бота; только под кандидатов и сделки, с
-кешем блоками. Ход — в progress.json. Итог — summary.json и report.txt.
-
-Без взгляда назад: сигнал проверяется на открытии каждой свечи ПОСЛЕ сделки
-кита (+ задержка опроса). Открытие в полосе «вход кита … +0,8 %» — вход по
-нему (± проскальзывание, но не дальше границы IOC); открытие вне полосы, а
-внутри свечи цена до неё дошла — вход по краю полосы; порядок цен внутри
-этой свечи неизвестен — в ней только стоп (хуже для нас), тейк — со
-следующей. Внутри свечи при одновременном тейке и стопе — стоп (хуже);
-фандинг не учитывается. Решение — в среднем на ~1,5 минуты позже живого
-бота.
+запрос), с кешем блоками. Ход — в progress.json. Итог — summary.json и
+report.txt. Фандинг не учитывается.
 
     python3 tools/autotrade_replay.py --db ~/WhaleScanner/hyperliquid.db --since-days 30
 """
 from __future__ import annotations
 
 import argparse
-import heapq
 import json
 import math
 import os
@@ -66,15 +39,15 @@ from collections import defaultdict
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
-from decimal import ROUND_CEILING, ROUND_DOWN, ROUND_FLOOR, Decimal
+from datetime import datetime, timezone
+from decimal import ROUND_DOWN, Decimal
 from typing import Any
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import autotrade_core as core
 import autotrade_live as lv
 
-BAR_MS = 180_000                  # 3-минутные свечи OKX — те же, что у MA30 (core.MA_BAR)
+BAR_MS = 180_000                  # 3-минутные свечи OKX
 BAR = "3m"
 Fetch = Callable[[dict[str, Any]], object]
 
@@ -107,13 +80,13 @@ class Limiter:
 
 
 class Prices:
-    """5-минутные свечи OKX по блокам из 100 (один запрос на блок), кеш на
+    """3-минутные свечи OKX по блокам из 100 (один запрос на блок), кеш на
     диске по бумагам; без сети (--offline) — только кеш. В кеш навсегда —
     только ответ OKX за уже закончившийся блок: сбой сети или незаконченный
     блок — лишь на этот прогон (иначе пустой блок от сбоя остался бы навсегда).
 
-    С пулом (pool) — блок запрашивается вместе с соседними (предыдущий — для
-    MA30, два следующих — повтор идёт вперёд) параллельно; частота
+    С пулом (pool) — блок запрашивается вместе с двумя следующими (повтор
+    идёт вперёд) параллельно; частота
     — общий Limiter; сбой — до 3 попыток."""
 
     def __init__(self, cache: str, fetch: Fetch, pause: float, offline: bool, now_ms: int,
@@ -213,8 +186,8 @@ class Prices:
         if self.pool is None:
             return
         have = self.blocks.get(inst, {})
-        for nb in (b - 1, b + 1, b + 2):
-            if nb < 0 or nb * self.block_ms >= self.now_ms or nb in have or (inst, nb) in self.fresh \
+        for nb in (b + 1, b + 2):
+            if nb * self.block_ms >= self.now_ms or nb in have or (inst, nb) in self.fresh \
                     or (inst, nb) in self.pending:
                 continue
             self.requests += 1
@@ -276,15 +249,14 @@ class Trade:
     side: int
     entry_t: int
     exit_t: int
-    entry_px: float     # цена первого входа (с проскальзыванием)
-    tp: float           # тейк
+    entry_px: float     # цена входа (с проскальзыванием)
     exit_px: float      # цена выхода; открытая — цена на конец данных
-    notional: float     # $ по цене входа
+    notional: float     # $ — самая большая позиция за сделку
     pnl: float          # $ с комиссиями
-    why: str            # тейк / стоп / открыта
+    why: str            # трейдер вышел / ликвидация / открыта
     mae: float          # худший ход против нас внутри сделки, $
-    wallets: tuple[str, ...]        # киты сигнала — для рейтинга
-    fees: float                     # $ комиссий входа и выхода (уже в pnl)
+    wallet: str         # трейдер
+    fees: float         # $ комиссий входа, подстроек и выхода (уже в pnl)
 
     @property
     def open(self) -> bool:
@@ -292,10 +264,7 @@ class Trade:
 
 
 class Replay:
-    """Повтор: строки сделок открытия по времени → Signals живого бота →
-    правила входа; открытая позиция ведётся по свечам до выхода. Один
-    расчёт — по текущим правилам живого бота (правило владельца 27.11.2026:
-    вариантов нет, улучшаем один)."""
+    """Повтор копирования по сделкам базы — те же правила, что у живого бота."""
 
     def __init__(self, a: argparse.Namespace, prices: Prices, instr: dict[str, dict[str, Any]],
                  progress: Callable[[dict[str, Any]], None]) -> None:
@@ -303,209 +272,11 @@ class Replay:
         self.sig = lv.Signals(a.db, keep=True)   # одно соединение с базой на проход
         self.equity = float(a.deposit)
         self.trades: list[Trade] = []
-        self.entered: dict[str, int] = {}
-        self.busy: list[tuple[int, str]] = []          # свои позиции: (время выхода, бумага); открытая — 10^18
-        self.closing: list[tuple[int, int]] = []       # куча (время выхода, № сделки): ещё не в капитале и рейтинге
-        self.stops_row, self.pause_until = 0, 0         # стопы подряд и пауза входов (как живой бот)
-        self.free_at = 0   # копия: выход прошлой позиции — с него ждущие сигналы снова могут войти
-        # Сигналы ждут цену 15 минут (как живой бот): бумага и сторона → сигнал,
-        # его последняя причина пропуска и версия; куча — (время проверки, №,
-        # бумага и сторона, версия): проверка — на открытии каждой свечи.
-        self.watch: dict[tuple[str, int], dict[str, Any]] = {}
-        self.wheap: list[tuple[int, int, tuple[str, int], int]] = []
-        self.wseq = 0
+        self.free_at = 0   # выход прошлой позиции — с него ждущие сигналы снова могут войти
         self.skips: defaultdict[str, int] = defaultdict(int)
-        self.rating = core.Rating()   # наш винрейт с китами — по закрытым сделкам повтора
-        self.leaders: dict[str, list[float]] = {}   # лучшие киты на текущие сутки (как живой бот)
+        self.leaders: dict[str, list[float]] = {}   # трейдеры на текущие сутки (как живой бот)
         self.leaders_day = -1
-        self.leader_days: list[list[int]] = []      # [начало суток, сколько лучших] — для отчёта
-        self.priority: set[str] = set()   # приоритетные киты (наш винрейт от 75 %)
-
-    # правила входа — как Trader.try_enter, без биржи
-    def decide(self, s: dict[str, Any], now: int) -> str:
-        self.settle(now)
-        if lv.LEADERS_ONLY and s.get("wallet") not in self.leaders_at(now):
-            return "not_leader"
-        if now < self.pause_until:
-            return "loss_pause"
-        self.busy = [b for b in self.busy if b[0] > now]
-        if len(self.busy) >= lv.MAX_OPEN:
-            return "own_open"
-        if lv.FILTERS and now - self.entered.get(s["coin"], -10**15) < lv.COIN_PAUSE_MS:
-            return "coin_pause"
-        # Бумаги нет на OKX — сразу (живой бот проверяет это позже, итог тот же,
-        # а повтор не тратит запрос к базе на каждый такой сигнал).
-        base, scale = core.okx_candidate(s["coin"])
-        inst = f"{base}-USDT-SWAP"
-        ins = self.instr.get(inst)
-        if not ins:
-            return "no_inst"
-        if any(b[1] == inst for b in self.busy):
-            return "own_same"
-        usd, against, _count = self.sig.balance(s["coin"], s["side"], now)
-        prio = s.get("wallet") in self.priority   # приоритетный кит (наш винрейт от 75 %) — и со слабой стороны
-        if lv.FILTERS and against >= usd and not prio:
-            return "bigger_against"   # кит не на сильной стороне (объём китов за 2 часа)
-        if lv.WHALE_EXIT and s.get("wallet") and 0 < self.sig.whale_closed(s["wallet"], s["coin"], s["side"], s["ts"]) \
-                <= now - self.a.delay * 1000:
-            return "whale_out"   # кит уже закрыл эту позицию (живой бот узнал бы об этом к решению)
-        c = self.px.candle(inst, now)   # now — открытие свечи после сигнала: без взгляда назад
-        if c is None:
-            return "no_price"
-        o, h, lo = c[1], c[2], c[3]
-        if abs(o * scale / s["ref_px"] - 1) > lv.MATCH_TOL:
-            return "other_asset"
-        side = s["side"]   # вместе с китом
-        # Полоса входа: от входа кита до +CHASE (лонг — [вход, вход × 1,008],
-        # шорт — зеркально); исполнение — с проскальзыванием, но не дальше
-        # границы IOC.
-        slip = self.a.slippage / 100
-        ref = s["ref_px"] / scale
-        bound = ref * (1 + side * lv.CHASE)
-        gap = side * (o / ref - 1)
-        if not lv.FILTERS:
-            # Без фильтров — по рынку на открытии (IOC не дальше MAX_SLIP).
-            bound = o * (1 + side * lv.MAX_SLIP)
-            last, entry, touch = o, o * (1 + side * slip), False
-        elif -lv.PX_EPS <= gap <= lv.CHASE + lv.PX_EPS:
-            last, entry, touch = o, o * (1 + side * slip), False
-        elif gap < 0:
-            # Открылась хуже входа кита (он в минусе); внутри свечи цена дошла
-            # до его входа — вход по нему (как живой бот на опросе).
-            if side * ((h if side > 0 else lo) - ref) < 0:
-                return "whale_loss"
-            last, entry, touch = ref, ref * (1 + side * slip), True
-        else:
-            # Открылась дальше +CHASE; внутри свечи вернулась к границе — по ней.
-            if side * ((lo if side > 0 else h) - bound) > 0:
-                return "chase"
-            last, entry, touch = bound, bound, True
-        if side * (entry - bound) > 0:
-            entry = bound   # IOC: за границу проскальзывание не идёт
-        # MA30 3м — главное условие (как живой бот): MA30 пробита — лонг при
-        # цене выше, шорт — ниже; MA нет или цена на ней — не входим.
-        # И MA30 15м — в ту же сторону (тренд).
-        for bar_ms in (core.MA_BAR_MS, core.MA2_BAR_MS) if lv.FILTERS else ():
-            ma = core.ma_ok(self.ma30(inst, now, last, bar_ms), last, side)
-            if ma is False or (ma is None and lv.MA_REQUIRED):
-                return "ma30"
-        if self.equity <= 0:
-            return "no_equity"
-        sz = lv.contract_size(ins, self.equity * lv.MARGIN_FRAC * lv.LEVERAGE, last)  # как у живого бота
-        if sz <= 0:
-            return "min_size"
-        tick = lv.dec(ins.get("tickSz"))
-        if tick is None:
-            return "bad_params"
-        tp_try = lv.round_step(last * (1 + side * lv.TP), tick, ROUND_CEILING if side > 0 else ROUND_FLOOR)
-        if lv.TP > 0 and (tp_try <= 0 or not lv.TP * 0.999 <= side * (float(tp_try) / last - 1) <= lv.TP + lv.TP_SLACK):
-            return "tick"
-        self.open_trade(s, inst, ins, sz, entry, core.fixed_stop(ref, side), now, side, touch)
-        return ""
-
-    def open_trade(self, s: dict[str, Any], inst: str, ins: dict[str, Any], sz: Decimal, entry: float, stop: float,
-                   now: int, side: int, touch: bool) -> None:
-        """Сделка от входа до выхода по свечам: вход на открытии свечи now
-        (touch — внутри неё, по краю полосы; тогда в этой свече только стоп);
-        стоп — от входа кита (передан), тейк — от нашего входа."""
-        a = self.a
-        slip = a.slippage / 100
-        rnd = ROUND_CEILING if side > 0 else ROUND_FLOOR
-        start = now
-        tick = lv.dec(ins.get("tickSz")) or Decimal("0.0001")
-        qty = float(sz) * coin_per_contract(ins, entry)      # монет в позиции
-        avg_px = entry
-        fees = qty * entry * a.fee_taker / 100
-        tp = float(lv.round_step(avg_px * (1 + side * lv.TP), tick, rnd)) if lv.TP > 0 else 0.0
-        mae = 0.0
-        why, t_out, px_out = "открыта", self.px.now_ms, avg_px
-        # Кит закрыл позицию — выход на открытии свечи после этого (+ задержка
-        # опроса), как живой бот на сверке.
-        gone = self.sig.whale_closed(s["wallet"], s["coin"], side, s["ts"]) if lv.WHALE_EXIT and s.get("wallet") else 0
-        exit_at = -(-(gone + a.delay * 1000) // BAR_MS) * BAR_MS if gone else 10**18
-        for tf, o, h, lo, cl in self.px.candles(inst, start, self.px.now_ms):
-            t = int(tf)
-            end = t + BAR_MS
-            if t >= exit_at:
-                why, t_out, px_out = "кит вышел", t, o * (1 - side * slip)
-                mae = max(mae, qty * side * (avg_px - px_out))
-                fees += qty * px_out * a.fee_taker / 100
-                break
-            if touch and t == start:
-                # Вошли внутри этой свечи: что было до входа, а что после —
-                # неизвестно; хуже для нас — стоп, если свеча до него дошла.
-                worst = lo if side > 0 else h
-                if stop > 0 and side * (worst - stop) <= 0:
-                    why, t_out, px_out = "стоп", t, stop * (1 - side * slip)
-                    mae = max(mae, qty * side * (avg_px - px_out))
-                    fees += qty * px_out * a.fee_taker / 100
-                    break
-                mae = max(mae, qty * side * (avg_px - worst))
-                t_out, px_out = end, cl
-                continue
-            worst = lo if side > 0 else h
-            # Стоп входа (STOP_PCT от входа кита) — по рынку (бот видит на сверке; цена —
-            # стоп или хуже, если свеча открылась уже за ним). Раньше тейка в той
-            # же свече — хуже для нас.
-            if stop > 0 and side * (worst - stop) <= 0:
-                why, t_out = "стоп", t
-                px_out = (o if side * (o - stop) <= 0 else stop) * (1 - side * slip)
-                mae = max(mae, qty * side * (avg_px - px_out))
-                fees += qty * px_out * a.fee_taker / 100
-                break
-            mae = max(mae, qty * side * (avg_px - worst))
-            best = h if side > 0 else lo
-            if tp > 0 and side * (best - tp) >= 0:
-                why, t_out, px_out = "тейк", t, tp
-                fees += qty * tp * a.fee_maker / 100
-                break
-            t_out, px_out = end, cl
-        pnl = qty * side * (px_out - avg_px) - fees
-        self.entered[s["coin"]] = start
-        # Позиция занимает место до выхода; итог — в капитал и рейтинг только
-        # к моменту выхода (settle): позиций до трёх, закрываются не по порядку.
-        if why != "открыта":
-            heapq.heappush(self.closing, (t_out, len(self.trades)))
-        self.busy.append((t_out if why != "открыта" else 10**18, inst))
-        self.trades.append(Trade(s["coin"], side, start, t_out, entry, tp, px_out, qty * avg_px, pnl, why, mae,
-                                 tuple(sorted(w for w in s.get("wallets") or {} if isinstance(w, str))), fees))
-
-    def add_watch(self, s: dict[str, Any]) -> None:
-        """Сигнал — ждать цену 15 минут: первая проверка — открытие первой
-        свечи после сделки кита и задержки опроса; новый сигнал той же бумаги и
-        стороны заменяет прежний (его последняя причина — в счёт пропусков)."""
-        key = (s["coin"], s["side"])
-        old = self.watch.get(key)
-        if old is not None and old["s"]["ts"] > s["ts"]:
-            return
-        if old is not None and old["why"]:
-            self.skips[old["why"]] += 1
-        v = old["v"] + 1 if old is not None else 0
-        self.watch[key] = {"s": s, "why": "", "v": v}
-        t0 = s["ts"] + self.a.delay * 1000
-        self.wseq += 1
-        heapq.heappush(self.wheap, (-(-t0 // BAR_MS) * BAR_MS, self.wseq, key, v))
-
-    def check_watch(self, until: int) -> None:
-        """Проверки ждущих сигналов раньше until — по времени: вошли — снять;
-        нет — следующая свеча, пока сигнал свеж (lv.FRESH_MS от сделки кита)."""
-        while self.wheap and self.wheap[0][0] < until:
-            tt, _n, key, v = heapq.heappop(self.wheap)
-            w = self.watch.get(key)
-            if w is None or w["v"] != v:
-                continue
-            if tt - w["s"]["ts"] > lv.FRESH_MS:
-                self.skips[w["why"] or "no_price"] += 1
-                del self.watch[key]
-                continue
-            why = self.decide(w["s"], tt)
-            if not why:
-                self.skips["entered"] += 1
-                del self.watch[key]
-                continue
-            w["why"] = why
-            self.wseq += 1
-            heapq.heappush(self.wheap, (tt + BAR_MS, self.wseq, key, v))
+        self.leader_days: list[list[int]] = []      # [начало суток, сколько трейдеров] — для отчёта
 
     def leaders_at(self, now: int) -> dict[str, list[float]]:
         """Отобранные трейдеры на сутки момента now — по их сделкам за
@@ -518,10 +289,8 @@ class Replay:
             self.leader_days.append([start, len(self.leaders)])
         return self.leaders
 
-    # ── копирование трейдеров (lv.COPY) ──────────────────────────────────────
-    def run_copy(self, since: int, until: int) -> None:
-        """Копирование трейдеров по истории (как живой бот, lv.COPY): одна
-        позиция за раз; новая позиция отобранного трейдера — ждущий сигнал
+    def run(self, since: int, until: int) -> None:
+        """Копирование трейдеров по истории (как живой бот): одна позиция за раз; новая позиция отобранного трейдера — ждущий сигнал
         (copy_signal) с его точкой входа; за всеми ждущими сразу, каждый до
         lv.COPY_WAIT_MS от его сделки (+ задержка опроса): первая свеча, где
         цена одного из них не хуже lv.COPY_CHASE от его входа, — вход
@@ -541,7 +310,7 @@ class Replay:
             rows = con.execute(
                 "SELECT tid, wallet, coin, dir_code, ts, start_pos_nanos, sz, side, px, account_value_nanos "
                 "FROM hl_fills WHERE ts >= ? AND ts <= ? ORDER BY ts, tid", (since, until))
-            done, last_note = 0, 0.0
+            done, last_note, last_save = 0, 0.0, time.time()
             while batch := rows.fetchmany(5000):
                 for _tid, wallet, coin, code, ts, start, sz, side, px, acct in batch:
                     done += 1
@@ -574,6 +343,9 @@ class Replay:
                     last_note = time.time()
                     self.progress({"stage": "повтор", "done": done, "total": total, "trades": len(self.trades),
                                    "requests": self.requests()})
+                if time.time() - last_save > 60:   # кеш свечей — на диск раз в минуту (не каждые 2 с)
+                    last_save = time.time()
+                    self.px.save()
         finally:
             con.close()
             self.sig.close()
@@ -689,7 +461,7 @@ class Replay:
         cur["his_max"] = max(cur["his_max"], abs(after))
         out = after == 0 or (after > 0) != (cur["side"] > 0) or core.copy_closed(after, cur["his_max"])
         if out:
-            self.copy_close(cur, t, "кит вышел")
+            self.copy_close(cur, t, "трейдер вышел")
             return None
         c = self.px.candle(cur["inst"], t)
         if c is None:
@@ -745,94 +517,21 @@ class Replay:
             px = (c[1] if c is not None else cur["avg"]) * (1 - side * self.a.slippage / 100)
             cur["fees"] += cur["coins"] * px * self.a.fee_taker / 100
         pnl = cur["realized"] + cur["coins"] * side * (px - cur["avg"]) - cur["fees"]
-        self.trades.append(Trade(cur["coin"], side, cur["entry_t"], t, cur["entry_px"], 0.0, px, cur["notional"], pnl,
-                                 why, cur["mae"], (cur["wallet"],), cur["fees"]))
+        self.trades.append(Trade(cur["coin"], side, cur["entry_t"], t, cur["entry_px"], px, cur["notional"], pnl,
+                                 why, cur["mae"], cur["wallet"], cur["fees"]))
         if why != "открыта":
             self.equity += pnl
-            self.rating.add([cur["wallet"]], pnl > 0)
             self.free_at = t   # ждущие сигналы — с выхода
-
-    def ma30(self, inst: str, now: int, last: float, bar_ms: int = core.MA_BAR_MS) -> float:
-        """MA30 графика bar_ms (3 или 15 минут) на момент now — как у живого
-        бота: 29 закрытых свечей и идущая — по цене last. Закрытие свечи
-        графика — закрытие её последней 3-минутной (свой запрос 15м не нужен).
-        Свечи нет — 0 (MA нет)."""
-        cur = now // bar_ms * bar_ms
-        closes = []
-        for k in range(1, core.MA_BARS):
-            c = self.px.candle(inst, cur - k * bar_ms + bar_ms - BAR_MS)
-            if c is None:
-                return 0.0
-            closes.append(c[4])
-        return (sum(closes) + last) / core.MA_BARS
 
     def requests(self) -> int:
         return self.px.requests
-
-    def settle(self, now: int) -> None:
-        """Сделки, закрытые к моменту now: итог — в капитал (размер следующих
-        входов — от него), киты — в рейтинг (как у живого бота по
-        trades.jsonl). Позиций до трёх — закрываются не по порядку входа."""
-        while self.closing and self.closing[0][0] <= now:
-            _t, i = heapq.heappop(self.closing)
-            t = self.trades[i]
-            self.equity += t.pnl
-            self.rating.add(t.wallets, t.pnl > 0)
-            self.priority = self.rating.priority()
-            # Стопы подряд (по времени выхода) — пауза входов, как у живого бота.
-            if t.why == "стоп":
-                self.stops_row += 1
-                if self.stops_row >= lv.LOSS_STREAK:
-                    self.pause_until, self.stops_row = _t + lv.LOSS_PAUSE_MS, 0
-            elif t.why == "тейк":
-                self.stops_row = 0
-
-    def run(self, since: int, until: int) -> None:
-        """Один проход по сделкам открытия китов за период."""
-        sig = self.sig
-        con = core.open_ro(self.a.db)
-        try:
-            total = con.execute("SELECT COUNT(*) FROM hl_fills WHERE dir_code IN (1, 2) AND ts >= ? AND ts <= ?",
-                                (since, until)).fetchone()[0]
-            cur = con.execute(
-                "SELECT tid, wallet, coin, dir_code, ts, notional_nanos, ABS(CAST(sz AS REAL)) FROM hl_fills "
-                "WHERE dir_code IN (1, 2) AND ts >= ? AND ts <= ? ORDER BY ts, tid", (since, until))
-            done = 0
-            last_save = time.time()
-            last_note = 0.0
-            while rows := cur.fetchmany(5000):
-                for row in rows:
-                    done += 1
-                    # Проверки ждущих сигналов — до этой строки: окна китов знают
-                    # только прошлое (строки до момента проверки).
-                    self.check_watch(int(row[4]))
-                    self.settle(int(row[4]))
-                    for s in reversed(sig.feed([row])):  # как candidates: встречный «крупный» — первым
-                        self.add_watch(s)
-                sig.seen.clear()  # повтор идёт по строкам один раз — повторов нет, память не копим
-                if time.time() - last_note > 2:
-                    last_note = time.time()
-                    self.progress({"stage": "повтор", "done": done, "total": total, "trades": len(self.trades),
-                                   "requests": self.requests()})
-                    sig.sweep(int(rows[-1][4]))
-                if time.time() - last_save > 60:   # кеш свечей — на диск раз в минуту (не каждые 2 с)
-                    last_save = time.time()
-                    self.px.save()
-        finally:
-            con.close()
-            sig.close()
-        self.check_watch(10**17)   # ждущие сигналы — до конца их 10 минут
-        self.settle(10**17)   # закрытые к концу данных — в капитал (открытые — нет)
-        self.px.save()
-        self.progress({"stage": "готово", "done": total, "total": total, "trades": len(self.trades),
-                       "requests": self.requests()})
 
 
 # ── итоги ────────────────────────────────────────────────────────────────────
 
 def stats(trades: Sequence[Trade]) -> dict[str, Any]:
     """Итоги для вкладки: просадка — с провалами внутри сделок (позиция могла
-    уйти против нас глубоко, прежде чем дошла до тейка или выхода)."""
+    уйти против нас глубоко, прежде чем трейдер вышел)."""
     pnl = [t.pnl for t in trades]
     wins, losses = [x for x in pnl if x > 0], [x for x in pnl if x <= 0]
     eq = peak = dd = 0.0
@@ -861,21 +560,6 @@ def stats(trades: Sequence[Trade]) -> dict[str, Any]:
             "longest_h": round(max(((t.exit_t - t.entry_t) / core.HOUR_MS for t in trades), default=0.0), 1)}
 
 
-def us_open(ms: int) -> bool:
-    """Рынок США открыт (9:30–16:00 по Нью-Йорку, пн–пт; летнее время — со
-    второго воскресенья марта до первого воскресенья ноября)."""
-    t = datetime.fromtimestamp(ms / 1000, tz=timezone.utc)
-
-    def nth_sunday(month: int, n: int) -> datetime:
-        d = datetime(t.year, month, 1, tzinfo=timezone.utc)
-        d += timedelta(days=(6 - d.weekday()) % 7)
-        return d + timedelta(weeks=n - 1)
-
-    summer = nth_sunday(3, 2) + timedelta(hours=7) <= t < nth_sunday(11, 1) + timedelta(hours=6)
-    ny = t - timedelta(hours=4 if summer else 5)
-    return ny.weekday() < 5 and (9 * 60 + 30) <= ny.hour * 60 + ny.minute < 16 * 60
-
-
 def summary(a: argparse.Namespace, rp: Replay, since: int, now: int) -> dict[str, Any]:
     trades = rp.trades
     cut = since + (now - since) * 3 // 4
@@ -900,7 +584,7 @@ def summary(a: argparse.Namespace, rp: Replay, since: int, now: int) -> dict[str
 
     def row(t: Trade) -> dict[str, Any]:
         return {"coin": t.coin, "side": t.side, "entry": t.entry_t, "exit": t.exit_t,
-                "px_in": t.entry_px, "px_out": t.exit_px, "tp": t.tp, "usd": round(t.pnl, 2),
+                "px_in": t.entry_px, "px_out": t.exit_px, "usd": round(t.pnl, 2),
                 "pct": round(t.pnl / t.notional * 100, 3) if t.notional else 0.0, "why": t.why,
                 "mae": round(t.mae, 2),
                 "held_h": round((t.exit_t - t.entry_t) / core.HOUR_MS, 1)}
@@ -910,9 +594,8 @@ def summary(a: argparse.Namespace, rp: Replay, since: int, now: int) -> dict[str
         "verdict": verdict,
         "criteria": crit,
         "period": {"from": since, "to": now},
-        "sizing": {"deposit": a.deposit, "deposit_end": round(rp.equity, 2), "margin_pct": lv.MARGIN_FRAC * 100,
-                   "leverage": lv.LEVERAGE, "fee_taker_pct": a.fee_taker, "fee_maker_pct": a.fee_maker,
-                   "slippage_pct": a.slippage},
+        "sizing": {"deposit": a.deposit, "deposit_end": round(rp.equity, 2), "leverage": lv.LEVERAGE,
+                   "max_margin_pct": lv.COPY_MAX_MARGIN * 100, "fee_taker_pct": a.fee_taker, "slippage_pct": a.slippage},
         "data": {"signals": sum(rp.skips.values()), "requests": rp.requests(), "errors": rp.px.errors},
         "full": st_all, "first": stats(first), "last": st_last,
         # Итог первой и второй половины периода: плюс в обеих — не случайность
@@ -920,10 +603,9 @@ def summary(a: argparse.Namespace, rp: Replay, since: int, now: int) -> dict[str
         "halves": halves(trades, since, now),
         "equity": curve,
         "by_coin": group(lambda t: t.coin),
-        "by_session": group(lambda t: "open" if us_open(t.entry_t) else "closed"),
         "by_exit": group(lambda t: t.why),
-        # Наш итог по каждому киту сигнала — кто нам нужен (копирование лучших).
-        "by_wallet": group(lambda t: t.wallets[0] if t.wallets else "")[:50],
+        # Наш итог по каждому трейдеру — кто нам нужен.
+        "by_wallet": group(lambda t: t.wallet)[:50],
         "leaders": {"days": rp.leader_days, "last": [
             {"wallet": w, "trades": int(r[0]), "wins": int(r[1]), "pnl": round(r[2], 2), "hold_h": round(r[3] / core.HOUR_MS, 1)}
             for w, r in sorted(rp.leaders.items(), key=lambda kv: (-kv[1][1] / kv[1][0], -kv[1][0]))[:30]]},
@@ -931,13 +613,12 @@ def summary(a: argparse.Namespace, rp: Replay, since: int, now: int) -> dict[str
         "per_day": round(len(trades) / max(1.0, (now - since) / core.DAY_MS), 2),
         "trades": [row(t) for t in sorted(trades, key=lambda x: x.entry_t)[-100:]],
         # Открытая позиция модели (не дошла до выхода к концу данных — это «сейчас»).
-        "active": [{**row(t), "to_tp_pct": round(t.side * (t.tp / t.exit_px - 1) * 100, 3) if t.exit_px and t.tp > 0 else None}
-                   for t in trades if t.open],
+        "active": [row(t) for t in trades if t.open],
     }
 
 
 def parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description="Бэктест-повтор по актуальным правилам живого бота (только чтение базы)")
+    ap = argparse.ArgumentParser(description="Бэктест-повтор копирования трейдеров по правилам живого бота (только чтение базы)")
     ap.add_argument("--db", default=os.environ.get("WHALE_HL_DB_FILE", "hyperliquid.db"), help="база бота (только чтение)")
     ap.add_argument("--out", default="", help="каталог отчёта")
     ap.add_argument("--cache", default=os.path.join(tempfile.gettempdir(), "whale-autotrade-cache"), help="кеш свечей")
@@ -946,10 +627,9 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-mem-mb", type=int, default=1200, help="предел памяти, МБ (0 — без предела)")
     ap.add_argument("--since-days", type=int, default=30, help="сколько последних дней повторить")
     ap.add_argument("--deposit", type=float, default=1000, help="капитал на начало, $")
-    ap.add_argument("--delay", type=int, default=5, help="задержка решения после сделки кита, с (опрос базы)")
+    ap.add_argument("--delay", type=int, default=5, help="задержка решения после сделки трейдера, с (опрос базы)")
     ap.add_argument("--slippage", type=float, default=0.05, help="проскальзывание рыночного ордера, %%")
     ap.add_argument("--fee-taker", type=float, default=0.05, help="комиссия тейкера OKX, %%")
-    ap.add_argument("--fee-maker", type=float, default=0.02, help="комиссия мейкера OKX (тейк лимитом), %%")
     return ap
 
 
@@ -980,10 +660,7 @@ def run(a: argparse.Namespace, fetch: Fetch | None = None, now_ms: int | None = 
     rp = Replay(a, prices, instr, progress)
     since = now - a.since_days * core.DAY_MS
     try:
-        if lv.COPY:
-            rp.run_copy(since, now)
-        else:
-            rp.run(since, now)
+        rp.run(since, now)
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
     s = summary(a, rp, since, now)
@@ -996,21 +673,15 @@ def run(a: argparse.Namespace, fetch: Fetch | None = None, now_ms: int | None = 
                 f"просадка {st['max_dd']:.2f} $, открыто {st['open']}")
 
     text = "\n".join([
-        "Бэктест-повтор по актуальным правилам живого бота",
+        "Бэктест-повтор по правилам живого бота",
         f"Период: {fmt(since)} — {fmt(now)}; капитал {a.deposit:.2f} $ → {rp.equity:.2f} $ (закрытые сделки); "
-        f"маржа {lv.MARGIN_FRAC * 100:g} % × {lv.LEVERAGE}×, "
-        + ("копирование трейдеров (за 30 дней до суток: "
-           f"{core.TRADER_MIN_TRADES}–{core.TRADER_MAX_TRADES} закрытий, винрейт от {core.TRADER_WINRATE} %, позиции "
-           f"не дольше {core.TRADER_MAX_HOLD_MS // core.HOUR_MS} ч): одна позиция за раз, плечо {lv.LEVERAGE}×, размер — "
-           f"ликвидация как у него (по его плечу), повтор его доливок и закрытий, закрыл {core.COPY_CLOSE_PCT} % — "
-           "закрываем всё"
-           + (f"; трейдеров в сутки — от {min(d[1] for d in rp.leader_days)} до {max(d[1] for d in rp.leader_days)}"
-              if rp.leader_days else "")
-           if lv.COPY else
-           f"копирование лучших китов: вход по рынку {lv.chase_rule()}, выход — вместе с китом"
-           if lv.LEADERS_ONLY and not lv.FILTERS else
-           f"тейк +{lv.TP * 100:g} % от входа, стоп {core.STOP_PCT * 100:g} % от входа кита, вход по рынку "
-           f"{lv.chase_rule()}, один кит сильной стороны, в его сторону; MA30 3м и 15м.") + "",
+        f"копирование трейдеров (за 30 дней до суток: {core.TRADER_MIN_TRADES}–{core.TRADER_MAX_TRADES} закрытий, "
+        f"винрейт {core.TRADER_WINRATE} %, позиции не дольше {core.TRADER_MAX_HOLD_MS // core.HOUR_MS} ч): одна позиция "
+        f"за раз, вход не хуже {lv.COPY_CHASE * 100:g} % от его входа (ждём до {lv.COPY_WAIT_MS // core.HOUR_MS} ч за "
+        f"всеми), плечо {lv.LEVERAGE}×, размер — ликвидация как у него (по его плечу), повтор его доливок и закрытий, "
+        f"закрыл {core.COPY_CLOSE_PCT} % — закрываем всё"
+        + (f"; трейдеров в сутки — от {min(d[1] for d in rp.leader_days)} до {max(d[1] for d in rp.leader_days)}"
+           if rp.leader_days else ""),
         "Весь период: " + line(s["full"]) + f"; комиссии {s['full']['fees']:.2f} $ "
         f"(до них {s['full']['net'] + s['full']['fees']:+.2f} $); половины периода: "
         f"{s['halves'][0]:+.2f} / {s['halves'][1]:+.2f} $",

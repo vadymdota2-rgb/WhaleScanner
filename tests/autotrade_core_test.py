@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # © 2026 Wallet Tracker. Все права защищены — см. LICENSE.
 """Общее торговли и бэктеста-повтора (tools/autotrade_core.py): база только
-на чтение, окно китов (по ходу = пересчёт с нуля), имя бумаги на OKX,
-предел памяти — код 3 у бэктеста; и бэктест на базе размером с настоящую —
-быстро и в пределах памяти.
+на чтение, имя бумаги на OKX, предел памяти — код 3 у бэктеста; и бэктест на
+базе размером с настоящую — быстро и в пределах памяти. Отбор трейдеров и
+размер по ликвидации — autotrade_live_test.CopyTest.
 """
 import io
 import json
@@ -53,32 +53,6 @@ class CoreTest(unittest.TestCase):
         self.assertTrue(core.is_perp("xyz:TSLA") and core.is_perp("BTC"))
         self.assertFalse(core.is_perp("@107") or core.is_perp("PURR/USDC") or core.is_perp(""))
 
-    def test_window_matches_brute_force(self) -> None:
-        """Окно по ходу (прибавили — вычли) даёт ровно то же, что пересчёт с
-        нуля: китов от порога и средняя цена китов; опоздавшие сделки — тоже."""
-        rnd = random.Random(7)
-        for limit in (0, 1000 * core.NANOS):
-            w = core.Window(limit)
-            orders: list[tuple[int, str, int, float]] = []
-            t = 10**9
-            for _ in range(3000):
-                t += rnd.randrange(0, 600_000)
-                late = rnd.random() < 0.1
-                o = (t - rnd.randrange(0, 3_000_000) if late else t, f"w{rnd.randrange(30)}",
-                     rnd.choice([0, 300, 900, 1500, 25_000]) * core.NANOS, rnd.choice([0.0, 1.5, 10.0]))
-                w.add(*o)
-                w.expire(t - 7_200_000)
-                orders = [x for x in [*orders, o] if x[0] >= t - 7_200_000]
-                per: dict[str, list] = {}
-                for _t, wl, n, u in orders:
-                    v = per.setdefault(wl, [0, 0.0])
-                    v[0] += n
-                    v[1] += u
-                self.assertEqual(w.count, sum(1 for v in per.values() if v[0] >= limit))
-                big = [v for v in per.values() if v[0] >= limit and v[1] > 0]
-                self.assertEqual(w.big_n, sum(v[0] for v in big))
-                self.assertAlmostEqual(w.big_u, sum(v[1] for v in big), places=6)
-
     def test_memory_cap_any_flavour_is_code_3(self) -> None:
         """Предел памяти: MemoryError, «out of memory» от SQLite и SystemError
         (так падает sqlite3 в некоторых сборках) — код 3 и понятная строка;
@@ -98,7 +72,7 @@ class CoreTest(unittest.TestCase):
 
 
 class ScaleTest(unittest.TestCase):
-    """База размером с настоящую: 300 000 сделок китов, 60 бумаг, 30 дней —
+    """База размером с настоящую: 300 000 сделок, 60 бумаг, 30 дней —
     повтор отдельным процессом без сети (кеш свечей готов) укладывается в
     две минуты и в 400 МБ (предел памяти — код 3 — CoreTest)."""
 
@@ -112,9 +86,24 @@ class ScaleTest(unittest.TestCase):
         n = int(os.environ.get("AUTOTRADE_SCALE_ROWS", "300000"))
         now = int(time.time() * 1000)  # процесс повтора берёт «сейчас» сам
         start = now - 30 * t.DAY + 60_000
-        rows = [t.opn(i + 1, f"0x{r.randrange(5000):04x}", c := r.choice(coins), r.choice((1, -1)),
-                      start + (now - 60_000 - start) * i // n, r.choice([300, 900, 1500, 5000, 20_000]),
-                      100_000 if c == "BTC" else 3000) for i in range(n)]
+        # Пары «открыл — закрыл в течение часа» у 2000 кошельков; у первых 300 —
+        # все закрытия в плюс (отбираются в трейдеры — повтор их копирует).
+        pairs = []
+        for _ in range(n // 2):
+            wi = r.randrange(2000)
+            c = r.choice(coins)
+            ts = start + r.randrange(now - 2 * 3_600_000 - start)
+            px = 100_000.0 if c == "BTC" else 3000.0
+            sz = r.choice([0.1, 0.5, 1.0])
+            side = r.choice("BA")
+            pnl = 5.0 if wi < 300 else r.choice([5.0, -1.0])
+            w = f"0x{wi:04x}"
+            pairs.append((ts, w, c, 1 if side == "B" else 2, sz, side, px, 0.0, 0.0))
+            pairs.append((ts + r.randrange(1, 3_600_000), w, c, 3 if side == "B" else 4, sz, "A" if side == "B" else "B", px,
+                          sz if side == "B" else -sz, pnl))
+        rows = [(i + 1, w, c, code, ts, int(sz * px * 1e9), repr(sz), int(pnl * 1e9), "", side, repr(px), 0,
+                 round(st * 1e9), 10, int(50_000e9))
+                for i, (ts, w, c, code, sz, side, px, st, pnl) in enumerate(sorted(pairs))]
         t.make_db(db, rows)
         # Кеш свечей и каталога — заранее (как после прошлого прогона): процесс без сети.
         mk = t.FakeMarket(lambda c, ts: 100_000.0 if c == "BTC" else 3000.0)
@@ -128,15 +117,16 @@ class ScaleTest(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr[-2000:])
         with open(os.path.join(out, "progress.json"), encoding="utf-8") as f:
             prog = json.load(f)
-        self.assertEqual((prog["stage"], prog["total"]), ("готово", n), "прошли все сделки китов")
+        self.assertEqual((prog["stage"], prog["total"]), ("готово", len(rows)), "прошли все сделки")
         self.assertLess(took, 120, f"{n} сделок — {took:.0f} с")
         import resource
         peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1024
         self.assertLess(peak, 400, f"пик памяти повтора {peak:.0f} МБ")
-        print(f"autotrade_replay: {n} сделок китов — {took:.1f} с, пик памяти {peak:.0f} МБ", flush=True)
+        print(f"autotrade_replay: {n} сделок — {took:.1f} с, пик памяти {peak:.0f} МБ", flush=True)
         with open(os.path.join(out, "summary.json"), encoding="utf-8") as f:
             s = json.load(f)
         self.assertEqual((len(s["halves"]), "variants" in s), (2, False), "один расчёт — по текущим правилам")
+        self.assertGreater(s["full"]["trades"], 10, "трейдеры отобраны, повтор копирует")
 
 if __name__ == "__main__":
     r = unittest.main(exit=False, verbosity=1).result

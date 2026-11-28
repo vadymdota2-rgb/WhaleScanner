@@ -1,10 +1,8 @@
 # © 2026 Wallet Tracker. Все права защищены — см. LICENSE.
 """Общее для торговли (autotrade_live.py) и бэктеста-повтора
-(autotrade_replay.py): база бота только на чтение, коды сделок, окно китов,
-имя бумаги на OKX, публичный запрос к OKX, предел памяти.
-
-Раньше это жило в бэктесте-сетке (autotrade_backtest.py) вместе с ~1500
-строками, которые служба больше не запускает; сетка удалена, общее — здесь.
+(autotrade_replay.py): база бота только на чтение, коды сделок, имя бумаги
+на OKX, отбор трейдеров, размер копии по ликвидации, публичный запрос к
+OKX, предел памяти.
 """
 from __future__ import annotations
 
@@ -15,7 +13,6 @@ import re
 import sqlite3
 import urllib.parse
 import urllib.request
-from collections import deque
 from collections.abc import Iterable
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -33,7 +30,6 @@ HOUR_MS = 3_600_000
 
 # dir_code в hl_fills (hyperliquid_core.cpp, dirCode).
 OPEN_LONG, OPEN_SHORT, CLOSE_LONG, CLOSE_SHORT, FLIP, LIQ_LONG, LIQ_SHORT = 1, 2, 3, 4, 5, 6, 7
-CLOSES_FOR = {1: (CLOSE_LONG, FLIP, LIQ_LONG), -1: (CLOSE_SHORT, FLIP, LIQ_SHORT)}
 
 
 def open_ro(path: str) -> sqlite3.Connection:
@@ -60,85 +56,11 @@ def okx_candidate(coin: str) -> tuple[str, float]:
     return (OKX_ALIASES.get(base, base) if ":" in coin else base), 1.0
 
 
-# Своего стопа нет (правило владельца 28.11.2026, ночь — копирование лучших
-# китов: выходим только вместе с китом). 0 — стопа нет; было 1 % от входа кита
-# (стратегия «1 кит, сильная сторона»).
-STOP_PCT = 0.0
-
-
-# MA30 на 3-минутном графике в момент входа (правило владельца 28.11.2026,
-# вечер; было 15 минут): средняя 30 закрытий 3-минутных свечей (идущая — по
-# текущей цене). Лонг — только когда цена выше MA30, шорт — ниже.
-MA_BARS = 30
-MA_BAR = "3m"
-MA_BAR_MS = 3 * 60_000
-# И MA30 15-минутного графика — в ту же сторону (правило владельца
-# 28.11.2026, вечер: «добавит чёткости торговли по тренду»): лонг — цена выше
-# MA30 и 3м, и 15м; шорт — ниже обеих.
-MA2_BAR = "15m"
-MA2_BAR_MS = 15 * 60_000
-
-
-def ma_ok(ma: float, px: float, side: int) -> bool | None:
-    """Цена по ту сторону MA30, что и сделка? None — MA нет или цена ровно на
-    ней (до погрешности округления): MA направления не даёт — как без неё."""
-    if not (math.isfinite(ma) and math.isfinite(px)) or ma <= 0 or px <= 0 or abs(px / ma - 1) < 1e-9:
-        return None
-    return px > ma if side > 0 else px < ma
-
-
-# Рейтинг китов по нашим сделкам (правило владельца 27.11.2026): сделка бота
-# засчитывается киту её сигнала. Винрейт кита — от RATING_MIN_TRADES сделок;
-# выше — его сигнал раньше; от PRIORITY_WINRATE — приоритетный кит: его
-# сигнал первым и с ним входим, даже если его сторона не сильная (правило
-# владельца 28.11.2026: порог 75 %, было «выше 90 %»).
-RATING_MIN_TRADES = 5
-PRIORITY_WINRATE = 0.75
-
-
-class Rating:
-    """Наш винрейт с каждым китом: кошелёк → [плюсовых, всего]."""
-
-    def __init__(self) -> None:
-        self.per: dict[str, list[int]] = {}
-
-    def add(self, wallets: object, win: bool) -> None:
-        for w in wallets if isinstance(wallets, (list, tuple, dict, set)) else ():
-            if isinstance(w, str):
-                v = self.per.setdefault(w, [0, 0])
-                v[0] += int(win)
-                v[1] += 1
-
-    def rate(self, wallet: str) -> float | None:
-        v = self.per.get(wallet)
-        return v[0] / v[1] if v is not None and v[1] >= RATING_MIN_TRADES else None
-
-    def best(self, wallets: object) -> float:
-        """Лучший винрейт среди китов сигнала; оценённых нет — −1."""
-        rates = [r for w in (wallets if isinstance(wallets, (list, tuple, dict, set)) else ())
-                 if isinstance(w, str) and (r := self.rate(w)) is not None]
-        return max(rates, default=-1.0)
-
-    def priority(self) -> set[str]:
-        return {w for w in self.per if (r := self.rate(w)) is not None and r >= PRIORITY_WINRATE}
-
-
-def fixed_stop(px: float, side: int, pct: float | None = None) -> float:
-    """Стоп входа: pct (по умолчанию STOP_PCT — на момент вызова) от цены
-    входа px (лонг — ниже, шорт — выше); цена — мусор — 0 (вызывающий такое
-    не открывает)."""
-    pct = STOP_PCT if pct is None else pct
-    if not math.isfinite(px) or px <= 0 or pct <= 0:
-        return 0.0   # стопа нет (STOP_PCT 0) или цена — мусор
-    return px * (1 - side * pct)
-
-
-# Трейдеры для копирования (правило владельца 28.11.2026, ночь: «у нас есть
-# рейтинг, там сотни трейдеров с винрейтом 100 % — взять всех до 80 %, …
-# сделка проходила не дольше суток»; позже — «берём всех только со 100 %
-# винрейтом, которые закрывают сделку полностью в течение дня»). Отбор — как рейтинг Hyperliquid во
-# вкладке (Wallet-Tracker whale_api.load_perp_rank): сделка — каждая строка
-# закрытия (closed_pnl не 0, flat или код 3–7), плюсовая — closed_pnl > 0;
+# Трейдеры для копирования (правило владельца 28.11.2026, ночь: «берём всех
+# только со 100 % винрейтом, которые закрывают сделку полностью в течение
+# дня»; до этого — от 80 %). Отбор — как рейтинг Hyperliquid во вкладке
+# (Wallet-Tracker whale_api.load_perp_rank): сделка — каждая строка закрытия
+# (closed_pnl не 0, flat или код 3–7), плюсовая — closed_pnl > 0;
 # от TRADER_MIN_TRADES до TRADER_MAX_TRADES сделок (больше — бот), винрейт
 # от TRADER_WINRATE % — точно, без округления (100 % — ни одной сделки в
 # минус или в ноль), забаненные боты — нет.
@@ -281,70 +203,6 @@ def okx_public(path: str, params: dict[str, Any]) -> object:
     with urllib.request.urlopen(req, timeout=20) as r:
         got = json.loads(r.read(16 << 20))
     return got.get("data") if isinstance(got, dict) and str(got.get("code")) == "0" else None
-
-
-class Window:
-    """Окно китов одной бумаги и стороны: сделки за последние 2 часа и суммы
-    по кошелькам — по ходу (добавили — прибавили, вышла из окна — вычли), а
-    не пересчётом на каждую сделку. Объём — в нано-долларах целыми: сумма и
-    разность точны, сравнение с порогом не «плывёт» от округления.
-
-    count — кошельков от порога (китов); whale_n — их нано $ (объём китов);
-    big_n / big_u — нано $ и штуки китов, у кого штуки известны, — для
-    средней цены китов."""
-    __slots__ = ("big_k", "big_n", "big_u", "count", "limit", "orders", "per", "whale_n")
-
-    def __init__(self, limit: int) -> None:
-        self.limit = limit
-        self.orders: deque[tuple[int, str, int, float]] = deque()
-        self.per: dict[str, list[Any]] = {}   # кошелёк → [нано $, штук, сделок, сделок со штуками]
-        self.count = 0
-        self.whale_n = 0
-        self.big_n = 0
-        self.big_u = 0.0
-        self.big_k = 0
-
-    def _change(self, wallet: str, dn: int, du: float, dk: int, dku: int) -> None:
-        v = self.per.get(wallet)
-        n0, u0, k0, ku0 = v if v is not None else (0, 0.0, 0, 0)
-        k1, ku1 = k0 + dk, ku0 + dku
-        n1 = n0 + dn if k1 else 0
-        u1 = u0 + du if ku1 else 0.0
-        was, now = k0 > 0 and n0 >= self.limit, k1 > 0 and n1 >= self.limit
-        self.count += now - was
-        self.whale_n += (n1 if now else 0) - (n0 if was else 0)
-        if k0 and ku0 and n0 >= self.limit:
-            self.big_n -= n0
-            self.big_u -= u0
-            self.big_k -= 1
-        if k1 and ku1 and n1 >= self.limit:
-            self.big_n += n1
-            self.big_u += u1
-            self.big_k += 1
-        if not self.big_k:  # китов-со-штуками нет — сумма штук ровно 0 (без накопленной погрешности)
-            self.big_n, self.big_u = 0, 0.0
-        if k1:
-            self.per[wallet] = [n1, u1, k1, ku1]
-        else:
-            self.per.pop(wallet, None)
-
-    def add(self, ts: int, wallet: str, nanos: int, units: float) -> None:
-        item = (ts, wallet, nanos, units)
-        if self.orders and ts < self.orders[-1][0]:
-            # Опоздавшая сделка (бот записал её позже) — на своё место по
-            # времени: выброс старше окна идёт слева и требует порядка.
-            i = len(self.orders)
-            while i > 0 and self.orders[i - 1][0] > ts:
-                i -= 1
-            self.orders.insert(i, item)
-        else:
-            self.orders.append(item)
-        self._change(wallet, nanos, units, 1, int(units > 0))
-
-    def expire(self, before: int) -> None:
-        while self.orders and self.orders[0][0] < before:
-            _t, w, n, u = self.orders.popleft()
-            self._change(w, -n, -u, -1, -int(u > 0))
 
 
 def limit_memory(mb: int) -> None:
