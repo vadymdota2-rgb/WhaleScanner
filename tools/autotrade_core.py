@@ -81,10 +81,11 @@ def ma_ok(ma: float, px: float, side: int) -> bool | None:
 
 # Рейтинг китов по нашим сделкам (правило владельца 27.11.2026): сделка бота
 # засчитывается киту её сигнала. Винрейт кита — от RATING_MIN_TRADES сделок;
-# выше — его сигнал раньше. PRIORITY_WINRATE — для priority() (вкладки и
-# прежних версий; в правилах входа больше не участвует).
+# выше — его сигнал раньше; от PRIORITY_WINRATE — приоритетный кит: его
+# сигнал первым и с ним входим, даже если его сторона не сильная (правило
+# владельца 28.11.2026: порог 75 %, было «выше 90 %»).
 RATING_MIN_TRADES = 5
-PRIORITY_WINRATE = 0.9
+PRIORITY_WINRATE = 0.75
 
 
 class Rating:
@@ -111,7 +112,7 @@ class Rating:
         return max(rates, default=-1.0)
 
     def priority(self) -> set[str]:
-        return {w for w in self.per if (r := self.rate(w)) is not None and r > PRIORITY_WINRATE}
+        return {w for w in self.per if (r := self.rate(w)) is not None and r >= PRIORITY_WINRATE}
 
 
 def fixed_stop(px: float, side: int, pct: float | None = None) -> float:

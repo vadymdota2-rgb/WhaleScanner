@@ -50,9 +50,9 @@ def rnd_garbage(r: random.Random):
 
 class PropsTest(Base):
     def test_entry_size_and_tp_properties(self) -> None:
-        # Полоса входа — как в коде: от входа кита до +0,5 % (с CHASE = 0 из
+        # Полоса входа — как в коде: от входа кита до +0,8 % (с CHASE = 0 из
         # Base полоса — одна точка, входов почти не было бы).
-        patcher = mock.patch.object(lv, "CHASE", 0.005)
+        patcher = mock.patch.object(lv, "CHASE", 0.008)
         patcher.start()
         self.addCleanup(patcher.stop)
         r = random.Random(20261121)

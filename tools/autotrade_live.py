@@ -19,12 +19,13 @@
   больше (поровну — сильной стороны нет); проверка — в момент входа;
 - сделка — вместе с китом (в его сторону);
 - цена входа — по цене последней сделки: не хуже входа кита (лонг — не ниже,
-  шорт — не выше: кит не в минусе) и не дальше +0,5 % от него (CHASE); вход
-  по рынку ордером IOC с границей «вход кита ± 0,5 %»; сигнал ждёт такую
+  шорт — не выше: кит не в минусе) и не дальше +0,8 % от него (CHASE); вход
+  по рынку ордером IOC с границей «вход кита ± 0,8 %»; сигнал ждёт такую
   цену 10 минут от сделки кита, проверка — на каждом опросе;
-- MA30 3-минутного графика в момент входа (средняя 29 закрытий и идущая —
-  по цене): лонг — цена выше MA30, шорт — ниже; свечей нет — как без MA;
-  свечи не получены (сбой) — не входим до следующего опроса;
+- MA30 3-минутного графика в момент входа — ГЛАВНОЕ условие (средняя 29
+  закрытий и идущая — по цене): MA30 пробита — лонг только при цене выше
+  MA30, шорт — ниже; MA нет или цена на ней — не входим; свечи не получены
+  (сбой) — не входим до следующего опроса;
 - стоп — 0,5 % от входа КИТА (core.STOP_PCT; лонг — ниже, шорт — выше),
   ставится на входе и не меняется; цена позиции (mark) и цена сделки дошли —
   снять тейк и закрыть по рынку (только на закрытие; работает и при «Стоп»);
@@ -34,8 +35,10 @@
   позиций, на разных бумагах; на бумагу, где своя или ручная позиция, — не
   входит; в одну бумагу — не чаще раза в 3 часа;
 - 2 стопа подряд — новых входов нет 2 часа;
-- рейтинг китов по нашим сделкам — только порядок сигналов (выше наш
-  винрейт с китом — раньше);
+- рейтинг китов по нашим сделкам (как раньше): выше наш винрейт с китом —
+  его сигнал раньше; кит с винрейтом от 75 % (от 5 сделок) — приоритетный:
+  его сигнал первым, и с ним входим, даже если его сторона не сильная
+  (MA30 и цена входа — как всегда);
 - бумага должна быть на OKX и цена сходиться с ценой кита (±10 %) — иначе
   это другой актив.
 
@@ -96,8 +99,13 @@ MIN_WHALE_USD = 1000            # кит — от 1000 $
 WINDOW_MS = 2 * 3_600_000       # сильная сторона — объём китов за 2 часа
 SIGNAL_MS = 10 * 60_000         # сигнал — кит открылся за последние 10 минут; его вход — средняя за них
 # Цена входа относительно входа кита, по стороне сделки: не хуже его входа
-# (кит не в минусе) и не дальше CHASE — +0,5 % (правило владельца).
-CHASE = 0.005
+# (кит не в минусе) и не дальше CHASE — +0,8 % (правило владельца 28.11.2026;
+# было +0,5 %).
+CHASE = 0.008
+# MA30 — главное условие (правило владельца 28.11.2026): в момент входа MA30
+# должна быть пробита — лонг только при цене выше MA30, шорт — ниже. MA нет
+# (меньше 30 свечей) или цена ровно на ней — не входим.
+MA_REQUIRED = True
 # Средняя цена кита — дробь с погрешностью (99 999,99999999 вместо 100 000):
 # цена ровно на входе кита не должна выглядеть «хуже кита», а граница IOC —
 # уходить на шаг цены внутрь. Допуск — 1e-9 (0,0001 $ на 100 000 $).
@@ -128,7 +136,7 @@ TP_SLACK = 0.005           # тейк на шаге цены — не дальш
 
 # Сигнал свеж 10 минут от сделки кита (SIGNAL_MS): всё это время бот
 # проверяет цену на каждом опросе — ждёт, пока она войдёт в полосу «от входа
-# кита до +0,5 %». Старше — не входим (момент ушёл).
+# кита до +0,8 %». Старше — не входим (момент ушёл).
 FRESH_MS = SIGNAL_MS
 MISS_WAIT_MS = 60_000      # IOC входа не исполнился — этот сигнал снова не раньше чем через минуту
 POLL_SEC = 5               # опрос базы
@@ -857,6 +865,7 @@ class Trader:
         self.watch: dict[tuple[str, int], dict[str, Any]] = {}
         self.miss_wait: dict[tuple[str, int], int] = {}   # IOC не исполнился — до этого времени не повторять
         self.rating = core.Rating()   # наш винрейт с китами — по trades.jsonl
+        self.priority: set[str] = set()   # приоритетные киты: наш винрейт с ними от 75 % (от 5 сделок)
         self._load_rating()
 
     # состояние
@@ -1052,8 +1061,8 @@ class Trader:
 
     def _load_rating(self) -> None:
         """Рейтинг китов — по нашим закрытым сделкам (trades.jsonl) по китам
-        (_rated): сделка — киту её сигнала; плюсовая — pnl > 0. Только порядок
-        сигналов."""
+        (_rated): сделка — киту её сигнала; плюсовая — pnl > 0. Порядок
+        сигналов и приоритетные киты (от 75 %)."""
         self.rating = core.Rating()
         try:
             with open(os.path.join(self.dir, "trades.jsonl"), encoding="utf-8") as f:
@@ -1066,6 +1075,7 @@ class Trader:
                         self.rating.add(t.get("wallets"), num(t.get("pnl")) > 0)
         except OSError:
             pass
+        self.priority = self.rating.priority()
 
     def _record_close(self, op: dict[str, Any], h: dict[str, Any]) -> None:
         """Сделка закрыта: запись — один раз (сначала «позиции нет» в состоянии,
@@ -1088,6 +1098,7 @@ class Trader:
             f.write(json.dumps(trade, ensure_ascii=False) + "\n")
         if self._rated(trade):
             self.rating.add(trade["wallets"], pnl > 0)
+            self.priority = self.rating.priority()
         self._count_stops(trade["why"])
         self.st["opens"] = [o for o in self.st["opens"] if (o["inst"], o["side"]) != (op["inst"], op["side"])]
         # Вход этой сделки — уже закрыт: позицию на той же бумаге (докупленную
@@ -1240,7 +1251,8 @@ class Trader:
                 continue
             seen.add(key)
             out.append(s)
-        # Выше наш винрейт с китами сигнала — раньше (свежесть — при равном).
+        # Выше наш винрейт с китом сигнала — раньше (приоритетные, от 75 %, —
+        # тем самым первыми; свежесть — при равном).
         out.sort(key=lambda s: -self.rating.best(s.get("wallets")))
         return out
 
@@ -1264,16 +1276,20 @@ class Trader:
         self.st["skips"] = skips
 
     def ma_check(self, inst: str, last: float, side: int) -> str:
-        """MA30 3-минутного графика в момент входа: '' — цена по ту же
-        сторону MA30, что и сделка, или у бумаги нет 30 свечей (входим), иначе
-        — причина пропуска. Свечи не получены (сбой) — пропуск до следующего
-        опроса."""
+        """MA30 3-минутного графика в момент входа — главное условие: '' —
+        MA30 пробита (лонг — цена выше, шорт — ниже), иначе — причина пропуска
+        (и когда MA нет — меньше 30 свечей — или цена ровно на ней). Свечи не
+        получены (сбой) — пропуск до следующего опроса."""
         try:
             ma = self.okx.ma30(inst, last)
         except (OkxError, OSError) as e:
             return self._skip("candles", f"{inst}: свечи OKX не получены ({str(e)[:120]}) — повтор на следующем опросе")
-        if core.ma_ok(ma, last, side) is not False:
+        ok = core.ma_ok(ma, last, side)
+        if ok is True or (ok is None and not MA_REQUIRED):
             return ""
+        if ok is None:
+            what = "не посчитана (свечей меньше 30)" if ma <= 0 else f"{ma:.6g} — цена {last:.6g} ровно на ней"
+            return self._skip("ma30", f"{inst}: MA30 {core.MA_BAR} {what} — MA30 должна быть пробита, не входим")
         return self._skip("ma30", f"{inst}: цена {last:.6g} {'ниже' if side > 0 else 'выше'} MA30 {core.MA_BAR} {ma:.6g} — "
                                   f"{'лонг' if side > 0 else 'шорт'} не входит")
 
@@ -1315,9 +1331,13 @@ class Trader:
             return self._skip("coin_pause", "в эту бумагу входили меньше 3 часов назад")
         usd, against, _count = self.sig.balance(s["coin"], s["side"], now)
         s = {**s, "usd": round(usd, 2), "usd_against": round(against, 2)}
-        if against >= usd:
+        prio = s.get("wallet", "") if s.get("wallet") in self.priority else ""
+        if prio:
+            s["priority"] = prio
+        if against >= usd and not prio:
             # Сильная сторона — где объём китов за 2 часа больше (поровну —
-            # сильной нет): с китом слабой стороны не входим.
+            # сильной нет): с китом слабой стороны не входим (кроме
+            # приоритетного: наш винрейт с ним от 75 %).
             return self._skip("bigger_against", f"сильная сторона за 2 часа — {'шорты' if s['side'] > 0 else 'лонги'}: "
                                                 f"{against:,.0f} $ против {usd:,.0f} $ — с китом слабой стороны не входим".replace(",", " "))
         base, scale = core.okx_candidate(s["coin"])
@@ -1392,7 +1412,8 @@ class Trader:
                                    "whales": s["whales"], "ref_px": s["ref_px"] / scale, "signal_ts": s["ts"],
                                    "wallets": s.get("wallets") or {}, "usd": s.get("usd"), "usd_against": s.get("usd_against"),
                                    "stop": s.get("stop", 0.0), "limit": fmt_dec(lim), "last": last, "until": now + ENTRY_WAIT_MS,
-                                   "ordered": fmt_dec(sz), "wallet": s.get("wallet", "")}
+                                   "ordered": fmt_dec(sz), "wallet": s.get("wallet", ""),
+                                   **({"priority": s["priority"]} if s.get("priority") else {})}
             self.save()
             self.okx.order({"instId": inst, "tdMode": "cross", "side": "buy" if s["side"] > 0 else "sell",
                             "ordType": "ioc", "px": fmt_dec(lim), "sz": fmt_dec(sz), "clOrdId": cl, **self._ps(s["side"])})
@@ -1488,13 +1509,16 @@ class Trader:
               # Стоп — из записи «входим» (от входа кита); её нет — от цены исполнения.
               "usd": e.get("usd"), "usd_against": e.get("usd_against"),
               "stop": num(e.get("stop")) or core.fixed_stop(fill_px, side),
-              **({"wallet": e["wallet"]} if isinstance(e.get("wallet"), str) and e["wallet"] else {})}
+              **({"wallet": e["wallet"]} if isinstance(e.get("wallet"), str) and e["wallet"] else {}),
+              **({"priority": e["priority"]} if isinstance(e.get("priority"), str) and e["priority"] else {})}
         self.st["opens"] = [*(x for x in self.st["opens"] if x["inst"] != inst), op]
         self.st["entered"][op["coin"]] = now
         self.st.pop("entering", None)
         self.event(f"вход {inst} {'лонг' if side > 0 else 'шорт'} {fmt_dec(got)} по {fill_px} "
                    f"(≈{op['notional']:.0f} $, маржа {MARGIN_FRAC * 100:g} %, вход кита {num(e.get('ref_px')):.6g}), "
-                   f"тейк {op['tp_s']}, стоп {op['stop']:.6g}")
+                   f"тейк {op['tp_s']}, стоп {op['stop']:.6g}"
+                   + (f"; приоритетный кит {op['priority'][:10]}… (наш винрейт с ним "
+                      f"{(self.rating.rate(op['priority']) or 0) * 100:.0f} %)" if op.get("priority") else ""))
         self._place_tp(op, got)
         self.save()
 

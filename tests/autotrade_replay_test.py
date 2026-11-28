@@ -95,7 +95,7 @@ def step_price(base: float, moves: list[tuple[int, float]]):
 class ReplayTest(unittest.TestCase):
 
     def setUp(self) -> None:
-        for name, value in (("CHASE", 0.0), ("MAX_OPEN", 3), ("TP", 0.015)):
+        for name, value in (("CHASE", 0.0), ("MAX_OPEN", 3), ("TP", 0.015), ("MA_REQUIRED", False)):
             patcher = mock.patch.object(rp.lv, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -434,6 +434,21 @@ class ReplayTest(unittest.TestCase):
             r = self.go([opn(2, "0xb", "BTC", 1, T + 2 * MIN, 50_000, 100_000)], price)
         [t] = r["trades"]
         self.assertEqual((t.entry_t, t.entry_px), (T + 12 * MIN, 100_300.0))
+
+    def test_ma30_required(self) -> None:
+        """MA30 — главное условие (как живой бот): цена ровно на MA30 (история
+        ровно 100 000) — не входим; пробита (история 99 000) — входим."""
+        with mock.patch.object(rp.lv, "MA_REQUIRED", True):
+            for hist, want in ((100_000.0, 0), (99_000.0, 1)):
+                def price(c: str, ts: int, hist: float = hist) -> float:
+                    if ts < T:
+                        return hist
+                    return 102_000.0 if ts >= T + 60 * MIN else 100_000.0
+
+                r = self.go(self.whales(), price)
+                self.assertEqual(len(r["trades"]), want, hist)
+                os.remove(self.db)
+                self.cache += str(int(hist))
 
     def test_ma30_uses_decision_price_for_current_bar(self) -> None:
         """MA30 = 29 закрытых 3-минутных + идущая по цене решения (как живой

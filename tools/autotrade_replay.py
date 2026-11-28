@@ -8,9 +8,12 @@
 - сигнал — один кит (от 1000 $ за 10 минут), его вход — средняя цена его
   сделок за эти 10 минут; сильная сторона — объём китов по бумаге за 2 часа:
   входим только с китом сильной стороны, в его сторону;
-- цена входа — от входа кита до +0,5 % (lv.CHASE; не хуже его входа — кит
+- цена входа — от входа кита до +0,8 % (lv.CHASE; не хуже его входа — кит
   не в минусе); сигнал ждёт её 10 минут (lv.FRESH_MS);
-- MA30 3-минутного графика в момент входа: лонг — цена выше, шорт — ниже;
+- MA30 3-минутного графика в момент входа — главное условие: пробита (лонг —
+  цена выше, шорт — ниже); MA нет или цена на ней — не входим;
+- рейтинг китов по сделкам повтора: приоритетный кит (наш винрейт от 75 %,
+  от 5 сделок) — первым и даже со слабой стороны;
 - стоп — 0,5 % от входа кита (core.STOP_PCT), тейк — +1 % от нашего входа
   (lv.TP, лимитный); замедления нет;
 - в бумагу — не чаще раза в 3 часа; своих позиций — до lv.MAX_OPEN, на разных
@@ -23,7 +26,7 @@
 кешем блоками. Ход — в progress.json. Итог — summary.json и report.txt.
 
 Без взгляда назад: сигнал проверяется на открытии каждой свечи ПОСЛЕ сделки
-кита (+ задержка опроса). Открытие в полосе «вход кита … +0,5 %» — вход по
+кита (+ задержка опроса). Открытие в полосе «вход кита … +0,8 %» — вход по
 нему (± проскальзывание, но не дальше границы IOC); открытие вне полосы, а
 внутри свечи цена до неё дошла — вход по краю полосы; порядок цен внутри
 этой свечи неизвестен — в ней только стоп (хуже для нас), тейк — со
@@ -298,6 +301,7 @@ class Replay:
         self.wseq = 0
         self.skips: defaultdict[str, int] = defaultdict(int)
         self.rating = core.Rating()   # наш винрейт с китами — по закрытым сделкам повтора
+        self.priority: set[str] = set()   # приоритетные киты (наш винрейт от 75 %)
 
     # правила входа — как Trader.try_enter, без биржи
     def decide(self, s: dict[str, Any], now: int) -> str:
@@ -319,7 +323,8 @@ class Replay:
         if any(b[1] == inst for b in self.busy):
             return "own_same"
         usd, against, _count = self.sig.balance(s["coin"], s["side"], now)
-        if against >= usd:
+        prio = s.get("wallet") in self.priority   # приоритетный кит (наш винрейт от 75 %) — и со слабой стороны
+        if against >= usd and not prio:
             return "bigger_against"   # кит не на сильной стороне (объём китов за 2 часа)
         c = self.px.candle(inst, now)   # now — открытие свечи после сигнала: без взгляда назад
         if c is None:
@@ -328,7 +333,7 @@ class Replay:
         if abs(o * scale / s["ref_px"] - 1) > lv.MATCH_TOL:
             return "other_asset"
         side = s["side"]   # вместе с китом
-        # Полоса входа: от входа кита до +CHASE (лонг — [вход, вход × 1,005],
+        # Полоса входа: от входа кита до +CHASE (лонг — [вход, вход × 1,008],
         # шорт — зеркально); исполнение — с проскальзыванием, но не дальше
         # границы IOC.
         slip = self.a.slippage / 100
@@ -344,14 +349,16 @@ class Replay:
                 return "whale_loss"
             last, entry, touch = ref, ref * (1 + side * slip), True
         else:
-            # Открылась дальше +0,5 %; внутри свечи вернулась к границе — по ней.
+            # Открылась дальше +CHASE; внутри свечи вернулась к границе — по ней.
             if side * ((lo if side > 0 else h) - bound) > 0:
                 return "chase"
             last, entry, touch = bound, bound, True
         if side * (entry - bound) > 0:
             entry = bound   # IOC: за границу проскальзывание не идёт
-        # MA30 3м — по стороне сделки (как живой бот): лонг — цена выше MA30.
-        if core.ma_ok(self.ma30(inst, now, last), last, side) is False:
+        # MA30 3м — главное условие (как живой бот): MA30 пробита — лонг при
+        # цене выше, шорт — ниже; MA нет или цена на ней — не входим.
+        ma = core.ma_ok(self.ma30(inst, now, last), last, side)
+        if ma is False or (ma is None and lv.MA_REQUIRED):
             return "ma30"
         if self.equity <= 0:
             return "no_equity"
@@ -487,6 +494,7 @@ class Replay:
             t = self.trades[i]
             self.equity += t.pnl
             self.rating.add(t.wallets, t.pnl > 0)
+            self.priority = self.rating.priority()
             # Стопы подряд (по времени выхода) — пауза входов, как у живого бота.
             if t.why == "стоп":
                 self.stops_row += 1
@@ -529,7 +537,7 @@ class Replay:
         finally:
             con.close()
             sig.close()
-        self.check_watch(10**17)   # ждущие сигналы — до конца их 15 минут
+        self.check_watch(10**17)   # ждущие сигналы — до конца их 10 минут
         self.settle(10**17)   # закрытые к концу данных — в капитал (открытые — нет)
         self.px.save()
         self.progress({"stage": "готово", "done": total, "total": total, "trades": len(self.trades),

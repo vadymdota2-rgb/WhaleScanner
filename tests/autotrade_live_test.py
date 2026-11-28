@@ -185,11 +185,14 @@ def fill(tid: int, wallet: str, coin: str, side: int, ts: int, usd: float, px: f
 
 
 class Base(unittest.TestCase):
-    CHASE = 0.0       # вход не хуже цены китов; против китов (±1 % лучше) — AgainstTest
+    CHASE = 0.0       # полоса — ровно вход кита (StrategyTest — как в коде)
+    MA_REQUIRED = False
     MAX_OPEN = 3      # до 3 позиций, как в коде (OnePositionTest — лимит 1)
 
     def setUp(self) -> None:
-        for name, value in (("CHASE", self.CHASE), ("MAX_OPEN", self.MAX_OPEN), ("TP", 0.015)):
+        # MA30 обязательна в коде (MA_REQUIRED); сценарии без свечей — как без MA
+        # (обязательность — MaRequiredTest).
+        for name, value in (("CHASE", self.CHASE), ("MAX_OPEN", self.MAX_OPEN), ("TP", 0.015), ("MA_REQUIRED", self.MA_REQUIRED)):
             patcher = mock.patch.object(lv, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -1384,8 +1387,16 @@ class DefaultsTest(Base):
         names = ("CHASE", "TP", "SIGNAL_MS", "WINDOW_MS", "MIN_WHALE_USD", "MAX_OPEN", "COIN_PAUSE_MS")
         got = {x.id: ast.literal_eval(n.value) if isinstance(n.value, ast.Constant) else ast.unparse(n.value)
                for n in tree.body if isinstance(n, ast.Assign) for x in n.targets if isinstance(x, ast.Name) and x.id in names}
-        self.assertEqual(got, {"CHASE": 0.005, "TP": 0.01, "SIGNAL_MS": "10 * 60000", "WINDOW_MS": "2 * 3600000",
+        self.assertEqual(got, {"CHASE": 0.008, "TP": 0.01, "SIGNAL_MS": "10 * 60000", "WINDOW_MS": "2 * 3600000",
                                "MIN_WHALE_USD": 1000, "MAX_OPEN": 3, "COIN_PAUSE_MS": "3 * 3600000"})
+        got_ma = [ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
+                  for x in n.targets if isinstance(x, ast.Name) and x.id == "MA_REQUIRED"]
+        self.assertEqual(got_ma, [True], "MA30 — главное условие")
+        with open(lv.core.__file__, encoding="utf-8") as f:
+            ctree = ast.parse(f.read())
+        prio = [ast.literal_eval(n.value) for n in ctree.body if isinstance(n, ast.Assign)
+                for x in n.targets if isinstance(x, ast.Name) and x.id == "PRIORITY_WINRATE"]
+        self.assertEqual(prio, [0.75])
         for gone in ("AGAINST", "LOCK_PCT", "STALL_MS", "MIN_WHALES"):
             self.assertFalse(hasattr(lv, gone), f"{gone} — правила больше нет")
 
@@ -1541,10 +1552,10 @@ class CandlesErrorTest(Base):
 
 class StrategyTest(Base):
     """Стратегия владельца 28.11.2026, вечер — со значениями из кода: один
-    кит, вход от его входа до +0,5 %, стоп 0,5 % от входа КИТА, тейк +1 % от
+    кит, вход от его входа до +0,8 %, стоп 0,5 % от входа КИТА, тейк +1 % от
     НАШЕГО входа, сигнал ждёт цену 10 минут."""
 
-    CHASE = 0.005
+    CHASE = 0.008
 
     def setUp(self) -> None:
         super().setUp()
@@ -1557,12 +1568,12 @@ class StrategyTest(Base):
         return [fill(1, "0xa", "BTC", side, self.now - ago * MIN, usd, 100_000)]
 
     def test_long_in_band_stop_from_whale_tp_from_us(self) -> None:
-        self.ex.last["BTC-USDT-SWAP"] = 100_400.0       # +0,4 % от входа кита — в полосе
+        self.ex.last["BTC-USDT-SWAP"] = 100_400.0       # +0,4 % от входа кита — в полосе (до +0,8 %)
         tr = self.trader(self.one())
         self.on()
         tr.step()
         [m] = self.market_orders()
-        self.assertEqual((m["side"], m["ordType"], m["px"]), ("buy", "ioc", "100500"), "граница IOC — вход кита +0,5 %")
+        self.assertEqual((m["side"], m["ordType"], m["px"]), ("buy", "ioc", "100800"), "граница IOC — вход кита +0,8 %")
         op = self.state()["open"]
         self.assertEqual(op["px"], 100_400.0)
         self.assertAlmostEqual(op["stop"], 99_500.0, msg="стоп — 0,5 % от входа кита, не от нашего")
@@ -1574,13 +1585,13 @@ class StrategyTest(Base):
         self.on()
         tr.step()
         [m] = self.market_orders()
-        self.assertEqual((m["side"], m["px"]), ("sell", "99500"))
+        self.assertEqual((m["side"], m["px"]), ("sell", "99200"))
         op = self.state()["open"]
         self.assertAlmostEqual(op["stop"], 100_500.0)
         self.assertAlmostEqual(op["tp"], 98_703.0)
 
     def test_outside_band_waits_then_enters(self) -> None:
-        """Цена хуже входа кита (он в минусе) — ждём; дальше +0,5 % — ждём; в
+        """Цена хуже входа кита (он в минусе) — ждём; дальше +0,8 % — ждём; в
         полосе через 4 минуты, без новых сделок китов — входим."""
         self.ex.last["BTC-USDT-SWAP"] = 99_900.0
         tr = self.trader(self.one())
@@ -1588,7 +1599,7 @@ class StrategyTest(Base):
         tr.step()
         self.assertEqual(self.state()["last_skip"]["code"], "whale_loss")
         self.now += 2 * MIN
-        self.ex.last["BTC-USDT-SWAP"] = 100_600.0
+        self.ex.last["BTC-USDT-SWAP"] = 100_900.0
         tr.step()
         self.assertEqual(self.state()["last_skip"]["code"], "chase")
         self.assertEqual(self.market_orders(), [])
@@ -1629,6 +1640,78 @@ class StrategyTest(Base):
         tr2 = lv.Trader(lv.Okx("K", "S", "P", False, self.ex), lv.Signals(self.db), self.dir,
                         clock=lambda: self.now, log=self.logs.append)
         self.assertNotIn("exit", tr2.st["opens"][0])
+
+
+class MaRequiredTest(Base):
+    """MA30 — главное условие (правило владельца 28.11.2026): MA нет (меньше
+    30 свечей) или цена ровно на ней — не входим; пробита — входим."""
+
+    MA_REQUIRED = True
+
+    def test_no_ma_no_entry(self) -> None:
+        tr = self.trader(self.whales())
+        self.on()
+        tr.step()
+        self.assertEqual(self.market_orders(), [])
+        sk = self.state()["last_skip"]
+        self.assertEqual(sk["code"], "ma30")
+        self.assertIn("не посчитана (свечей меньше 30) — MA30 должна быть пробита", sk["why"])
+
+    def test_price_on_ma_no_entry_broken_enters(self) -> None:
+        self.ex.ma["BTC-USDT-SWAP"] = 100_000.0       # MA = цена — не пробита
+        tr = self.trader(self.whales())
+        self.on()
+        tr.step()
+        self.assertEqual(self.market_orders(), [])
+        self.assertIn("ровно на ней", self.state()["last_skip"]["why"])
+        self.ex.ma["BTC-USDT-SWAP"] = 99_000.0        # ниже цены — пробита для лонга
+        self.now += 5_000
+        tr.step()
+        self.assertEqual(len(self.market_orders()), 1)
+
+
+class PriorityTest(Base):
+    """Приоритетный кит (наш винрейт с ним от 75 %, от 5 сделок): его сигнал
+    первым и с ним входим, даже если его сторона не сильная."""
+
+    def history(self, wallet: str, wins: int, n: int) -> None:
+        path = os.path.join(self.dir, "live", "trades.jsonl")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            for i in range(n):
+                f.write(json.dumps({"coin": "X", "pnl": 5.0 if i < wins else -3.0, "wallets": [wallet]}) + "\n")
+
+    def rows(self) -> list[tuple]:
+        return [fill(9, "0xs", "BTC", -1, self.now - 30 * MIN, 900_000, 100_000),     # шорты сильнее
+                fill(1, "0xa", "BTC", 1, self.now - MIN, 50_000, 100_000)]
+
+    def test_priority_whale_enters_from_weak_side(self) -> None:
+        self.history("0xa", 4, 5)                     # 80 %
+        tr = self.trader(self.rows())
+        self.on()
+        tr.step()
+        [m] = self.market_orders()
+        self.assertEqual(m["side"], "buy")
+        op = self.state()["open"]
+        self.assertEqual(op["priority"], "0xa")
+        self.assertTrue(any("приоритетный кит 0xa… (наш винрейт с ним 80 %)" in e for e in self.state()["events"]))
+
+    def test_below_75_is_not_priority(self) -> None:
+        self.history("0xa", 3, 5)                     # 60 %
+        tr = self.trader(self.rows())
+        self.on()
+        tr.step()
+        self.assertEqual(self.market_orders(), [])
+        self.assertEqual(self.state()["last_skip"]["code"], "bigger_against")
+
+    def test_priority_signal_first(self) -> None:
+        """Обычный кит BTC свежее, приоритетный по STX — раньше: STX первым."""
+        self.history("0xp", 4, 5)
+        tr = self.trader([fill(10, "0xp", "STX", 1, self.now - 4 * MIN, 50_000, 0.5),
+                          fill(1, "0xb", "BTC", 1, self.now - MIN, 50_000, 100_000)])
+        self.on()
+        tr.step()
+        self.assertEqual([m["instId"] for m in self.market_orders()], ["STX-USDT-SWAP", "BTC-USDT-SWAP"])
 
 
 class MaTest(Base):
@@ -1748,13 +1831,17 @@ class RatingTest(Base):
         self.assertEqual(r.best(["0xd", "0xa"]), 0.8, "у сигнала — лучший кит")
         self.assertEqual(r.best([]), -1.0)
         self.assertEqual(r.best(None), -1.0)
-        self.assertEqual(r.priority(), set(), "80 % — не приоритетный")
+        self.assertEqual(r.priority(), {"0xa"}, "80 % — приоритетный (порог 75 %)")
         r2 = lv.core.Rating()
-        for i in range(10):
-            r2.add(["0xc"], i < 9)
-        self.assertEqual(r2.priority(), set(), "ровно 90 % — ещё нет (нужно выше)")
+        for i in range(8):
+            r2.add(["0xc"], i < 5)                   # 62,5 %
+        self.assertEqual(r2.priority(), set(), "ниже 75 % — нет")
         r2.add(["0xc"], True)
-        self.assertEqual(r2.priority(), {"0xc"})
+        r2.add(["0xc"], True)
+        r2.add(["0xc"], True)                        # 8 из 11 — 72,7 %
+        self.assertEqual(r2.priority(), set())
+        r2.add(["0xc"], True)                        # 9 из 12 — ровно 75 %
+        self.assertEqual(r2.priority(), {"0xc"}, "ровно 75 % — уже приоритетный")
 
     def test_loaded_from_trades_and_junk_ignored(self) -> None:
         self.history(["0xa"], 5, 5)
