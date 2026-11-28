@@ -287,11 +287,11 @@ class ReplayTest(unittest.TestCase):
             self.cache += str(int(hist))
 
     def test_one_big_against_blocks_small_side(self) -> None:
-        """Сильная сторона — шорты: кошелёк набрал 9 000 $ за 2 часа сделками
-        по 900 $ раз в 11 минут (за любые 10 минут — меньше 1000 $, сигнала
-        у него нет); лонги-киты по 1500 $ (слабая сторона) — «bigger_against»."""
-        shorts = [opn(100 + i, "0xs", "BTC", -1, T - (110 - 11 * i) * MIN, 900, 100_000) for i in range(10)]
-        longs = [opn(1, "0xa", "BTC", 1, T - 2 * MIN, 1500, 100_000), opn(2, "0xb", "BTC", 1, T, 1500, 100_000)]
+        """Сильная сторона — шорты: кошелёк набрал 27 000 $ за 2 часа сделками
+        по 2700 $ раз в 11 минут (за любые 10 минут — меньше 3000 $, сигнала
+        у него нет); лонги-киты по 4500 $ (слабая сторона) — «bigger_against»."""
+        shorts = [opn(100 + i, "0xs", "BTC", -1, T - (110 - 11 * i) * MIN, 2700, 100_000) for i in range(10)]
+        longs = [opn(1, "0xa", "BTC", 1, T - 2 * MIN, 4500, 100_000), opn(2, "0xb", "BTC", 1, T, 4500, 100_000)]
         r = self.go(shorts + longs, step_price(100_000, [(T + 60 * MIN, 0.016)]))
         self.assertEqual(r["trades"], [])
         self.assertGreater(r["skips"]["bigger_against"], 0)
@@ -487,9 +487,9 @@ class ReplayTest(unittest.TestCase):
             self.cache += str(after)
 
     def test_whale_vwap_rounding_still_in_band(self) -> None:
-        """Вход кита 500 $ + 800 $ по 100 000 — в дробях 99 999,99999999999:
+        """Вход кита 1000 $ + 2500 $ по 100 000 — в дробях 99 999,99999999999:
         открытие 100 000 — в полосе (допуск PX_EPS), а не «дальше полосы»."""
-        rows = [opn(1, "0xa", "BTC", 1, T - MIN, 500, 100_000), opn(2, "0xa", "BTC", 1, T, 800, 100_000)]
+        rows = [opn(1, "0xa", "BTC", 1, T - MIN, 1000, 100_000), opn(2, "0xa", "BTC", 1, T, 2500, 100_000)]
         r = self.go(rows, step_price(100_000, [(T + 60 * MIN, 0.016)]))
         [t] = r["trades"]
         self.assertEqual(t.why, "тейк")

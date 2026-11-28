@@ -501,16 +501,18 @@ class TradeTest(Base):
 
     def test_one_whale_enters_with_his_entry(self) -> None:
         """Один кит — сигнал (правило владельца 28.11.2026, вечер): две его
-        сделки за 10 минут по 600 $ (вместе — кит) — вход кита — их средняя;
+        сделки за 10 минут по 1800 $ (вместе — кит, от 3000 $) — вход кита — их средняя;
         стоп — от неё."""
-        rows = [fill(1, "0xa", "BTC", 1, self.now - 3 * MIN, 600, 100_000), fill(2, "0xa", "BTC", 1, self.now - MIN, 600, 100_000)]
+        rows = [fill(1, "0xa", "BTC", 1, self.now - 3 * MIN, 1800, 100_000), fill(2, "0xa", "BTC", 1, self.now - MIN, 1800, 100_000)]
         tr = self.trader(rows)
         self.on()
         tr.step()
         [m] = self.market_orders()
         self.assertEqual(m["side"], "buy")
         op = self.state()["open"]
-        self.assertEqual((op["wallets"], op["ref_px"], op["stop"]), ({"0xa": self.now - 3 * MIN}, 100_000.0, 98_500.0))
+        self.assertEqual(op["wallets"], {"0xa": self.now - 3 * MIN})
+        self.assertAlmostEqual(op["ref_px"], 100_000.0, places=6)
+        self.assertAlmostEqual(op["stop"], 98_500.0, places=6)
 
     def test_switch_off_no_entry(self) -> None:
         tr = self.trader(self.whales())
@@ -670,24 +672,24 @@ class SignalsTest(Base):
 
     def test_window_drops_whales_older_than_two_hours(self) -> None:
         """Сильная сторона — за 2 часа: шорт-кит 3 часа назад в объём уже не
-        входит; вход кита — средняя его сделок за 10 минут (600 $ по 100 000 и
-        600 $ по 101 000 — 100 497,5)."""
+        входит; вход кита — средняя его сделок за 10 минут (1800 $ по 100 000 и
+        1800 $ по 101 000 — 100 497,5); 2700 $ — не кит."""
         make_db(self.db, [fill(1, "0xs", "BTC", -1, self.now - 3 * 60 * MIN, 9_000_000, 100_000),
-                          fill(2, "0xa", "BTC", 1, self.now - 2 * MIN, 600, 100_000),
-                          fill(3, "0xa", "BTC", 1, self.now - MIN, 600, 101_000),
-                          fill(4, "0xc", "BTC", 1, self.now - MIN, 900, 100_000)])
+                          fill(2, "0xa", "BTC", 1, self.now - 2 * MIN, 1800, 100_000),
+                          fill(3, "0xa", "BTC", 1, self.now - MIN, 1800, 101_000),
+                          fill(4, "0xc", "BTC", 1, self.now - MIN, 2700, 100_000)])
         sig = lv.Signals(self.db)
         [s] = sig.poll(self.now)
-        self.assertEqual((s["wallet"], s["usd_against"], s["usd"]), ("0xa", 0.0, 1200.0))
-        self.assertAlmostEqual(s["ref_px"], 1200 / (600 / 100_000 + 600 / 101_000), places=6)
+        self.assertEqual((s["wallet"], s["usd_against"], s["usd"]), ("0xa", 0.0, 3600.0))
+        self.assertAlmostEqual(s["ref_px"], 3600 / (1800 / 100_000 + 1800 / 101_000), places=6)
 
     def test_signal_volume_only_last_two_hours(self) -> None:
         """Объём китов в сигнале — за 2 часа до его сделки: кит той же стороны
         3 часа назад уже не в нём."""
         sig = lv.Signals(self.db)
         self.assertEqual(len(sig.feed([fill(1, "0xs", "BTC", 1, self.now - 3 * 60 * MIN, 9_000_000, 100_000)])), 1)
-        [s] = sig.feed([fill(2, "0xa", "BTC", 1, self.now, 1200, 100_000)])
-        self.assertEqual((s["usd"], s["whales"]), (1200.0, 1))
+        [s] = sig.feed([fill(2, "0xa", "BTC", 1, self.now, 3600, 100_000)])
+        self.assertEqual((s["usd"], s["whales"]), (3600.0, 1))
 
 class OrderTypeTest(Base):
     def test_entry_market_ioc_exit_limit_at_tp(self) -> None:
@@ -967,10 +969,10 @@ class BiggerSideTest(Base):
         [m] = self.market_orders()
         self.assertEqual(m["side"], "buy")
 
-    def test_whale_from_1000_exactly(self) -> None:
-        """Кит — кошелёк от 1000 $ в окне: двое по 1000 $ — сигнал; двое по
-        999 $ — не киты, сигнала нет."""
-        for usd, enters in ((1000, True), (999, False)):
+    def test_whale_from_3000_exactly(self) -> None:
+        """Кит — кошелёк от 3000 $ (правило владельца 28.11.2026, вечер; было
+        1000 $): двое по 3000 $ — сигнал; двое по 2999 $ — не киты, сигнала нет."""
+        for usd, enters in ((3000, True), (2999, False)):
             self.ex = FakeOkx()
             tr = self.trader(self.whales(usd=usd))
             self.on()
@@ -980,8 +982,8 @@ class BiggerSideTest(Base):
             if os.path.exists(os.path.join(self.dir, "live", "state.json")):
                 os.remove(os.path.join(self.dir, "live", "state.json"))
 
-    def test_small_against_wallets_under_1000_do_not_count(self) -> None:
-        """Против — только киты (кошелёк от 1000 $): мелочь против не мешает."""
+    def test_small_against_wallets_under_3000_do_not_count(self) -> None:
+        """Против — только киты (кошелёк от 3000 $): мелочь против не мешает."""
         crumbs = [fill(200 + i, f"0xc{i}", "BTC", -1, self.now - 30 * MIN + i, 900, 100_000) for i in range(50)]
         tr = self.trader(crumbs + self.whales())
         self.on()
@@ -1397,7 +1399,7 @@ class DefaultsTest(Base):
         got = {x.id: ast.literal_eval(n.value) if isinstance(n.value, ast.Constant) else ast.unparse(n.value)
                for n in tree.body if isinstance(n, ast.Assign) for x in n.targets if isinstance(x, ast.Name) and x.id in names}
         self.assertEqual(got, {"CHASE": 0.008, "TP": 0.02, "SIGNAL_MS": "10 * 60000", "WINDOW_MS": "2 * 3600000",
-                               "MIN_WHALE_USD": 1000, "MAX_OPEN": 3, "COIN_PAUSE_MS": "3 * 3600000"})
+                               "MIN_WHALE_USD": 3000, "MAX_OPEN": 3, "COIN_PAUSE_MS": "3 * 3600000"})
         got_ma = [ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
                   for x in n.targets if isinstance(x, ast.Name) and x.id == "MA_REQUIRED"]
         self.assertEqual(got_ma, [True], "MA30 — главное условие")
@@ -1899,12 +1901,12 @@ class EdgeTest(Base):
         return [o for o in self.ex.orders if o["ordType"] == "ioc"]
 
     def test_whale_vwap_rounding_still_in_band(self) -> None:
-        """Вход кита — средняя 500 $ и 800 $ по 100 000: в дробях выходит
+        """Вход кита — средняя 1000 $ и 2500 $ по 100 000: в дробях выходит
         99 999,99999999999 — цена 100 000 ровно на его входе, а не «дальше
         полосы»: допуск PX_EPS на погрешность дроби."""
-        tr = self.trader([fill(1, "0xa", "BTC", 1, self.now - 2 * MIN, 500, 100_000),
-                          fill(2, "0xa", "BTC", 1, self.now - MIN, 800, 100_000)])
-        self.assertLess(1300 / (0.005 + 0.008), 100_000)
+        tr = self.trader([fill(1, "0xa", "BTC", 1, self.now - 2 * MIN, 1000, 100_000),
+                          fill(2, "0xa", "BTC", 1, self.now - MIN, 2500, 100_000)])
+        self.assertLess(3500 / (0.01 + 0.025), 100_000)
         self.on()
         tr.step()
         self.assertEqual(len(self.ioc()), 1, self.state().get("last_skip"))
