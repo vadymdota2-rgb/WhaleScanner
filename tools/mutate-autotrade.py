@@ -72,6 +72,8 @@ MUTS = [
     ("MATCH_TOL = 0.10", "MATCH_TOL = 0.02", "другой актив — расхождение цен больше 10 %"),
     # Правила владельца
     ('MAX_OPEN = 1   #', 'MAX_OPEN = 2   #', "своих позиций — до 3"),
+    ('        st["opens"] = opens[:OPENS_KEEP]', '        st["opens"] = opens[:MAX_OPEN]', "записи позиций — не по MAX_OPEN"),
+    ('OPENS_KEEP = 3 ', 'OPENS_KEEP = 4 ', "записей позиций — не больше 3"),
     ("    if bts.proc is not None:\n        bts.restart_for_update()", "    if False:\n        bts.restart_for_update()", "код обновился — пересчёт заново новым кодом"),
     ("    if mtimes(me) == stamp:\n        return False", "    if True:\n        return False", "код обновился — служба перезапускается"),
     ("        self._done(None, \"код обновился — пересчёт начат заново новой версией\")\n        with open(", "        self._done(None, \"код обновился — пересчёт начат заново новой версией\")\n        if False:\n          with open(", "код обновился — пересчёт заказан заново"),
@@ -85,7 +87,6 @@ MUTS = [
     ("            if not inst or inst in mine or inst == waiting or time.time()", "            if not inst or inst == waiting or time.time()", "сверка: свои записанные — не принимать заново"),
     ("waiting = str(e.get(\"inst\")) if isinstance(e, dict) and e.get(\"limit\") else \"\"", "waiting = \"\"", "сверка: висящий лимит входа — его позицию не принимать"),
     ("                    or any(o[\"inst\"] == op[\"inst\"] for o in opens):", "                    or False:", "состояние: повтор бумаги — одна запись"),
-    ("        st[\"opens\"] = opens[:MAX_OPEN]", "        st[\"opens\"] = opens", "состояние: не больше 3 позиций"),
     ("else [got_open] if got_open is not None else []", "else []", "состояние прежней версии (open) — подхватывается"),
     ("        self.st[\"opens\"] = [o for o in self.st[\"opens\"] if (o[\"inst\"], o[\"side\"]) != (op[\"inst\"], op[\"side\"])]\n", "",
      "закрытая — из своих позиций"),

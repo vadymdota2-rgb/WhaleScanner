@@ -377,6 +377,11 @@ class MultiTest(Base):
         tr5 = lv.Trader(lv.Okx("K", "S", "P", False, self.ex), lv.Signals(self.db), self.dir,
                         clock=lambda: self.now, log=self.logs.append)
         self.assertEqual(len(tr5.st["opens"]), 3)
+        # Позиций меньше в правилах (1), чем открыто прежними (3), — записи не выпадают.
+        with mock.patch.object(lv, "MAX_OPEN", 1):
+            tr6 = lv.Trader(lv.Okx("K", "S", "P", False, self.ex), lv.Signals(self.db), self.dir,
+                            clock=lambda: self.now, log=self.logs.append)
+        self.assertEqual(len(tr6.st["opens"]), 3)
 
     def test_recorded_own_never_readopted(self) -> None:
         """Сверка после перезапуска: на счёте две свои записанные и ручная
