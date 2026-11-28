@@ -22,10 +22,11 @@
   но не выше 10;
 - дальше — всё как он: долил — доливаем, закрыл часть — закрываем ту же
   долю, закрыл или развернул — закрываем по рынку (только на закрытие);
-- его тейки и стопы — тоже: раз в минуту (COPY_TPSL_SEC) его открытые
-  ордера с Hyperliquid (один кошелёк, только пока копия открыта) — на OKX
-  условные ордера на тех же ценах и в той же доле позиции; своих тейка и
-  стопа нет (TP = 0, core.STOP_PCT = 0).
+- зеркало — по времени, а не по цене: раз в 30 секунд (COPY_POLL_SEC) его
+  позиция по бумаге прямо с Hyperliquid (один кошелёк, только пока копия
+  открыта) — сработал его тейк или стоп, закрыл руками, долил — мы сразу так
+  же (база бота — запасной путь); своих тейка и стопа нет (TP = 0,
+  core.STOP_PCT = 0).
 
 Прежние правила (стратегия 28.11.2026, вечер — «1 кит, сильная сторона»;
 включаются FILTERS, тейк — TP, стоп — core.STOP_PCT):
@@ -90,7 +91,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from datetime import datetime, timezone
-from decimal import ROUND_CEILING, ROUND_DOWN, ROUND_FLOOR, ROUND_HALF_EVEN, Decimal
+from decimal import ROUND_CEILING, ROUND_DOWN, ROUND_FLOOR, Decimal
 from typing import Any, TextIO
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -126,10 +127,11 @@ MAX_SLIP = 0.005   # без фильтров: IOC — не дальше 0,5 % о
 COPY = True
 COPY_MAX_MARGIN = 0.5    # доля капитала в марже одной позиции — не больше 50 % (его «всё в одну» — не наша)
 COPY_MIN_STEP = 0.05     # подстройка объёма — от 5 % позиции (мелочь не гоняем ордерами)
-# Тейки и стопы трейдера (правило владельца 28.11.2026, ночь: «тейки и стопы
-# так же повторяем», «раз в минуту»): его открытые ордера с Hyperliquid —
-# один запрос раз в минуту, только по трейдеру открытой копии.
-COPY_TPSL_SEC = 60
+# Зеркало по времени (правило владельца 28.11.2026, ночь: «зеркалить будем по
+# времени, а не по цене, опрашивать раз в 30 секунд»): позиция трейдера —
+# прямо с Hyperliquid, один запрос раз в 30 секунд, только по трейдеру
+# открытой копии; его тейки и стопы видны как изменение позиции.
+COPY_POLL_SEC = 30
 HL_INFO = "https://api.hyperliquid.xyz/info"
 
 # Правила «1 кит, сильная сторона» (28.11.2026, вечер); сигнал — и для лучших.
@@ -263,7 +265,7 @@ def http_transport(method: str, url: str, headers: dict[str, str], body: bytes |
 
 
 def hl_info(payload: dict[str, Any]) -> Any:
-    """Публичный запрос к Hyperliquid (без ключей): открытые ордера трейдера.
+    """Публичный запрос к Hyperliquid (без ключей): позиция трейдера.
     Без прокси и перенаправлений, ответ — не больше MAX_REPLY."""
     req = urllib.request.Request(HL_INFO, data=json.dumps(payload).encode(), method="POST",
                                  headers={"Content-Type": "application/json", "Accept-Encoding": "identity",
@@ -429,22 +431,6 @@ class Okx:
     def history(self, inst: str) -> list[dict[str, Any]]:
         """Последние ордера по бумаге (за 7 дней) — чтобы узнать свои по метке clOrdId."""
         return self.call("GET", "/api/v5/trade/orders-history", {"instType": inst_type(inst), "instId": inst, "limit": "50"})
-
-    def algo_order(self, body: dict[str, Any]) -> str:
-        """Условный ордер (тейк или стоп по рынку при цене срабатывания)."""
-        d = self.call("POST", "/api/v5/trade/order-algo", body=body)
-        return str(d[0].get("algoId") or "") if d else ""
-
-    def algos_pending(self, inst: str) -> list[dict[str, Any]]:
-        return self.call("GET", "/api/v5/trade/orders-algo-pending",
-                         {"ordType": "conditional", "instType": inst_type(inst), "instId": inst})
-
-    def algo(self, algo_id: str) -> dict[str, Any]:
-        d = self.call("GET", "/api/v5/trade/order-algo", {"algoId": algo_id})
-        return d[0] if d else {}
-
-    def cancel_algos(self, inst: str, ids: list[str]) -> None:
-        self.call("POST", "/api/v5/trade/cancel-algos", body=[{"algoId": i, "instId": inst} for i in ids])
 
     def closed(self, inst: str) -> list[dict[str, Any]]:
         return self.call("GET", "/api/v5/account/positions-history", {"instType": inst_type(inst), "instId": inst})
@@ -1231,7 +1217,6 @@ class Trader:
                  else "закрыта",
                  "wallets": sorted(w for w in op.get("wallets") or {} if isinstance(w, str)),
                  **({"fade": True} if op.get("fade") else {})}   # против китов — для рейтинга
-        self._copy_cancel_algos(op)   # тейк или стоп трейдера, что остался, — снять
         with open(os.path.join(self.dir, "trades.jsonl"), "a", encoding="utf-8") as f:
             f.write(json.dumps(trade, ensure_ascii=False) + "\n")
         if self._rated(trade):
@@ -1270,7 +1255,6 @@ class Trader:
                 return
             op["exit"] = {"at": now, "tried": 0, "why": why, "kind": kind}
             self.event(f"{op['inst']}: {why} — закрываю позицию бота по рынку")
-            self._copy_cancel_algos(op)
         if now - num(op["exit"].get("tried")) < 60_000:
             return
         op["exit"]["tried"] = now
@@ -1332,25 +1316,17 @@ class Trader:
         наш объём в той же пропорции к нашему начальному, что его к его
         начальному (долил — доливаем, закрыл часть — закрываем ту же долю)."""
         cp = op["copy"]
-        if cp.get("algos"):
-            why = self._copy_algos_check(op)
-            if why:
-                return why
+        why = self._copy_hl(op)
+        if why:
+            return why
         try:
             rows = self.sig.wallet_fills(cp["wallet"], str(op["coin"]), int(cp["ts"]), int(cp["tid"]))
         except (OSError, sqlite3.Error):
             return ""
-        pend: dict[str, float] = cp.setdefault("pend", {})
-        for tid, ts, start, sz, sd, oid in rows:
+        for tid, ts, start, sz, sd, _oid in rows:
             cp["ts"], cp["tid"] = int(ts), int(tid)
-            # Его тейк или стоп, который у нас уже сработал, исполнился и у
-            # него — эта доля уже учтена (не закрывать второй раз).
-            if str(oid) in pend:
-                left = pend[str(oid)] - (core.size_nanos(sz) or 0)
-                if left > 0:
-                    pend[str(oid)] = left
-                else:
-                    pend.pop(str(oid))
+            if int(ts) <= num(cp.get("hl_ts")):
+                continue   # уже в снимке позиции с Hyperliquid (база пишет его сделки позже)
             after = core.position_after(start, sz, sd)
             if after is None:
                 continue
@@ -1359,134 +1335,43 @@ class Trader:
                         "выходим вместе с ним")
             cp["his_now"] = abs(after)
         if num(cp.get("his0")) > 0 and num(cp.get("our0")) > 0:
-            his = max(0.0, num(cp["his_now"]) - sum(pend.values()))
-            self._copy_resize(op, num(cp["our0"]) * his / num(cp["his0"]))
-        self._copy_tpsl(op)
+            self._copy_resize(op, num(cp["our0"]) * num(cp["his_now"]) / num(cp["his0"]))
         return ""
 
-    def _copy_tpsl(self, op: dict[str, Any]) -> None:
-        """Тейки и стопы трейдера по этой бумаге (раз в COPY_TPSL_SEC, с
-        Hyperliquid) — у нас условными ордерами на тех же ценах и в той же
-        доле позиции (весь объём — если у него «на всю позицию»). Изменились —
-        наши снять и поставить заново; Hyperliquid не ответил — как было."""
+    def _copy_hl(self, op: dict[str, Any]) -> str:
+        """Позиция трейдера по бумаге прямо с Hyperliquid — раз в
+        COPY_POLL_SEC: 0 или разворот — причина выхода; иначе — его позиция
+        сейчас (наш объём подстроит _copy_resize). Не ответил или ответ не
+        похож на состояние счёта — как было (позицию не закрываем по сбою)."""
         cp, now = op["copy"], self.clock()
-        if now - num(cp.get("tpsl_at")) < COPY_TPSL_SEC * 1000:
-            return
-        cp["tpsl_at"] = now
+        if now - num(cp.get("hl_at")) < COPY_POLL_SEC * 1000:
+            return ""
+        cp["hl_at"] = now
         coin = str(op["coin"])
         try:
-            got = self.hl({"type": "frontendOpenOrders", "user": cp["wallet"],
+            got = self.hl({"type": "clearinghouseState", "user": cp["wallet"],
                            **({"dex": coin.split(":", 1)[0]} if ":" in coin else {})})
         except (OkxError, OSError, ValueError) as e:
-            self._log(f"[AUTO-LIVE] ордера трейдера не получены — {e}; повтор через минуту")
-            return
-        if not isinstance(got, list):
-            return
-        ins = self.instruments().get(op["inst"], {})
-        lot, min_sz = dec(ins.get("lotSz")), dec(ins.get("minSz"))
-        pend: dict[str, float] = cp.get("pend") or {}
-        # Его позиция без ордеров, что у нас уже сработали (у него ещё висят).
-        cur, his_now = size_of(op.get("size")), num(cp.get("his_now")) - sum(pend.values())
-        if lot is None or min_sz is None or cur <= 0 or his_now <= 0:
-            return
-        _base, scale = core.okx_candidate(coin)
-        want: list[dict[str, Any]] = []
-        for o in got:
-            if not isinstance(o, dict) or o.get("coin") != coin or o.get("side") != ("A" if op["side"] > 0 else "B"):
-                continue   # другая бумага или ордер не на закрытие нашей стороны
-            trig, whole = o.get("isTrigger") is True, o.get("isPositionTpsl") is True
-            if not (trig or whole or o.get("reduceOnly") is True) or str(o.get("oid")) in pend:
-                continue   # не тейк и не стоп — или у нас он уже сработал
-            px = num(o.get("triggerPx") if trig else o.get("limitPx")) / scale
-            if px <= 0:
-                continue
-            typ = str(o.get("orderType", ""))
-            kind = "sl" if "Stop" in typ else "tp" if "Take Profit" in typ else (
-                "tp" if op["side"] * (px - num(op["px"])) > 0 else "sl")
-            his_sz = core.size_nanos(o.get("sz")) or 0
-            share = 1.0 if whole or his_sz <= 0 else min(1.0, his_sz / his_now)
-            sz = round_step(float(cur) * share, lot, ROUND_DOWN)
-            if sz < min_sz or sz <= 0:
-                continue
-            want.append({"kind": kind, "px": fmt_dec(round_step(px, ins.get("tickSz", "0.0001"), ROUND_HALF_EVEN)),
-                         "sz": fmt_dec(sz), "oid": str(int(num(o.get("oid")))), "his": his_now * share})
-        sig = sorted([w["kind"], w["px"], w["sz"]] for w in want)
-        if sig == cp.get("tpsl_sig"):
-            return
-        if not self._copy_cancel_algos(op):
-            return   # снять прежние не вышло — новые не ставим (не было бы двойных), повтор через минуту
-        failed = False
-        for i, w in enumerate(want):
-            body = {"instId": op["inst"], "tdMode": "cross", "side": "sell" if op["side"] > 0 else "buy",
-                    "ordType": "conditional", "sz": w["sz"], "algoClOrdId": f"{TAG}{w['kind']}{now % 10**12}{i}",
-                    **({"tpTriggerPx": w["px"], "tpOrdPx": "-1"} if w["kind"] == "tp" else {"slTriggerPx": w["px"], "slOrdPx": "-1"}),
-                    **self._ps(op["side"])}
-            if self.pos_mode != "long_short_mode":
-                body["reduceOnly"] = True
-            try:
-                cp.setdefault("algos", []).append({"id": self.okx.algo_order(body), **w})
-            except OkxError as e:
-                failed = True
-                self.event(f"{op['inst']}: {'тейк' if w['kind'] == 'tp' else 'стоп'} как у трейдера не поставлен — {e}")
-        cp["tpsl_sig"] = None if failed else sig
-        self.event(f"{op['inst']}: тейки и стопы как у трейдера — "
-                   + (", ".join(f"{'тейк' if w['kind'] == 'tp' else 'стоп'} {w['px']} × {w['sz']}" for w in want)
-                      if want else "у него нет — у нас тоже нет"))
-        self.save()
-
-    def _copy_cancel_algos(self, op: dict[str, Any]) -> bool:
-        """Снять наши тейки и стопы этой копии; не вышло — False (повтор позже)."""
-        cp = op.get("copy")
-        if not isinstance(cp, dict):
-            return True
-        ids = [str(a.get("id")) for a in (cp.get("algos") or []) if a.get("id")]
-        if not ids:
-            return True
-        try:
-            self.okx.cancel_algos(op["inst"], ids)
-        except OkxError as e:
-            self.event(f"{op['inst']}: снять тейк или стоп как у трейдера не вышло — {e}")
-            return False
-        cp["algos"], cp["tpsl_sig"] = [], None
-        return True
-
-    def _copy_algos_check(self, op: dict[str, Any]) -> str:
-        """Наши тейки и стопы как у трейдера: сработал — объём и итог сделки
-        с учётом исполнения, его ордер — в ожидании (его исполнение не
-        закроет у нас второй раз); закрыто всё — причина выхода."""
-        cp = op["copy"]
-        try:
-            live = {str(a.get("algoId")) for a in self.okx.algos_pending(op["inst"])}
-        except OkxError:
+            self._log(f"[AUTO-LIVE] позиция трейдера не получена — {e}; повтор через {COPY_POLL_SEC} с")
             return ""
-        for a in list(cp["algos"]):
-            if a["id"] in live:
-                continue
-            try:
-                d = self.okx.algo(a["id"])
-            except OkxError:
-                continue
-            if d.get("state") in ("live", "pause", "partially_effective"):
-                continue
-            cp["algos"].remove(a)
-            cp["tpsl_sig"] = None
-            o = self.okx.get_order(op["inst"], str(d.get("ordId"))) if d.get("state") == "effective" and d.get("ordId") else {}
-            q = size_of(o.get("accFillSz"))
-            cur = size_of(op.get("size"))
-            if q <= 0 or cur <= 0:
-                continue
-            size = float(max(cur - q, Decimal(0)))
-            cp["realized"] = num(cp.get("realized")) + num(o.get("pnl"))
-            cp["fees"] = num(cp.get("fees")) + num(o.get("fee"))
-            pend = cp.setdefault("pend", {})
-            pend[a["oid"]] = num(pend.get(a["oid"])) + num(a["his"]) * float(q) / num(a["sz"], 1.0)
-            op["notional"] = round(num(op["notional"]) * size / float(cur), 2)
-            op["size"] = size
-            self.event(f"{op['inst']}: сработал {'тейк' if a['kind'] == 'tp' else 'стоп'} {a['px']} как у трейдера — "
-                       f"закрыто {fmt_dec(q)}, осталось {fmt_dec(Decimal(repr(size)))}")
-            self.save()
-        if size_of(op.get("size")) <= 0:
-            return f"тейк или стоп как у трейдера {cp['wallet'][:10]}… закрыл позицию"
+        if not (isinstance(got, dict) and isinstance(got.get("marginSummary"), dict)
+                and isinstance(got.get("assetPositions"), list)):
+            return ""
+        szi = Decimal(0)
+        for ap in got["assetPositions"]:
+            pos = ap.get("position") if isinstance(ap, dict) else None
+            if isinstance(pos, dict) and pos.get("coin") == coin:
+                try:
+                    szi = Decimal(str(pos.get("szi")))
+                except ArithmeticError:
+                    return ""   # размер — мусор: как было
+                if not szi.is_finite():
+                    return ""
+        cp["hl_ts"] = now
+        if szi == 0 or (szi > 0) != (op["side"] > 0):
+            return (f"трейдер {cp['wallet'][:10]}… {'закрыл' if szi == 0 else 'развернул'} {coin} (по Hyperliquid) — "
+                    "выходим вместе с ним")
+        cp["his_now"] = int(abs(szi) * core.NANOS)
         return ""
 
     def _copy_resize(self, op: dict[str, Any], target: float) -> None:

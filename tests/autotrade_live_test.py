@@ -1432,13 +1432,13 @@ class DefaultsTest(Base):
             tree = ast.parse(f.read())
         names = ("CHASE", "TP", "SIGNAL_MS", "WINDOW_MS", "MIN_WHALE_USD", "MAX_OPEN", "COIN_PAUSE_MS",
                  "LEADERS_ONLY", "FILTERS", "WHALE_EXIT", "MAX_SLIP", "COPY", "COPY_MAX_MARGIN", "COPY_MIN_STEP", "LEVERAGE",
-                 "COPY_TPSL_SEC")
+                 "COPY_POLL_SEC")
         got = {x.id: ast.literal_eval(n.value) if isinstance(n.value, ast.Constant) else ast.unparse(n.value)
                for n in tree.body if isinstance(n, ast.Assign) for x in n.targets if isinstance(x, ast.Name) and x.id in names}
         self.assertEqual(got, {"CHASE": 0.008, "TP": 0.0, "SIGNAL_MS": "10 * 60000", "WINDOW_MS": "2 * 3600000",
                                "MIN_WHALE_USD": 1000, "MAX_OPEN": 1, "COIN_PAUSE_MS": "3 * 3600000",
                                "LEADERS_ONLY": True, "FILTERS": False, "WHALE_EXIT": True, "MAX_SLIP": 0.005,
-                               "COPY": True, "COPY_MAX_MARGIN": 0.5, "COPY_MIN_STEP": 0.05, "LEVERAGE": 10, "COPY_TPSL_SEC": 60},
+                               "COPY": True, "COPY_MAX_MARGIN": 0.5, "COPY_MIN_STEP": 0.05, "LEVERAGE": 10, "COPY_POLL_SEC": 30},
                          "копирование трейдеров (28.11.2026, ночь): одна позиция, плечо не выше 10, без фильтров, тейка и стопа")
         with open(lv.core.__file__, encoding="utf-8") as f:
             core_tree = ast.parse(f.read())
@@ -2478,114 +2478,58 @@ class CopyTest(Base):
         tr.step()
         self.assertEqual(self.market_orders(), [])
 
-    def test_tpsl_like_trader(self) -> None:
-        """Его тейк на половину по 105 000 и стоп на всю по 97 000 — у нас
-        условные: тейк 25 из 50, стоп 50; раз в минуту, не чаще; он сдвинул
-        стоп — наш тоже; ордера другой бумаги и доливки — мимо."""
+    def state_hl(self, *pos: tuple[str, str]) -> dict:
+        """Ответ Hyperliquid clearinghouseState: позиции (бумага, szi)."""
+        return {"marginSummary": {"accountValue": "10000"},
+                "assetPositions": [{"type": "oneWay", "position": {"coin": c, "szi": s}} for c, s in pos]}
+
+    def test_mirror_by_time_from_hl(self) -> None:
+        """Раз в 30 с — его позиция с Hyperliquid: сработал его тейк на
+        половину — мы закрываем половину сразу, не дожидаясь базы; его сделка
+        в базе потом — второй раз не закрывает; позиции нет — выходим."""
         tr = self.go()
         self.his("0xt", "BTC", 0, 0.5, "B", 100_000.0, ago=MIN)
+        self.hl_orders = self.state_hl(("BTC", "0.5"), ("ETH", "-3"))
         tr.step()
-        self.hl_orders = [
-            {"coin": "BTC", "side": "A", "isTrigger": True, "triggerPx": "105000", "orderType": "Take Profit Market",
-             "sz": "0.25", "oid": 77, "reduceOnly": True},
-            {"coin": "BTC", "side": "A", "isTrigger": True, "triggerPx": "97000", "orderType": "Stop Market", "sz": "0.3",
-             "isPositionTpsl": True, "oid": 78},     # «на всю позицию» — весь наш объём, какой бы ни был sz
-            {"coin": "ETH", "side": "A", "isTrigger": True, "triggerPx": "4000", "orderType": "Stop Market", "sz": "1"},
-            {"coin": "BTC", "side": "B", "limitPx": "90000", "orderType": "Limit", "sz": "0.1", "oid": 79},
-            {"coin": "BTC", "side": "A", "limitPx": "99000", "orderType": "Limit", "sz": "0.5", "oid": 80},  # без reduceOnly — не на закрытие
-            "мусор"]
         self.step(tr)
-        self.assertEqual(self.hl_calls, [{"type": "frontendOpenOrders", "user": "0xt"}])
-        got = sorted((a.get("tpTriggerPx") or a.get("slTriggerPx"), a["sz"], a["side"], a.get("reduceOnly"), a["ordType"])
-                     for a in self.live_algos())
-        self.assertEqual(got, [("105000", "25", "sell", True, "conditional"), ("97000", "50", "sell", True, "conditional")])
-        self.assertEqual({a.get("tpOrdPx") or a.get("slOrdPx") for a in self.live_algos()}, {"-1"}, "по рынку")
-        self.assertTrue(any("тейки и стопы как у трейдера — тейк 105000 × 25, стоп 97000 × 50" in e for e in self.state()["events"]))
-        self.now += 30_000
+        self.assertEqual(self.hl_calls[-1], {"type": "clearinghouseState", "user": "0xt"})
+        self.assertEqual(len(self.market_orders()), 1, "позиция та же — ничего")
+        self.hl_orders = self.state_hl(("BTC", "0.25"))
+        calls = len(self.hl_calls)
+        self.now += 20_000
         tr.last_sync = 0
         tr.step()
-        self.assertEqual(len(self.hl_calls), 1, "не чаще раза в минуту")
-        self.step(tr)
-        self.assertEqual((len(self.hl_calls), len(self.ex.algos)), (2, 2), "ничего не изменилось — ордера те же")
-        self.hl_orders[1]["triggerPx"] = "98000"   # type: ignore[index]
-        with mock.patch.object(tr.okx, "cancel_algos", side_effect=lv.OkxError("50001", "занято")):
-            self.step(tr)
-        self.assertEqual(sorted(a.get("tpTriggerPx") or a.get("slTriggerPx") for a in self.live_algos()), ["105000", "97000"],
-                         "снять прежние не вышло — новых не ставим (не было бы двойных)")
-        self.step(tr)
-        self.assertEqual(sorted(a.get("tpTriggerPx") or a.get("slTriggerPx") for a in self.live_algos()), ["105000", "98000"])
-        self.assertEqual(len([a for a in self.ex.algos if a["state"] == "canceled"]), 2)
-
-    def test_our_tp_fired_then_his_fill_not_double(self) -> None:
-        """Сработал наш тейк (как у него) — объём и итог с ним; его тейк
-        исполнился следом — у нас второй раз не закрывается; сработал стоп на
-        всё — выходим, итог — оба."""
-        tr = self.go()
-        self.his("0xt", "BTC", 0, 0.5, "B", 100_000.0, ago=MIN)
-        tr.step()
-        self.hl_orders = [{"coin": "BTC", "side": "A", "isTrigger": True, "triggerPx": "105000",
-                           "orderType": "Take Profit Market", "sz": "0.25", "oid": 77, "reduceOnly": True},
-                          {"coin": "BTC", "side": "A", "isTrigger": True, "triggerPx": "97000",
-                           "orderType": "Stop Market", "sz": "0", "isPositionTpsl": True, "oid": 78},
-                          {"coin": "BTC", "side": "A", "isTrigger": True, "triggerPx": "106000",
-                           "orderType": "Take Profit Market", "sz": "0.125", "oid": 81, "reduceOnly": True}]
-        self.step(tr)
-        tp = next(a for a in self.live_algos() if a.get("tpTriggerPx") == "105000")
-        self.ex.last["BTC-USDT-SWAP"] = 105_000.0
-        self.ex.fire(tp["algoId"])
-        tp_pnl = float(self.ex.orders[-1]["pnl"])
-        self.step(tr)
-        op = self.state()["open"]
-        self.assertEqual(op["size"], 25.0)
-        self.assertAlmostEqual(op["copy"]["realized"], tp_pnl)
-        self.assertTrue(any("сработал тейк 105000 как у трейдера — закрыто 25, осталось 25" in e for e in self.state()["events"]))
-        self.now += 60_000
+        self.assertEqual((len(self.hl_calls), len(self.market_orders())), (calls, 1), "не чаще раза в 30 с")
+        self.now += 10_000
         tr.last_sync = 0
         tr.step()
-        self.assertEqual(sorted((a.get("tpTriggerPx") or a.get("slTriggerPx"), a["sz"]) for a in self.live_algos()),
-                         [("106000", "12.5"), ("97000", "25")],
-                         "его тейк ещё висит на Hyperliquid, но у нас уже сработал — второй раз не ставим; второй тейк — "
-                         "та же доля его позиции без сработавшего (0,125 из 0,25)")
-        n = len(self.market_orders())
-        self.hl_orders = [self.hl_orders[1]]   # type: ignore[index]   его тейки — больше нет (исполнился и снят)
-        con = sqlite3.connect(self.db)
-        self.tid += 1
-        con.execute("INSERT INTO hl_fills(tid, wallet, coin, dir_code, ts, notional_nanos, sz, side, px, start_pos_nanos, oid) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?)", (self.tid, "0xt", "BTC", 3, self.now, 0, "0.25", "A", "105000", 5 * 10**8, 77))
-        con.commit()
-        con.close()
+        cut = self.market_orders()[-1]
+        self.assertEqual((cut["side"], cut["sz"], cut.get("reduceOnly")), ("sell", "25", True))
+        self.his("0xt", "BTC", 0.5, 0.1, "A", 100_000.0, ago=5_000)     # база записала позже его первое закрытие (0,5 → 0,4)
         self.step(tr)
-        self.assertEqual((len(self.market_orders()), self.state()["open"]["size"]), (n, 25.0), "его тейк — уже учтён")
+        self.assertEqual((len(self.market_orders()), self.state()["open"]["size"]), (2, 25.0),
+                         "сделка из базы — раньше снимка Hyperliquid: уже учтена, назад не доливаем")
+        self.hl_orders = self.state_hl(("ETH", "-3"))
         self.step(tr)
-        sl = next(a for a in self.live_algos() if a.get("slTriggerPx"))
-        self.assertEqual(sl["sz"], "25", "стоп — на оставшееся")
-        self.ex.last["BTC-USDT-SWAP"] = 97_000.0
-        self.ex.fire(sl["algoId"])
-        sl_pnl = float(self.ex.orders[-1]["pnl"])
-        self.step(tr)
-        [t] = self.trades()
-        self.assertEqual(t["why"], "кит вышел")
-        self.assertAlmostEqual(t["pnl"], round(tp_pnl + sl_pnl, 4))
-        self.assertIsNone(self.state()["open"])
+        self.assertTrue(any("трейдер 0xt… закрыл BTC (по Hyperliquid) — выходим вместе с ним" in e for e in self.state()["events"]))
+        self.assertEqual(self.market_orders()[-1]["sz"], "25")
 
-    def test_exit_cancels_our_tpsl_and_hl_failure_keeps_them(self) -> None:
+    def test_hl_failure_or_garbage_never_closes(self) -> None:
+        """Hyperliquid не ответил или ответ не похож на счёт — позицию не трогаем."""
         tr = self.go()
         self.his("0xt", "BTC", 0, 0.5, "B", 100_000.0, ago=MIN)
         tr.step()
-        self.hl_orders = [{"coin": "BTC", "side": "A", "isTrigger": True, "triggerPx": "97000",
-                           "orderType": "Stop Market", "sz": "0", "isPositionTpsl": True, "oid": 78}]
-        self.step(tr)
-        self.assertEqual(len(self.live_algos()), 1)
-        self.hl_orders = OSError("нет связи")
-        self.step(tr)
-        self.assertEqual(len(self.live_algos()), 1, "Hyperliquid не ответил — наши остаются")
-        self.assertTrue(any("ордера трейдера не получены" in x for x in self.logs))
-        self.his("0xt", "BTC", 0.5, 0.5, "A", 100_000.0)
-        self.step(tr)
-        self.assertEqual(self.live_algos(), [], "вышли — наш стоп снят")
+        for bad in (OSError("нет связи"), {"assetPositions": []}, {"marginSummary": {}, "assetPositions": "x"},
+                    self.state_hl(("BTC", "abc")), self.state_hl(("BTC", "NaN")), [], "мусор"):
+            self.hl_orders = bad
+            self.now += 30_000
+            tr.last_sync = 0
+            tr.step()
+            self.assertEqual((len(self.market_orders()), self.state()["open"]["size"]), (1, 50.0), repr(bad))
+        self.assertTrue(any("позиция трейдера не получена" in x for x in self.logs))
 
-    def test_short_side_and_dex_coin(self) -> None:
-        """Шорт: его закрывающие — покупки (B); бумага xyz: — запрос с dex."""
+    def test_short_flip_on_dex_coin(self) -> None:
+        """Шорт по xyz: — запрос с dex; он развернулся в лонг — выходим."""
         tr = self.go()
         self.ex.instr["XYZ100-USDT-SWAP"] = {"instId": "XYZ100-USDT-SWAP", "state": "live", "ctVal": "1", "ctMult": "1",
                                              "lotSz": "1", "minSz": "1", "tickSz": "0.1"}
@@ -2593,15 +2537,14 @@ class CopyTest(Base):
         with mock.patch.dict(lv.core.OKX_ALIASES, {"XYZ100": "XYZ100"}):
             self.his("0xt", "xyz:XYZ100", 0, 2.0, "A", 20_000.0, ago=MIN, lev=10, acct=20_000.0)
             tr.step()
-            self.assertEqual(len(self.market_orders()), 1)
-            self.hl_orders = [{"coin": "xyz:XYZ100", "side": "B", "isTrigger": True, "triggerPx": "21000",
-                               "orderType": "Stop Market", "sz": "1", "oid": 5, "reduceOnly": True},
-                              {"coin": "xyz:XYZ100", "side": "A", "isTrigger": True, "triggerPx": "19000",
-                               "orderType": "Take Profit Market", "sz": "1", "oid": 6, "reduceOnly": True}]
+            self.assertEqual(self.market_orders()[0]["side"], "sell")
+            self.hl_orders = self.state_hl(("xyz:XYZ100", "-1"))
             self.step(tr)
-        self.assertEqual(self.hl_calls[-1], {"type": "frontendOpenOrders", "user": "0xt", "dex": "xyz"})
-        [a] = self.live_algos()
-        self.assertEqual((a["side"], a.get("slTriggerPx"), a["sz"]), ("buy", "21000", "1"))
+            self.assertEqual(self.hl_calls[-1], {"type": "clearinghouseState", "user": "0xt", "dex": "xyz"})
+            self.assertEqual((self.market_orders()[-1]["side"], self.market_orders()[-1]["sz"]), ("buy", "1"), "половину — откупили")
+            self.hl_orders = self.state_hl(("xyz:XYZ100", "3"))
+            self.step(tr)
+        self.assertTrue(any("трейдер 0xt… развернул xyz:XYZ100 (по Hyperliquid)" in e for e in self.state()["events"]))
 
     def test_trader_gone_before_entry(self) -> None:
         tr = self.go()
