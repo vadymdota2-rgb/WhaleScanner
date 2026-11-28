@@ -67,7 +67,7 @@ from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
+from decimal import ROUND_CEILING, ROUND_DOWN, ROUND_FLOOR, Decimal
 from typing import Any
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -507,15 +507,154 @@ class Replay:
             heapq.heappush(self.wheap, (tt + BAR_MS, self.wseq, key, v))
 
     def leaders_at(self, now: int) -> dict[str, list[float]]:
-        """Лучшие киты на сутки момента now — по их закрытым сделкам за
+        """Отобранные трейдеры на сутки момента now — по их сделкам за
         core.LEADER_DAYS до начала суток (как живой бот, без будущего)."""
         day = now // core.DAY_MS
         if day != self.leaders_day:
             start = day * core.DAY_MS
-            self.leaders = core.pick_leaders(self.sig.leader_results(start - core.LEADER_DAYS * core.DAY_MS, start))
+            self.leaders = core.pick_traders(self.sig.leader_results(start - core.LEADER_DAYS * core.DAY_MS, start))
             self.leaders_day = day
             self.leader_days.append([start, len(self.leaders)])
         return self.leaders
+
+    # ── копирование трейдеров (lv.COPY) ──────────────────────────────────────
+    def run_copy(self, since: int, until: int) -> None:
+        """Копирование трейдеров по истории (как живой бот, lv.COPY): одна
+        позиция за раз; новая позиция отобранного трейдера — вход на открытии
+        свечи после его сделки (+ задержка опроса), размер — его доля маржи и
+        плечо (не выше lv.LEVERAGE); его следующие сделки по бумаге — на
+        открытии свечи после каждой: долил — доливаем, закрыл часть —
+        закрываем ту же долю, закрыл или развернул — закрываем всё."""
+        con = core.open_ro(self.a.db)
+        cur: dict[str, Any] | None = None
+        try:
+            total = con.execute("SELECT COUNT(*) FROM hl_fills WHERE ts >= ? AND ts <= ?", (since, until)).fetchone()[0]
+            rows = con.execute(
+                "SELECT tid, wallet, coin, dir_code, ts, start_pos_nanos, sz, side, px, leverage, account_value_nanos "
+                "FROM hl_fills WHERE ts >= ? AND ts <= ? ORDER BY ts, tid", (since, until))
+            done, last_note = 0, 0.0
+            while batch := rows.fetchmany(5000):
+                for _tid, wallet, coin, code, ts, start, sz, side, px, lev, acct in batch:
+                    done += 1
+                    was = start if start is not None else 0 if code in (core.OPEN_LONG, core.OPEN_SHORT) else None
+                    after = core.position_after(was, sz, side)
+                    if after is None or was is None:
+                        continue
+                    t_ev = -(-(int(ts) + self.a.delay * 1000) // BAR_MS) * BAR_MS   # свеча, когда бот это увидит
+                    if cur is not None:
+                        if (wallet, coin) == (cur["wallet"], cur["coin"]):
+                            cur = self.copy_event(cur, after, t_ev)
+                        continue
+                    if after == 0 or (was != 0 and (was > 0) == (after > 0)):
+                        continue   # не новая позиция
+                    cur = self.copy_open(str(wallet), str(coin), after, lv.num(px), int(lv.num(lev)), int(lv.num(acct)), t_ev)
+                if time.time() - last_note > 2:
+                    last_note = time.time()
+                    self.progress({"stage": "повтор", "done": done, "total": total, "trades": len(self.trades),
+                                   "requests": self.requests()})
+        finally:
+            con.close()
+            self.sig.close()
+        if cur is not None:
+            self.copy_close(cur, self.px.now_ms, "открыта")
+        self.px.save()
+        self.progress({"stage": "готово", "done": total, "total": total, "trades": len(self.trades),
+                       "requests": self.requests()})
+
+    def copy_open(self, wallet: str, coin: str, after: int, px: float, lev: int, acct: int, t: int) -> dict[str, Any] | None:
+        """Новая позиция трейдера — вход на открытии свечи t (или причина пропуска в skips)."""
+        def skip(code: str) -> None:
+            self.skips[code] += 1
+
+        if wallet not in self.leaders_at(t):
+            skip("not_leader")
+            return None
+        base, scale = core.okx_candidate(coin)
+        inst = f"{base}-USDT-SWAP"
+        ins = self.instr.get(inst)
+        c = self.px.candle(inst, t) if ins else None
+        if not ins or c is None:
+            skip("no_inst" if not ins else "no_price")
+            return None
+        side = 1 if after > 0 else -1
+        o = c[1]
+        if not px > 0 or abs(o * scale / px - 1) > lv.MATCH_TOL:
+            skip("other_asset")
+            return None
+        our_lev = max(1, min(lv.LEVERAGE, lev or lv.LEVERAGE))
+        share = core.margin_share(after, px, lev, acct)
+        frac = min(lv.COPY_MAX_MARGIN, share) if share else lv.MARGIN_FRAC
+        entry = o * (1 + side * self.a.slippage / 100)
+        sz = lv.contract_size(ins, self.equity * frac * our_lev, entry)
+        if self.equity <= 0 or sz <= 0:
+            skip("min_size")
+            return None
+        coins = float(sz) * coin_per_contract(ins, entry)
+        skip("entered")
+        return {"wallet": wallet, "coin": coin, "inst": inst, "ins": ins, "side": side, "his0": abs(after),
+                "our0": sz, "sz": sz, "coins": coins, "avg": entry, "entry_px": entry, "entry_t": t, "last_t": t,
+                "fees": coins * entry * self.a.fee_taker / 100, "realized": 0.0, "mae": 0.0, "notional": coins * entry}
+
+    def copy_mark(self, cur: dict[str, Any], until: int) -> float:
+        """Провал внутри сделки до свечи until — по свечам с прошлого события; цена закрытия последней."""
+        last = float(cur["avg"])
+        for _t, _o, h, lo, cl in self.px.candles(cur["inst"], cur["last_t"], until):
+            worst = lo if cur["side"] > 0 else h
+            cur["mae"] = max(cur["mae"], cur["coins"] * cur["side"] * (cur["avg"] - worst))
+            last = cl
+        cur["last_t"] = until
+        return last
+
+    def copy_event(self, cur: dict[str, Any], after: int, t: int) -> dict[str, Any] | None:
+        """Сделка трейдера по его бумаге: закрыл или развернул — выходим на
+        открытии свечи t; иначе — наш объём к той же доле от начального."""
+        if after == 0 or (after > 0) != (cur["side"] > 0):
+            self.copy_close(cur, t, "кит вышел")
+            return None
+        c = self.px.candle(cur["inst"], t)
+        if c is None:
+            return cur
+        self.copy_mark(cur, t)
+        ins, side, slip = cur["ins"], cur["side"], self.a.slippage / 100
+        lot = lv.dec(ins.get("lotSz")) or Decimal(1)
+        target = (cur["our0"] * Decimal(abs(after)) / Decimal(cur["his0"]) / lot).to_integral_value(rounding=ROUND_DOWN) * lot
+        diff = target - cur["sz"]
+        min_sz = lv.dec(ins.get("minSz")) or lot
+        if abs(diff) < max(lot, min_sz) or abs(diff) < cur["sz"] * Decimal(repr(lv.COPY_MIN_STEP)):
+            return cur
+        add = diff > 0
+        px = c[1] * (1 + side * slip if add else 1 - side * slip)
+        q = float(abs(diff)) * coin_per_contract(ins, px)
+        cur["fees"] += q * px * self.a.fee_taker / 100
+        if add:
+            cur["avg"] = (cur["coins"] * cur["avg"] + q * px) / (cur["coins"] + q)
+            cur["coins"] += q
+        else:
+            q = min(q, cur["coins"])
+            cur["realized"] += q * side * (px - cur["avg"])
+            cur["coins"] -= q
+        cur["sz"] = target
+        cur["notional"] = max(cur["notional"], cur["coins"] * cur["avg"])
+        return cur
+
+    def copy_close(self, cur: dict[str, Any], t: int, why: str) -> None:
+        """Выход: на открытии свечи t (по рынку) или, если позиция осталась
+        открытой к концу данных, — по последнему закрытию."""
+        side = cur["side"]
+        if why == "открыта":
+            px = self.copy_mark(cur, self.px.now_ms)
+            t = self.px.now_ms
+        else:
+            c = self.px.candle(cur["inst"], t)
+            self.copy_mark(cur, t)
+            px = (c[1] if c is not None else cur["avg"]) * (1 - side * self.a.slippage / 100)
+            cur["fees"] += cur["coins"] * px * self.a.fee_taker / 100
+        pnl = cur["realized"] + cur["coins"] * side * (px - cur["avg"]) - cur["fees"]
+        self.trades.append(Trade(cur["coin"], side, cur["entry_t"], t, cur["entry_px"], 0.0, px, cur["notional"], pnl,
+                                 why, cur["mae"], (cur["wallet"],), cur["fees"]))
+        if why != "открыта":
+            self.equity += pnl
+            self.rating.add([cur["wallet"]], pnl > 0)
 
     def ma30(self, inst: str, now: int, last: float, bar_ms: int = core.MA_BAR_MS) -> float:
         """MA30 графика bar_ms (3 или 15 минут) на момент now — как у живого
@@ -690,8 +829,8 @@ def summary(a: argparse.Namespace, rp: Replay, since: int, now: int) -> dict[str
         # Наш итог по каждому киту сигнала — кто нам нужен (копирование лучших).
         "by_wallet": group(lambda t: t.wallets[0] if t.wallets else "")[:50],
         "leaders": {"days": rp.leader_days, "last": [
-            {"wallet": w, "trades": int(r[0]), "wins": int(r[1]), "pnl": round(r[2], 2)}
-            for w, r in sorted(rp.leaders.items(), key=lambda kv: (-kv[1][1] / kv[1][0], -kv[1][2]))[:30]]},
+            {"wallet": w, "trades": int(r[0]), "wins": int(r[1]), "pnl": round(r[2], 2), "hold_h": round(r[3] / core.HOUR_MS, 1)}
+            for w, r in sorted(rp.leaders.items(), key=lambda kv: (-kv[1][1] / kv[1][0], -kv[1][0]))[:30]]},
         "skips": dict(sorted(rp.skips.items(), key=lambda kv: -kv[1])),
         "per_day": round(len(trades) / max(1.0, (now - since) / core.DAY_MS), 2),
         "trades": [row(t) for t in sorted(trades, key=lambda x: x.entry_t)[-100:]],
@@ -745,7 +884,10 @@ def run(a: argparse.Namespace, fetch: Fetch | None = None, now_ms: int | None = 
     rp = Replay(a, prices, instr, progress)
     since = now - a.since_days * core.DAY_MS
     try:
-        rp.run(since, now)
+        if lv.COPY:
+            rp.run_copy(since, now)
+        else:
+            rp.run(since, now)
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
     s = summary(a, rp, since, now)
@@ -761,11 +903,14 @@ def run(a: argparse.Namespace, fetch: Fetch | None = None, now_ms: int | None = 
         "Бэктест-повтор по актуальным правилам живого бота",
         f"Период: {fmt(since)} — {fmt(now)}; капитал {a.deposit:.2f} $ → {rp.equity:.2f} $ (закрытые сделки); "
         f"маржа {lv.MARGIN_FRAC * 100:g} % × {lv.LEVERAGE}×, "
-        + ("копирование лучших китов (за 30 дней до суток: от "
-           f"{core.LEADER_MIN_TRADES} сделок, винрейт от {core.LEADER_WINRATE * 100:g} %): вход по рынку "
-           f"{lv.chase_rule()}, выход — вместе с китом"
-           + (f"; лучших в сутки — от {min(d[1] for d in rp.leader_days)} до {max(d[1] for d in rp.leader_days)}"
+        + ("копирование трейдеров (за 30 дней до суток: "
+           f"{core.TRADER_MIN_TRADES}–{core.TRADER_MAX_TRADES} закрытий, винрейт от {core.TRADER_WINRATE} %, позиции "
+           f"не дольше {core.TRADER_MAX_HOLD_MS // core.HOUR_MS} ч): одна позиция за раз, его доля маржи и плечо "
+           f"(не выше {lv.LEVERAGE}), повтор его доливок и закрытий"
+           + (f"; трейдеров в сутки — от {min(d[1] for d in rp.leader_days)} до {max(d[1] for d in rp.leader_days)}"
               if rp.leader_days else "")
+           if lv.COPY else
+           f"копирование лучших китов: вход по рынку {lv.chase_rule()}, выход — вместе с китом"
            if lv.LEADERS_ONLY and not lv.FILTERS else
            f"тейк +{lv.TP * 100:g} % от входа, стоп {core.STOP_PCT * 100:g} % от входа кита, вход по рынку "
            f"{lv.chase_rule()}, один кит сильной стороны, в его сторону; MA30 3м и 15м.") + "",

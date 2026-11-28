@@ -64,8 +64,15 @@ class FakeMarket:
 def make_db(path: str, rows: list[tuple]) -> None:
     con = sqlite3.connect(path)
     con.execute("CREATE TABLE hl_fills (tid INTEGER PRIMARY KEY, wallet TEXT, coin TEXT, dir_code INTEGER, ts INTEGER, "
-                "notional_nanos INTEGER, sz TEXT, closed_pnl_nanos INTEGER NOT NULL DEFAULT 0, dir TEXT NOT NULL DEFAULT '')")
-    con.executemany("INSERT INTO hl_fills VALUES (?,?,?,?,?,?,?,?,?)", rows)
+                "notional_nanos INTEGER, sz TEXT, closed_pnl_nanos INTEGER NOT NULL DEFAULT 0, dir TEXT NOT NULL DEFAULT '', "
+                # как в базе бота: позиция до сделки, сторона, цена, плечо, капитал — для копирования
+                "side TEXT NOT NULL DEFAULT '', px TEXT NOT NULL DEFAULT '', flat INTEGER NOT NULL DEFAULT 0, "
+                "start_pos_nanos INTEGER, leverage INTEGER NOT NULL DEFAULT 0, account_value_nanos INTEGER NOT NULL DEFAULT 0)")
+    full = [r for r in rows if len(r) > 9]
+    con.executemany("INSERT INTO hl_fills(tid, wallet, coin, dir_code, ts, notional_nanos, sz, closed_pnl_nanos, dir) "
+                    "VALUES (?,?,?,?,?,?,?,?,?)", [r for r in rows if len(r) <= 9])
+    con.executemany("INSERT INTO hl_fills(tid, wallet, coin, dir_code, ts, notional_nanos, sz, closed_pnl_nanos, dir, side, px, "
+                    "flat, start_pos_nanos, leverage, account_value_nanos) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", full)
     # Как в базе бота (hyperliquid_core.cpp): без этих индексов запросы китов — полным перебором.
     con.execute("CREATE INDEX idx_hl_fills_code_ts ON hl_fills(dir_code, ts)")
     con.execute("CREATE INDEX idx_hl_fills_wallet_coin_ts ON hl_fills(wallet, coin, ts)")
@@ -98,7 +105,7 @@ class ReplayTest(unittest.TestCase):
         # Сценарии — по правилам «1 кит, сильная сторона» (FILTERS); копирование
         # лучших китов — LeadersReplayTest.
         for name, value in (("CHASE", 0.0), ("MAX_OPEN", 3), ("TP", 0.015), ("MA_REQUIRED", False),
-                            ("FILTERS", True), ("LEADERS_ONLY", False), ("WHALE_EXIT", False)):
+                            ("FILTERS", True), ("LEADERS_ONLY", False), ("WHALE_EXIT", False), ("COPY", False)):
             patcher = mock.patch.object(rp.lv, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -675,7 +682,7 @@ class LeadersReplayTest(unittest.TestCase):
         self.assertAlmostEqual(tr.exit_px, 101_000 * 0.9995)
         s = r["summary"]
         self.assertEqual(s["leaders"]["days"], [[self.day, 1]])
-        self.assertEqual(s["leaders"]["last"], [{"wallet": "0xb", "trades": 10, "wins": 9, "pnl": 440.0}])
+        self.assertEqual(s["leaders"]["last"], [{"wallet": "0xb", "trades": 10, "wins": 9, "pnl": 440.0, "hold_h": 0.0}])
         self.assertEqual([(w["key"], w["trades"]) for w in s["by_wallet"]], [("0xb", 1)])
         self.assertIn("копирование лучших китов", r["text"])
 
@@ -709,6 +716,101 @@ class LeadersReplayTest(unittest.TestCase):
         [tr] = r["trades"]
         self.assertEqual(tr.why, "открыта")
         self.assertIsNone(r["summary"]["active"][0]["to_tp_pct"], "тейка нет — и «до тейка» нет")
+
+
+class CopyReplayTest(unittest.TestCase):
+    """Копирование трейдеров в бэктесте (как живой бот, lv.COPY): одна позиция
+    за раз; вход на открытии свечи после его новой позиции; его доливки и
+    закрытия — на открытии свечи после каждой; размер — его доля маржи и
+    плечо (не выше 10)."""
+
+    args, go = ReplayTest.args, ReplayTest.go
+
+    def setUp(self) -> None:
+        ReplayTest.setUp(self)  # type: ignore[arg-type]
+        for obj, name, value in ((rp.lv, "COPY", True), (rp.lv, "LEADERS_ONLY", True), (rp.lv, "FILTERS", False),
+                                 (rp.lv, "MAX_OPEN", 1), (rp.lv, "TP", 0.0), (rp.core, "STOP_PCT", 0.0)):
+            patcher = mock.patch.object(obj, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.day = T // DAY * DAY
+        self.tid = 3000
+
+    def his(self, wallet: str, coin: str, ts: int, start: float, sz: float, side: str, px: float,
+            lev: int = 20, acct: float = 10_000.0) -> tuple:
+        self.tid += 1
+        after = start + (sz if side == "B" else -sz)
+        code = (1 if after > 0 else 2) if start == 0 or abs(after) > abs(start) else (3 if start > 0 else 4)
+        return (self.tid, wallet, coin, code, ts, int(sz * px * 1e9), repr(sz), 0, "", side, repr(px), 0,
+                round(start * 1e9), lev, int(acct * 1e9))
+
+    def picked(self, wallet: str = "0xt") -> list[tuple]:
+        return [cls(700 + i + (100 if wallet != "0xt" else 0), wallet, "ETH", 1, self.day - (i + 1) * 60 * MIN,
+                    5.0 if i < 9 else -1.0) for i in range(10)]
+
+    def test_copy_follow_and_pnl(self) -> None:
+        """Депозит 20 000: его маржа 25 % при плече 20 → наша 25 %, плечо 10 —
+        0,5 BTC по 100 000; долил на 50 % (по 101 000), закрыл половину (по
+        102 000), закрыл (по 103 000) — итог с комиссиями тейкера."""
+        rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 0.5, "B", 100_000.0),
+                self.his("0xt", "BTC", T + 30 * MIN, 0.5, 0.25, "B", 101_000.0),
+                self.his("0xt", "ETH", T + 45 * MIN, 0, 1.0, "B", 3000.0),        # другая бумага — не наша
+                self.his("0xt", "BTC", T + 60 * MIN, 0.75, 0.375, "A", 102_000.0),
+                self.his("0xt", "BTC", T + 90 * MIN, 0.375, 0.375, "A", 103_000.0)]
+        r = self.go(rows, step_price(100_000, [(T + 30 * MIN, 0.01), (T + 60 * MIN, 0.02), (T + 90 * MIN, 0.03)]))
+        [tr] = r["trades"]
+        self.assertEqual((tr.why, tr.wallets, tr.entry_px, tr.exit_px, tr.tp), ("кит вышел", ("0xt",), 100_000.0, 103_000.0, 0.0))
+        self.assertEqual(tr.exit_t, -(-(T + 90 * MIN + 5_000) // rp.BAR_MS) * rp.BAR_MS)
+        avg = (0.5 * 100_000 + 0.25 * 101_000) / 0.75
+        fees = (0.5 * 100_000 + 0.25 * 101_000 + 0.375 * 102_000 + 0.375 * 103_000) * 0.0005
+        want = 0.375 * (102_000 - avg) + 0.375 * (103_000 - avg) - fees
+        self.assertAlmostEqual(tr.pnl, want, places=4)
+        self.assertAlmostEqual(tr.fees, fees, places=4)
+        self.assertIn("копирование трейдеров", r["text"])
+        self.assertEqual(r["summary"]["leaders"]["days"], [[self.day, 1]])
+
+    def test_only_picked_one_at_a_time_and_cap(self) -> None:
+        """Не отобран — нет; пока открыта копия — других нет; его маржа — весь
+        капитал — у нас 50 %."""
+        rows = [*self.picked(), *self.picked("0xu"),
+                self.his("0xz", "ETH", T - 3 * MIN, 0, 1.0, "B", 3000.0),
+                self.his("0xt", "BTC", T, 0, 1.0, "B", 100_000.0, lev=10),
+                self.his("0xu", "ETH", T + 3 * MIN, 0, 1.0, "B", 3000.0)]
+        r = self.go(rows, step_price(100_000, []))
+        [tr] = r["trades"]
+        self.assertEqual((tr.coin, tr.why), ("BTC", "открыта"))
+        self.assertAlmostEqual(tr.notional, 100_000.0, msg="20 000 × 50 % × 10")
+        self.assertGreater(r["skips"]["not_leader"], 0)
+
+    def test_no_look_ahead_in_selection(self) -> None:
+        """Его сделки в сутки сигнала (будущее для отбора) — не в счёт."""
+        hist = [cls(700 + i, "0xt", "ETH", 1, T - (i + 1) * MIN, 5.0) for i in range(10)]
+        self.assertTrue(all(x[4] >= self.day for x in hist))
+        r = self.go([*hist, self.his("0xt", "BTC", T, 0, 0.5, "B", 100_000.0)], step_price(100_000, []))
+        self.assertEqual(r["trades"], [])
+
+    def test_short_partial_and_add_to_old_position(self) -> None:
+        """Шорт: закрыл половину по 99 000, остальное по 98 000 — итог в нашу
+        пользу. Долив в чужую старую позицию — не сигнал."""
+        rows = [*self.picked(), self.his("0xt", "BTC", T - 9 * MIN, 0.5, 0.25, "B", 100_000.0),
+                self.his("0xt", "ETH", T, 0, 10.0, "A", 3000.0, lev=10, acct=100_000.0),
+                self.his("0xt", "ETH", T + 30 * MIN, -10.0, 5.0, "B", 2970.0),
+                self.his("0xt", "ETH", T + 60 * MIN, -5.0, 5.0, "B", 2940.0)]
+        r = self.go(rows, lambda c, ts: 3000.0 if ts < T + 30 * MIN else 2970.0 if ts < T + 60 * MIN else 2940.0)
+        [tr] = r["trades"]
+        self.assertEqual((tr.coin, tr.side, tr.why), ("ETH", -1, "кит вышел"))
+        coins = tr.notional / 3000.0
+        fees = coins * (3000 + 0.5 * 2970 + 0.5 * 2940) * 0.0005
+        self.assertAlmostEqual(tr.pnl, coins / 2 * 30 + coins / 2 * 60 - fees, places=4)
+
+    def test_flip_exits_and_small_change_ignored(self) -> None:
+        rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 0.5, "B", 100_000.0),
+                self.his("0xt", "BTC", T + 30 * MIN, 0.5, 0.01, "B", 100_000.0),
+                self.his("0xt", "BTC", T + 60 * MIN, 0.51, 1.0, "A", 100_000.0)]
+        r = self.go(rows, step_price(100_000, []))
+        [tr] = r["trades"]
+        self.assertEqual(tr.why, "кит вышел")
+        self.assertAlmostEqual(tr.fees, 2 * 0.5 * 100_000 * 0.0005, msg="2 % долива — без сделки")
 
 
 if __name__ == "__main__":

@@ -164,6 +164,9 @@ def make_db(path: str, fills: list[tuple]) -> None:
     con = sqlite3.connect(path)
     con.execute("CREATE TABLE hl_fills (tid INTEGER PRIMARY KEY, wallet TEXT, coin TEXT, dir_code INTEGER, "
                 "ts INTEGER, notional_nanos INTEGER, sz TEXT, closed_pnl_nanos INTEGER NOT NULL DEFAULT 0, "
+                # как в базе бота: позиция до сделки, сторона, цена, плечо, капитал — для копирования
+                "side TEXT NOT NULL DEFAULT '', px TEXT NOT NULL DEFAULT '', flat INTEGER NOT NULL DEFAULT 0, "
+                "start_pos_nanos INTEGER, leverage INTEGER NOT NULL DEFAULT 0, account_value_nanos INTEGER NOT NULL DEFAULT 0, "
                 "dir TEXT NOT NULL DEFAULT '')")
     con.executemany(INS, fills)
     con.commit()
@@ -197,7 +200,7 @@ class Base(unittest.TestCase):
         # Сценарии — по правилам «1 кит, сильная сторона» (FILTERS, без отбора
         # лучших и выхода с китом); копирование лучших — LeadersTest.
         for name, value in (("CHASE", self.CHASE), ("MAX_OPEN", self.MAX_OPEN), ("TP", 0.015), ("MA_REQUIRED", self.MA_REQUIRED),
-                            ("FILTERS", True), ("LEADERS_ONLY", False), ("WHALE_EXIT", False)):
+                            ("FILTERS", True), ("LEADERS_ONLY", False), ("WHALE_EXIT", False), ("COPY", False)):
             patcher = mock.patch.object(lv, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -1400,19 +1403,20 @@ class DefaultsTest(Base):
         with open(lv.__file__, encoding="utf-8") as f:
             tree = ast.parse(f.read())
         names = ("CHASE", "TP", "SIGNAL_MS", "WINDOW_MS", "MIN_WHALE_USD", "MAX_OPEN", "COIN_PAUSE_MS",
-                 "LEADERS_ONLY", "FILTERS", "WHALE_EXIT", "MAX_SLIP")
+                 "LEADERS_ONLY", "FILTERS", "WHALE_EXIT", "MAX_SLIP", "COPY", "COPY_MAX_MARGIN", "COPY_MIN_STEP", "LEVERAGE")
         got = {x.id: ast.literal_eval(n.value) if isinstance(n.value, ast.Constant) else ast.unparse(n.value)
                for n in tree.body if isinstance(n, ast.Assign) for x in n.targets if isinstance(x, ast.Name) and x.id in names}
         self.assertEqual(got, {"CHASE": 0.008, "TP": 0.0, "SIGNAL_MS": "10 * 60000", "WINDOW_MS": "2 * 3600000",
-                               "MIN_WHALE_USD": 1000, "MAX_OPEN": 3, "COIN_PAUSE_MS": "3 * 3600000",
-                               "LEADERS_ONLY": True, "FILTERS": False, "WHALE_EXIT": True, "MAX_SLIP": 0.005},
-                         "копирование лучших китов (28.11.2026, ночь): без фильтров, тейка и стопа — выход с китом")
+                               "MIN_WHALE_USD": 1000, "MAX_OPEN": 1, "COIN_PAUSE_MS": "3 * 3600000",
+                               "LEADERS_ONLY": True, "FILTERS": False, "WHALE_EXIT": True, "MAX_SLIP": 0.005,
+                               "COPY": True, "COPY_MAX_MARGIN": 0.5, "COPY_MIN_STEP": 0.05, "LEVERAGE": 10},
+                         "копирование трейдеров (28.11.2026, ночь): одна позиция, плечо не выше 10, без фильтров, тейка и стопа")
         with open(lv.core.__file__, encoding="utf-8") as f:
             core_tree = ast.parse(f.read())
-        leaders = {x.id: ast.unparse(n.value) for n in core_tree.body
-                   if isinstance(n, ast.Assign) for x in n.targets if isinstance(x, ast.Name) and x.id.startswith("LEADER_")}
-        self.assertEqual(leaders, {"LEADER_DAYS": "30", "LEADER_MIN_TRADES": "10", "LEADER_WINRATE": "0.9",
-                                   "LEADER_GAP_MS": "10 * 60000"})
+        leaders = {x.id: ast.unparse(n.value) for n in core_tree.body if isinstance(n, ast.Assign) for x in n.targets
+                   if isinstance(x, ast.Name) and (x.id.startswith("LEADER_") or x.id.startswith("TRADER_"))}
+        self.assertEqual(leaders, {"LEADER_DAYS": "30", "TRADER_MIN_TRADES": "5", "TRADER_MAX_TRADES": "200",
+                                   "TRADER_WINRATE": "80", "TRADER_MAX_HOLD_MS": "24 * 3600000"})
         got_ma = [ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
                   for x in n.targets if isinstance(x, ast.Name) and x.id == "MA_REQUIRED"]
         self.assertEqual(got_ma, [True], "MA30 — главное условие")
@@ -1446,7 +1450,7 @@ class OnePositionTest(Base):
             tree = ast.parse(f.read())
         got = [ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
                for x in n.targets if isinstance(x, ast.Name) and x.id == "MAX_OPEN"]
-        self.assertEqual(got, [3])
+        self.assertEqual(got, [1], "одна позиция за раз (копирование, 28.11.2026, ночь)")
 
     def test_second_signal_waits(self) -> None:
         eth = [fill(10, "0xc", "ETH", 1, self.now - 3 * MIN, 50_000, 3000), fill(11, "0xd", "ETH", 1, self.now - 2 * MIN, 50_000, 3000)]
@@ -2069,18 +2073,6 @@ class LeadersTest(Base):
         with open(path, encoding="utf-8") as f:
             return [json.loads(x) for x in f]
 
-    def test_wallet_results_and_pick(self) -> None:
-        g = lv.core.LEADER_GAP_MS
-        rows = [("0xa", "BTC", 0, 30 * 10**9), ("0xa", "BTC", g - 1, -10 * 10**9),        # куски одной сделки: +20
-                ("0xa", "BTC", 2 * g, -5 * 10**9),                                          # перерыв 10 минут — новая
-                ("0xa", "ETH", 2 * g + 1, 7 * 10**9),                                       # другая бумага — новая
-                ("0xb", "BTC", 0, -1 * 10**9), ("0xc", "BTC", 0, 0)]
-        self.assertEqual(lv.core.wallet_results(rows), {"0xa": [3, 2, 22.0], "0xb": [1, 0, -1.0], "0xc": [1, 0, 0.0]},
-                         "сделка с итогом 0 — не плюсовая")
-        pick = lv.core.pick_leaders({"in": [10, 9, 5.0], "few": [9, 9, 50.0], "low": [10, 8, 50.0],
-                                     "minus": [10, 9, -1.0], "zero": [20, 18, 0.0], "all": [70, 63, 1.0]})
-        self.assertEqual(sorted(pick), ["all", "in"], "от 10 сделок, винрейт от 90 % (63 из 70 — тоже), итог > 0")
-
     def test_leader_enters_at_market_without_filters(self) -> None:
         """Лучший кит 0xb открылся; цена на 3 % выше его входа, MA30 против,
         сильная сторона — шорты: без фильтров входим по рынку (IOC не дальше
@@ -2213,6 +2205,268 @@ class LeadersTest(Base):
             tr.last_sync = 0
             tr.step()
         self.assertNotIn("exit", self.state()["open"])
+
+
+class CopyTest(Base):
+    """Копирование трейдеров (правило владельца 28.11.2026, ночь): трейдеры —
+    как рейтинг во вкладке (5–200 закрытий за 30 дней, винрейт от 80 %),
+    позиции не дольше суток; одна позиция за раз; размер — его доля маржи и
+    плечо (не выше 10); его доливки и частичные закрытия — в той же
+    пропорции; закрыл или развернул — выходим."""
+
+    MAX_OPEN = 1
+
+    def setUp(self) -> None:
+        super().setUp()
+        for obj, name, value in ((lv, "COPY", True), (lv, "LEADERS_ONLY", True), (lv, "FILTERS", False),
+                                 (lv, "WHALE_EXIT", True), (lv, "TP", 0.0), (lv.core, "STOP_PCT", 0.0)):
+            patcher = mock.patch.object(obj, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.day = self.now // lv.core.DAY_MS * lv.core.DAY_MS
+        self.tid = 5000
+
+    def his(self, wallet: str, coin: str, start: float, sz: float, side: str, px: float, ago: int = 0,
+            lev: int = 20, acct: float = 10_000.0) -> None:
+        """Сделка трейдера: позиция до неё start (монет, лонг > 0), размер, сторона (B/A)."""
+        self.tid += 1
+        after = start + (sz if side == "B" else -sz)
+        code = (1 if after > 0 else 2) if start == 0 or abs(after) > abs(start) else (3 if start > 0 else 4)
+        con = sqlite3.connect(self.db)
+        con.execute("INSERT INTO hl_fills(tid, wallet, coin, dir_code, ts, notional_nanos, sz, side, px, start_pos_nanos, "
+                    "leverage, account_value_nanos) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (self.tid, wallet, coin, code, self.now - ago, int(sz * px * 1e9), repr(sz), side, repr(px),
+                     round(start * 1e9), lev, int(acct * 1e9)))
+        con.commit()
+        con.close()
+
+    def picked(self, wallet: str = "0xt", wins: int = 9, n: int = 10) -> None:
+        """Его закрытые сделки до начала суток (позиция до них неизвестна — длительность не считается)."""
+        for i in range(n):
+            self.tid += 1
+            close_fill(self.db, self.tid, wallet, "ETH", 3, self.day - (i + 1) * 60 * MIN, 5.0 if i < wins else -1.0)
+
+    def go(self) -> lv.Trader:
+        tr = self.trader([])
+        self.picked()
+        self.on()
+        return tr
+
+    def step(self, tr: lv.Trader) -> None:
+        self.now += MIN
+        tr.last_sync = 0
+        tr.step()
+
+    def trades(self) -> list[dict]:
+        path = os.path.join(self.dir, "live", "trades.jsonl")
+        if not os.path.exists(path):
+            return []
+        with open(path, encoding="utf-8") as f:
+            return [json.loads(x) for x in f]
+
+    def test_trader_results_and_pick(self) -> None:
+        h = lv.core.HOUR_MS
+        n = 10**9
+        rows = [("0xa", "BTC", 0, 1, 0, 0, 0, "1", "B"),                  # открыл лонг 1
+                ("0xa", "BTC", h, 1, 0, 0, n, "1", "B"),                  # долил до 2
+                ("0xa", "BTC", 2 * h, 3, 0, 5 * n, 2 * n, "0.5", "A"),    # закрыл часть: +5
+                ("0xa", "BTC", 3 * h, 3, 1, -n, int(1.5 * n), "1.5", "A"),  # закрыл: −1; держал 3 ч
+                ("0xa", "ETH", 0, 2, 0, 0, 0, "2", "A"),                  # шорт 2
+                ("0xa", "ETH", 25 * h, 5, 0, 2 * n, -2 * n, "3", "B"),    # разворот: +2, шорт держал 25 ч
+                ("0xb", "SOL", 0, 3, 0, n, None, "1", "A"),               # откуда позиция — не видно
+                ("0xd", "XRP", 0, 3, 0, 0, None, "1", "A"),               # закрытие без итога — сделка, не плюс
+                ("0xe", "XRP", 0, 0, 1, 0, None, "1", "A"),               # flat — сделка
+                ("0xf", "ADA", 0, 1, 0, 0, 0, "1", "B"),                  # открыл
+                ("0xf", "ADA", 2 * h, 3, 0, n, None, "1", "A"),           # закрыл (start нет — позиция по ходу): 2 ч
+                ("0xg", "DOGE", 0, 2, 0, 0, 0, "1", "A"),                 # шорт
+                ("0xg", "DOGE", h, 5, 0, n, -n, "2", "B"),                # разворот: лонг с 1 ч, держится до смены бумаги
+                ("0xc", "BTC", 0, 1, 0, 0, None, "1", "B")]               # открыта и не закрыта
+        self.assertEqual(lv.core.trader_results(rows, 30 * h),
+                         {"0xa": [3, 2, 6.0, 25 * h], "0xb": [1, 1, 1.0, 0], "0xc": [0, 0, 0.0, 30 * h],
+                          "0xd": [1, 0, 0.0, 0], "0xe": [1, 0, 0.0, 0], "0xf": [1, 1, 1.0, 2 * h], "0xg": [1, 1, 1.0, 29 * h]},
+                         "долгая — шорт 25 ч до разворота; лонг после разворота держится 5 ч; 0xc открыт 30 ч")
+        day = 24 * h
+        pick = lv.core.pick_traders({"ok": [5, 4, 1.0, day], "all": [7, 7, 3.0, 0], "r795": [200, 159, -5.0, 0],
+                                     "few": [4, 4, 1.0, 0], "bot": [201, 201, 1.0, 0], "low": [10, 7, 9.0, 0],
+                                     "long": [10, 10, 9.0, day + 1], "none": [0, 0, 0.0, 0]})
+        self.assertEqual(sorted(pick), ["all", "ok", "r795"],
+                         "5–200 закрытий, винрейт от 80 % как во вкладке (79,5 % — 80 %), позиции не дольше суток")
+        self.assertEqual(lv.core.position_after(None, "1", "B"), None)
+        self.assertEqual(lv.core.position_after(0, "x", "B"), None)
+        self.assertEqual(lv.core.position_after(0, "1", "?"), None)
+        self.assertAlmostEqual(lv.core.margin_share(n, 100_000.0, 20, 10_000 * n) or 0, 0.5)
+        self.assertIsNone(lv.core.margin_share(n, 100_000.0, 0, 10_000 * n))
+        self.assertIsNone(lv.core.margin_share(n, 100_000.0, 20, 0))
+        self.assertIsNone(lv.core.margin_share(n, 0.0, 20, 10_000 * n))
+
+    def test_selection_from_db(self) -> None:
+        """Отбор из базы: позиция 25 ч — не трейдер дня; забаненный бот — нет."""
+        tr = self.trader([])
+        self.picked("0xt")
+        self.picked("0xbot")
+        self.picked("0xlong")
+        h = lv.core.HOUR_MS
+        con = sqlite3.connect(self.db)
+        con.execute("CREATE TABLE hl_banned (wallet TEXT PRIMARY KEY, banned_at INTEGER, trades INTEGER)")
+        con.execute("INSERT INTO hl_banned VALUES ('0xbot', 0, 0)")
+        con.executemany("INSERT INTO hl_fills(tid, wallet, coin, dir_code, ts, notional_nanos, sz, side, px, start_pos_nanos) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                        [(1, "0xlong", "SOL", 1, self.day - 40 * h, 0, "1", "B", "150", 0),
+                         (2, "0xlong", "SOL", 3, self.day - 14 * h, 0, "1", "A", "151", 10**9)])
+        con.commit()
+        con.close()
+        self.on()
+        tr.step()
+        st = self.state()["leaders"]
+        self.assertEqual((st["count"], [w["wallet"] for w in st["top"]]), (1, ["0xt"]))
+        self.assertEqual((st["top"][0]["trades"], st["top"][0]["wins"], st["top"][0]["hold_h"]), (10, 9, 0.0))
+
+    def test_copy_size_lev_and_follow(self) -> None:
+        """Трейдер: лонг 0,5 BTC по 100 000, плечо 20, капитал 10 000 — его
+        маржа 25 % капитала: наша — тоже 25 % (20 000 $), плечо 10 —
+        позиция 50 000 $ = 50 контрактов. Долил на 50 % — доливаем 25;
+        закрыл половину — закрываем половину; закрыл — выходим."""
+        tr = self.go()
+        self.his("0xt", "BTC", 0, 0.5, "B", 100_000.0, ago=MIN)
+        tr.step()
+        [m] = self.market_orders()
+        self.assertEqual((m["side"], m["ordType"], m["sz"], m["px"]), ("buy", "ioc", "50", "100500"))
+        self.assertEqual([c[2]["lever"] for c in self.ex.calls if c[1] == "/api/v5/account/set-leverage"], ["10"])
+        op = self.state()["open"]
+        self.assertEqual((op["margin_pct"], op["lev"], op["copy"]["our0"], op["wallet"]), (25.0, 10, 50.0, "0xt"))
+        self.assertTrue(any("маржа 25 %, плечо 10×" in e for e in self.state()["events"]))
+        self.ex.last["BTC-USDT-SWAP"] = 101_000.0
+        self.his("0xt", "BTC", 0.5, 0.25, "B", 101_000.0)
+        self.step(tr)
+        add = self.market_orders()[-1]
+        self.assertEqual((add["side"], add["ordType"], add["sz"], add["clOrdId"][:4]), ("buy", "ioc", "25", "wtad"))
+        op = self.state()["open"]
+        self.assertEqual(op["size"], 75.0)
+        self.assertAlmostEqual(op["px"], (50 * 100_000 + 25 * 101_000) / 75)
+        self.ex.last["BTC-USDT-SWAP"] = 102_000.0
+        self.his("0xt", "BTC", 0.75, 0.375, "A", 102_000.0)
+        self.step(tr)
+        cut = self.market_orders()[-1]
+        self.assertEqual((cut["side"], cut["ordType"], cut["sz"], cut.get("reduceOnly")), ("sell", "market", "37.5", True))
+        self.assertEqual(self.state()["open"]["size"], 37.5)
+        part = float(cut["pnl"])
+        self.assertAlmostEqual(self.state()["open"]["copy"]["realized"], part)
+        self.ex.last["BTC-USDT-SWAP"] = 102_500.0
+        self.his("0xt", "BTC", 0.375, 0.1875, "A", 102_500.0)
+        self.step(tr)
+        cut2 = self.market_orders()[-1]
+        self.assertEqual(cut2["sz"], "18.75")
+        part += float(cut2["pnl"])
+        self.assertAlmostEqual(self.state()["open"]["copy"]["realized"], part, msg="итог частичных — копится")
+        self.ex.last["BTC-USDT-SWAP"] = 103_000.0
+        self.his("0xt", "BTC", 0.1875, 0.1875, "A", 103_000.0)
+        self.step(tr)
+        last = self.market_orders()[-1]
+        self.assertEqual((last["side"], last["sz"], last.get("reduceOnly")), ("sell", "18.75", True))
+        self.assertTrue(any("трейдер 0xt… закрыл BTC — выходим вместе с ним" in e for e in self.state()["events"]))
+        [t] = self.trades()
+        self.assertEqual(t["why"], "кит вышел")
+        self.assertAlmostEqual(t["pnl"], round(part + float(last["pnl"]), 4))
+        self.assertIsNone(self.state()["open"])
+        # Новая его позиция — с другим плечом: плечо на OKX выставляется заново.
+        self.ex.last["BTC-USDT-SWAP"] = 100_000.0
+        self.his("0xt", "BTC", 0, 0.1, "B", 100_000.0, lev=3)
+        self.step(tr)
+        self.assertEqual([c[2]["lever"] for c in self.ex.calls if c[1] == "/api/v5/account/set-leverage"], ["10", "3"])
+
+    def test_cap_and_unknown_share(self) -> None:
+        """Его маржа — весь капитал: наша — не больше 50 %; капитала или плеча
+        нет — 5 % × 10×."""
+        for lev, acct, want in ((10, 10_000.0, "100"), (20, 0.0, "10"), (0, 10_000.0, "10")):
+            self.ex = FakeOkx()
+            tr = self.go()
+            self.his("0xt", "BTC", 0, 1.0, "B", 100_000.0, ago=MIN, lev=lev, acct=acct)
+            tr.step()
+            [m] = self.market_orders()
+            self.assertEqual(m["sz"], want, (lev, acct))
+            os.remove(self.db)
+            shutil.rmtree(os.path.join(self.dir, "live"))
+
+    def test_low_leverage_kept(self) -> None:
+        """Его плечо 3 — у нас тоже 3 (не выше 10, но и не больше его)."""
+        tr = self.go()
+        self.his("0xt", "BTC", 0, 0.3, "B", 100_000.0, ago=MIN, lev=3, acct=10_000.0)   # маржа — 100 %, у нас 50 %
+        tr.step()
+        [m] = self.market_orders()
+        self.assertEqual((m["sz"], [c[2]["lever"] for c in self.ex.calls if c[1] == "/api/v5/account/set-leverage"]),
+                         ("30", ["3"]))
+
+    def test_one_at_a_time_and_only_picked(self) -> None:
+        tr = self.go()
+        self.picked("0xu")
+        self.his("0xz", "STX", 0, 1000.0, "B", 0.5, ago=2 * MIN)      # не отобран
+        self.his("0xt", "BTC", 0, 0.5, "B", 100_000.0, ago=MIN)
+        self.his("0xu", "STX", 0, 1000.0, "B", 0.5)
+        tr.step()
+        self.assertEqual([m["instId"] for m in self.market_orders()], ["BTC-USDT-SWAP"], "одна позиция за раз")
+        self.assertEqual(self.state()["last_skip"]["code"], "own_open")
+
+    def test_flip_and_small_change(self) -> None:
+        """Долил 2 % — мелочь, не гоняем ордером; развернул — выходим."""
+        tr = self.go()
+        self.his("0xt", "BTC", 0, 0.5, "B", 100_000.0, ago=MIN)
+        tr.step()
+        self.his("0xt", "BTC", 0.5, 0.01, "B", 100_000.0)
+        self.step(tr)
+        self.assertEqual(len(self.market_orders()), 1, "2 % — без ордера")
+        self.his("0xt", "BTC", 0.51, 1.0, "A", 100_000.0)
+        self.step(tr)
+        self.assertEqual(self.market_orders()[-1]["side"], "sell")
+        self.assertTrue(any("трейдер 0xt… развернул BTC" in e for e in self.state()["events"]))
+
+    def test_resize_rounds_down_to_lot(self) -> None:
+        """Наш объём — вниз по шагу бумаги: 50 × 0,83333 / 0,5 = 83,333 → 83,33."""
+        tr = self.go()
+        self.his("0xt", "BTC", 0, 0.5, "B", 100_000.0, ago=MIN)
+        tr.step()
+        self.his("0xt", "BTC", 0.5, 0.33333, "B", 100_000.0)
+        self.step(tr)
+        self.assertEqual(self.market_orders()[-1]["sz"], "33.33")
+
+    def test_add_to_old_position_is_no_signal(self) -> None:
+        """Долил в позицию, открытую раньше, — не новая позиция: не входим."""
+        tr = self.go()
+        self.his("0xt", "BTC", 0.5, 0.25, "B", 100_000.0, ago=MIN)
+        tr.step()
+        self.assertEqual(self.market_orders(), [])
+
+    def test_trader_gone_before_entry(self) -> None:
+        tr = self.go()
+        self.his("0xt", "BTC", 0, 0.5, "B", 100_000.0, ago=2 * MIN)
+        self.his("0xt", "BTC", 0.5, 0.5, "A", 100_000.0, ago=MIN)
+        tr.step()
+        self.assertEqual(self.market_orders(), [])
+        self.assertEqual(self.state()["last_skip"]["code"], "whale_out")
+
+    def test_db_error_while_following_keeps_position(self) -> None:
+        tr = self.go()
+        self.his("0xt", "BTC", 0, 0.5, "B", 100_000.0, ago=MIN)
+        tr.step()
+        with mock.patch.object(tr.sig, "wallet_fills", side_effect=sqlite3.OperationalError("занята")):
+            self.step(tr)
+        self.assertNotIn("exit", self.state()["open"])
+
+    def test_failed_resize_retried_after_a_minute(self) -> None:
+        tr = self.go()
+        self.his("0xt", "BTC", 0, 0.5, "B", 100_000.0, ago=MIN)
+        tr.step()
+        self.his("0xt", "BTC", 0.5, 0.5, "B", 100_000.0)
+        real = tr.okx.order
+        with mock.patch.object(tr.okx, "order", side_effect=lv.OkxError("50001", "занято")):
+            self.step(tr)
+        self.assertEqual(self.state()["open"]["size"], 50.0)
+        tr.okx.order = real  # type: ignore[method-assign]
+        self.now += 30_000
+        tr.last_sync = 0
+        tr.step()
+        self.assertEqual(self.state()["open"]["size"], 50.0, "через 30 с — ещё нет")
+        self.step(tr)
+        self.assertEqual(self.state()["open"]["size"], 100.0)
 
 
 class EeaTest(Base):

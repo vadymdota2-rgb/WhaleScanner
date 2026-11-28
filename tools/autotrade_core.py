@@ -17,6 +17,7 @@ import urllib.parse
 import urllib.request
 from collections import deque
 from collections.abc import Iterable
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 OKX_API = "https://www.okx.com"
@@ -132,50 +133,101 @@ def fixed_stop(px: float, side: int, pct: float | None = None) -> float:
     return px * (1 - side * pct)
 
 
-# Лучшие киты (правило владельца 28.11.2026, ночь: «отобрать всех лучших и
-# заходить с ними, выходить с ними, тейкаться с ними»): по ИХ собственным
-# закрытым сделкам за LEADER_DAYS до начала текущих суток (UTC) — только
-# прошлое, без взгляда в будущее; список — раз в сутки. Сделка кита — его
-# закрытия одной бумаги подряд (между ними меньше LEADER_GAP_MS: крупную
-# позицию закрывают кусками), итог — сумма closed_pnl; ликвидация — тоже
-# сделка (в минус). Лучший — от LEADER_MIN_TRADES сделок, винрейт от
-# LEADER_WINRATE и итог в плюсе.
+# Трейдеры для копирования (правило владельца 28.11.2026, ночь: «у нас есть
+# рейтинг, там сотни трейдеров с винрейтом 100 % — взять всех до 80 %, …
+# сделка проходила не дольше суток»). Отбор — как рейтинг Hyperliquid во
+# вкладке (Wallet-Tracker whale_api.load_perp_rank): сделка — каждая строка
+# закрытия (closed_pnl не 0, flat или код 3–7), плюсовая — closed_pnl > 0;
+# от TRADER_MIN_TRADES до TRADER_MAX_TRADES сделок (больше — бот), винрейт
+# (округлённый, как во вкладке) от TRADER_WINRATE %, забаненные боты — нет.
+# Плюс стиль: ни одна его позиция не держалась дольше TRADER_MAX_HOLD_MS, и
+# сейчас нет открытой старше. Окно — LEADER_DAYS до начала суток (UTC), без
+# будущего; список — раз в сутки.
 LEADER_DAYS = 30
-LEADER_MIN_TRADES = 10
-LEADER_WINRATE = 0.9
-LEADER_GAP_MS = 10 * 60_000
+TRADER_MIN_TRADES = 5
+TRADER_MAX_TRADES = 200
+TRADER_WINRATE = 80
+TRADER_MAX_HOLD_MS = 24 * 3_600_000
 
 
-def wallet_results(rows: Iterable[Any]) -> dict[str, list[float]]:
-    """Закрытия (кошелёк, бумага, время, closed_pnl в нано-$), по кошельку,
-    бумаге и времени → {кошелёк: [сделок, плюсовых, итог $]}."""
+def size_nanos(sz: Any) -> int | None:
+    """Размер сделки (строка десятичная) — в нано-единицах монеты; мусор — None."""
+    try:
+        d = Decimal(str(sz)) * NANOS
+    except (InvalidOperation, ValueError):
+        return None
+    return abs(int(d)) if d.is_finite() else None
+
+
+def position_after(start: Any, sz: Any, side: Any) -> int | None:
+    """Позиция кошелька после сделки, нано-единиц (лонг > 0): позиция до
+    сделки (start_pos_nanos) плюс сделка по стороне (B — покупка). Чего-то
+    нет — None."""
+    n = size_nanos(sz)
+    if start is None or n is None or side not in ("A", "B"):
+        return None
+    return int(start) + (n if side == "B" else -n)
+
+
+def trader_results(rows: Iterable[Any], until: int) -> dict[str, list[float]]:
+    """Сделки кошельков (кошелёк, бумага, время, код, flat, closed_pnl,
+    start_pos, размер, сторона) по кошельку, бумаге и времени → {кошелёк:
+    [сделок, плюсовых, итог $, самая долгая позиция мс]}. Длительность — от
+    сделки, открывшей позицию (было 0), до сделки, после которой 0 или
+    разворот; открытая к until — до until. Откуда позиция — не видно (кошелёк
+    в наблюдении позже) — её длительность не считается."""
     out: dict[str, list[float]] = {}
-    cur: tuple[str, str] | None = None
-    last_ts, pnl = 0, 0
+    key: tuple[str, str] | None = None
+    pos: int | None = None
+    opened: int | None = None
 
-    def done() -> None:
-        if cur is not None:
-            r = out.setdefault(cur[0], [0, 0, 0.0])
+    def hold(r: list[float], till: int) -> None:
+        if opened is not None and pos:
+            r[3] = max(r[3], till - opened)
+
+    for wallet, coin, ts, code, flat, nanos, start, sz, side in rows:
+        r = out.setdefault(str(wallet), [0, 0, 0.0, 0])
+        if (str(wallet), str(coin)) != key:
+            if key is not None:
+                hold(out[key[0]], until)
+            key, pos, opened = (str(wallet), str(coin)), None, None
+        pnl = int(nanos or 0)
+        if pnl != 0 or flat == 1 or int(code or 0) >= CLOSE_LONG:
             r[0] += 1
             r[1] += pnl > 0
             r[2] += pnl / NANOS
-
-    for wallet, coin, ts, nanos in rows:
-        key = (str(wallet), str(coin))
-        if key != cur or int(ts) - last_ts >= LEADER_GAP_MS:
-            done()
-            cur, pnl = key, 0
-        pnl += int(nanos or 0)
-        last_ts = int(ts)
-    done()
+        was = int(start) if start is not None else pos if pos is not None else 0 if code in (OPEN_LONG, OPEN_SHORT) else None
+        after = position_after(was, sz, side)
+        if was is None or after is None:
+            pos, opened = None, None
+            continue
+        if was != 0 and (after == 0 or (after > 0) != (was > 0)):
+            if opened is not None:
+                r[3] = max(r[3], int(ts) - opened)        # закрыта или развёрнута
+            opened = int(ts) if after != 0 else None
+        elif was == 0 and after != 0:
+            opened = int(ts)
+        pos = after
+    if key is not None:
+        hold(out[key[0]], until)
     return out
 
 
-def pick_leaders(res: dict[str, list[float]]) -> dict[str, list[float]]:
-    """Лучшие из итогов wallet_results: от LEADER_MIN_TRADES сделок, винрейт
-    от LEADER_WINRATE, итог в плюсе."""
+def pick_traders(res: dict[str, list[float]]) -> dict[str, list[float]]:
+    """Отобранные из trader_results: сделок от TRADER_MIN_TRADES до
+    TRADER_MAX_TRADES, винрейт (как во вкладке — округлённый) от
+    TRADER_WINRATE, позиции не дольше TRADER_MAX_HOLD_MS."""
     return {w: r for w, r in res.items()
-            if r[0] >= LEADER_MIN_TRADES and r[1] / r[0] >= LEADER_WINRATE and r[2] > 0}
+            if TRADER_MIN_TRADES <= r[0] <= TRADER_MAX_TRADES and round(100.0 * r[1] / r[0]) >= TRADER_WINRATE
+            and r[3] <= TRADER_MAX_HOLD_MS}
+
+
+def margin_share(pos: int, px: float, lev: int, acct_nanos: int) -> float | None:
+    """Доля капитала кошелька в марже позиции: |позиция| × цена / плечо /
+    капитал. Плеча или капитала нет — None."""
+    if lev <= 0 or acct_nanos <= 0 or not (math.isfinite(px) and px > 0):
+        return None
+    return abs(pos) / NANOS * px / lev / (acct_nanos / NANOS)
 
 
 def safe_name(name: str) -> str:
