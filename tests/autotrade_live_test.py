@@ -1004,10 +1004,12 @@ class EntryOrderTest(Base):
         self.entry().update(state="filled", accFillSz="10", avgPx="100000", fillTime=str(T0))
         self.ex.pos = [{"instId": "BTC-USDT-SWAP", "pos": "10", "posSide": "net", "avgPx": "100000", "markPx": "100000"}]
         self.sync(tr, 0)
-        [op] = self.state()["opens"]
+        # Вход BTC подтверждён; сигнал STX ждал (свеж 15 минут) — теперь
+        # входит и он (раньше терялся на «entering»).
+        [op] = [o for o in self.state()["opens"] if o["inst"] == "BTC-USDT-SWAP"]
         self.assertEqual((op["size"], op["px"], op["tp"]), (10.0, 100_000.0, 101_500.0))
-        self.assertNotIn("entering", self.state())
-        self.assertEqual([o["px"] for o in self.ex.orders if o["ordType"] == "limit"], ["101500"])
+        self.assertEqual(sorted(o["instId"] for o in self.ex.orders if o["ordType"] == "ioc"), ["BTC-USDT-SWAP", "STX-USDT-SWAP"])
+        self.assertIn("101500", [o["px"] for o in self.ex.orders if o["ordType"] == "limit"])
 
     def test_timeout_keeps_filled_part(self) -> None:
         """Исполнилось 6 из 10, минута прошла — остаток снят, позиция — 6,
@@ -1876,13 +1878,13 @@ class CandlesErrorTest(Base):
             self.ex = FakeOkx()
 
     def test_candles_error_retry_newer_signal_wins(self) -> None:
-        """Пока сигнал ждёт повтора после сбоя свечей, пришёл кит — новый
-        сигнал той же бумаги и стороны (китов 3) важнее повторяемого (2)."""
+        """Пока сигнал ждёт после сбоя свечей, пришёл кит — новый сигнал той
+        же бумаги и стороны (китов 3) заменяет прежний (2)."""
         tr = self.trader(self.whales())
         self.on()
         with mock.patch.object(tr.okx, "ma30_15m", side_effect=TimeoutError("timed out")):
             tr.step()
-        self.assertEqual([s["whales"] for s in tr.retry], [2])
+        self.assertEqual([s["whales"] for s in tr.watch.values()], [2])
         con = sqlite3.connect(self.db)
         con.execute(INS, fill(7, "0xc", "BTC", 1, self.now, 50_000, 100_000))
         con.commit()
@@ -1898,12 +1900,112 @@ class CandlesErrorTest(Base):
         self.on()
         with mock.patch.object(tr.okx, "ma30_15m", side_effect=TimeoutError("timed out")):
             tr.step()
-            self.assertEqual(len(tr.retry), 1)
+            self.assertEqual(len(tr.watch), 1)
             self.now += 16 * MIN
             tr.step()
-        self.assertEqual(tr.retry, [])
+        self.assertEqual(tr.watch, {})
         tr.step()
         self.assertEqual(self.market_orders(), [])
+
+
+class WatchTest(Base):
+    """Сигнал ждёт цену 15 минут (правило владельца 28.11.2026): цена дошла до
+    «на 1 % лучше китов» позже сделки кита — бот входит на опросе без новых
+    сделок китов; проверка — по стакану (лонг — ask, шорт — bid)."""
+
+    AGAINST = True
+    CHASE = -0.01
+
+    def test_price_reaches_level_later_enters_without_new_whale(self) -> None:
+        tr = self.trader(self.whales())          # лонги китов по 100 000 → шорт от 101 000
+        self.on()
+        tr.step()
+        self.assertEqual(self.market_orders(), [])
+        self.assertEqual(self.state()["last_skip"]["code"], "chase")
+        self.now += 3 * MIN
+        self.ex.last["BTC-USDT-SWAP"] = 101_200.0
+        tr.step()                                  # новых сделок китов нет — сигнал ждал
+        [m] = self.market_orders()
+        self.assertEqual((m["side"], m["px"]), ("sell", "101000"))
+        self.assertEqual(tr.watch, {}, "вошли — сигнал снят")
+
+    def test_signal_expires_after_15_minutes(self) -> None:
+        tr = self.trader(self.whales())
+        self.on()
+        tr.step()
+        self.now += 9 * MIN                        # сигнал — сделка кита 5 минут назад: ещё 10 мин свеж
+        tr.step()
+        self.assertEqual(len(tr.watch), 1)
+        self.now += 2 * MIN
+        self.ex.last["BTC-USDT-SWAP"] = 101_200.0
+        tr.step()
+        self.assertEqual(self.market_orders(), [], "сигнал старше 15 минут — не входим")
+        self.assertEqual(tr.watch, {})
+
+    def test_chase_checks_bid_for_short(self) -> None:
+        """Последняя сделка 101 200, но покупатели в стакане — 100 900: шорт
+        исполнился бы хуже границы — не входим; покупатели 101 050 — входим."""
+        tr = self.trader(self.whales())
+        self.on()
+        self.ex.last["BTC-USDT-SWAP"] = 101_200.0
+        self.ex.book["BTC-USDT-SWAP"] = (100_900.0, 101_300.0)
+        tr.step()
+        self.assertEqual(self.market_orders(), [])
+        self.assertIn("(покупатели в стакане)", self.state()["last_skip"]["why"])
+        self.ex.book["BTC-USDT-SWAP"] = (101_050.0, 101_300.0)
+        self.now += 5_000
+        tr.step()
+        self.assertEqual(len(self.market_orders()), 1)
+
+    def test_chase_checks_ask_for_long(self) -> None:
+        tr = self.trader(self.whales(side=-1))     # шорты китов по 100 000 → лонг до 99 000
+        self.on()
+        self.ex.last["BTC-USDT-SWAP"] = 98_800.0
+        self.ex.book["BTC-USDT-SWAP"] = (98_700.0, 99_100.0)
+        tr.step()
+        self.assertEqual(self.market_orders(), [])
+        self.assertIn("(продавцы в стакане)", self.state()["last_skip"]["why"])
+
+    def test_book_far_from_last_is_ignored(self) -> None:
+        """Стакан испорчен (bid 1 $) — проверка по цене последней сделки."""
+        tr = self.trader(self.whales())
+        self.on()
+        self.ex.last["BTC-USDT-SWAP"] = 101_200.0
+        self.ex.book["BTC-USDT-SWAP"] = (1.0, 101_300.0)
+        tr.step()
+        self.assertEqual(len(self.market_orders()), 1)
+
+    def test_ioc_miss_waits_a_minute(self) -> None:
+        """IOC не исполнился (цена ушла) — тот же сигнал снова не раньше чем
+        через минуту, а не каждые 5 секунд."""
+        tr = self.trader(self.whales())
+        self.on()
+        self.ex.last["BTC-USDT-SWAP"] = 101_200.0
+        real = tr.okx.order
+
+        def order(body):
+            self.ex.last["BTC-USDT-SWAP"] = 100_500.0   # пока шёл ордер — цена ушла
+            got = real(body)
+            self.ex.last["BTC-USDT-SWAP"] = 101_200.0
+            return got
+
+        tr.okx.order = order  # type: ignore[method-assign]
+        tr.step()
+        self.assertEqual(self.state()["last_skip"]["code"], "limit_miss")
+        self.now += 5_000
+        tr.step()
+        self.assertEqual(len([o for o in self.ex.orders if o["ordType"] == "ioc"]), 1, "через 5 с — не повторяем")
+        self.now += MIN
+        tr.okx.order = real  # type: ignore[method-assign]
+        tr.step()
+        self.assertEqual(len([o for o in self.ex.orders if o["ordType"] == "ioc"]), 2)
+
+    def test_old_rules_block_dropped(self) -> None:
+        os.makedirs(os.path.join(self.dir, "live"), exist_ok=True)
+        with open(os.path.join(self.dir, "live", "state.json"), "w", encoding="utf-8") as f:
+            json.dump({"rules": {"chase_pct": 0.3}}, f)
+        tr = self.trader([])
+        self.assertNotIn("rules", tr.st)
 
 
 class MaTest(Base):
@@ -2502,7 +2604,10 @@ class ReviewTest(Base):
         tr.last_sync = 0
         tr.step()
         self.assertIn(self.state()["open"]["inst"], ("BTC-USDT-SWAP", "STX-USDT-SWAP"))
-        self.assertEqual(len(self.market_orders()), 1)
+        # Первый вход подтверждён сверкой (повтора ордера нет), второй сигнал
+        # ждал и входит — на другую бумагу.
+        insts = [o["instId"] for o in self.market_orders()]
+        self.assertEqual(sorted(insts), ["BTC-USDT-SWAP", "STX-USDT-SWAP"], "по одному ордеру на бумагу")
 
     def test_unconfirmed_fill_is_not_recorded_as_position(self) -> None:
         """Биржа приняла ордер входа, он висит (state live, исполнено 0):
@@ -2609,7 +2714,8 @@ class ReviewTest(Base):
         self.add_fills(self.stx(20))
         tr.last_sync = 0
         tr.step()
-        self.assertEqual(len(self.market_orders()), 1)
+        # Проверено — входы снова: STX и BTC (его сигнал ждал, ещё свеж).
+        self.assertEqual(sorted(o["instId"] for o in self.market_orders()), ["BTC-USDT-SWAP", "STX-USDT-SWAP"])
         self.assertEqual(self.state()["open"]["margin_pct"], 5.0)
 
     def test_late_whale_fill_is_counted(self) -> None:

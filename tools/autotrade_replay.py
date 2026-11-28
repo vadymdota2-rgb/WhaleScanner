@@ -37,9 +37,19 @@
 100 свечей. Ход — в progress.json (служба показывает его во вкладке).
 Итог — summary.json (его рисует вкладка) и report.txt.
 
-Допущения: цена решения — открытие 5-минутной свечи; внутри свечи при
-одновременном тейке и стопе — стоп (хуже);
-фандинг не учитывается.
+Без взгляда назад (правило владельца 28.11.2026: «честный бэктест»): сигнал
+ждёт цену 15 минут, как живой бот, и проверяется на открытии каждой
+5-минутной свечи ПОСЛЕ сделки кита (+ задержка опроса) — раньше цена решения
+была открытием свечи, в которую попала сделка кита, то есть ценой до 5 минут
+РАНЬШЕ сигнала, а путь сделки шёл по всей этой свече (её максимум и минимум
+до входа), — бэктест входил по ценам, которых у живого бота уже нет.
+Открытие свечи не дотягивает до «на 1 % лучше китов», а внутри свечи цена
+дошла — вход по границе (как IOC живого бота); порядок цен внутри этой свечи
+неизвестен — в ней только стоп (хуже для нас), тейк и замедление — со
+следующей. Цена исполнения — цена сделки ± проскальзывание (стакан живого
+бота). Внутри свечи при одновременном тейке и стопе — стоп (хуже); фандинг
+не учитывается. Решение — в среднем на ~2,5 минуты позже живого бота: оценка
+скорее занижена.
 
     python3 tools/autotrade_replay.py --db ~/WhaleScanner/hyperliquid.db --since-days 30
 """
@@ -299,6 +309,12 @@ class Replay:
         self.busy: list[tuple[int, str]] = []          # свои позиции: (время выхода, бумага); открытая — 10^18
         self.closing: list[tuple[int, int]] = []       # куча (время выхода, № сделки): ещё не в капитале и рейтинге
         self.stops_row, self.pause_until = 0, 0         # стопы подряд и пауза входов (как живой бот)
+        # Сигналы ждут цену 15 минут (как живой бот): бумага и сторона → сигнал,
+        # его последняя причина пропуска и версия; куча — (время проверки, №,
+        # бумага и сторона, версия): проверка — на открытии каждой свечи.
+        self.watch: dict[tuple[str, int], dict[str, Any]] = {}
+        self.wheap: list[tuple[int, int, tuple[str, int], int]] = []
+        self.wseq = 0
         self.skips: defaultdict[str, int] = defaultdict(int)
         self.rating = core.Rating()   # наш винрейт с китами — по закрытым сделкам повтора
 
@@ -328,18 +344,28 @@ class Replay:
             return "bigger_against"
         if count < lv.MIN_WHALES and not prio:
             return "stale"
-        c = self.px.candle(inst, now)
+        c = self.px.candle(inst, now)   # now — открытие свечи после сигнала: без взгляда назад
         if c is None:
             return "no_price"
-        last = c[1]  # цена на момент решения — открытие свечи
-        hl_px = last * scale
-        if abs(hl_px / s["ref_px"] - 1) > lv.MATCH_TOL:
+        o, h, lo = c[1], c[2], c[3]
+        if abs(o * scale / s["ref_px"] - 1) > lv.MATCH_TOL:
             return "other_asset"
         # Сторона сделки: против китов (толпы) — обратная; крупные против толпы
         # (big) — с ними, как живой бот.
         side = -s["side"] if lv.AGAINST and not big else s["side"]
-        if side * (hl_px / s["ref_px"] - 1) > lv.CHASE + lv.PX_EPS:
-            return "chase"
+        # Цена исполнения — цена сделки ± проскальзывание (живой бот смотрит
+        # стакан: лонг — продавцов, шорт — покупателей).
+        slip = self.a.slippage / 100
+        bound = s["ref_px"] / scale * (1 + side * lv.CHASE)   # граница IOC живого бота
+        if side * (o * (1 + side * slip) * scale / s["ref_px"] - 1) <= lv.CHASE + lv.PX_EPS:
+            last, entry, touch = o, o * (1 + side * slip), False
+        else:
+            # Открытие не дотягивает; внутри свечи цена дошла до уровня, где
+            # стакан даёт границу, — вход по границе (IOC), в ней — только стоп.
+            lvl = bound / (1 + side * slip)
+            if side * ((lo if side > 0 else h) - lvl) > 0:
+                return "chase"
+            last, entry, touch = lvl, bound, True
         # MA30 15м — по стороне сделки (как живой бот): шорт — не при цене выше MA30.
         if not prio and core.ma_ok(self.ma30_15m(inst, now, last), last, side) is False:
             return "ma30"
@@ -354,21 +380,17 @@ class Replay:
         tp_try = lv.round_step(last * (1 + side * lv.TP), tick, ROUND_CEILING if side > 0 else ROUND_FLOOR)
         if tp_try <= 0 or not lv.TP * 0.999 <= side * (float(tp_try) / last - 1) <= lv.TP + lv.TP_SLACK:
             return "tick"
-        self.open_trade(s, inst, ins, sz, last, now, side)
+        self.open_trade(s, inst, ins, sz, last, entry, now, side, touch)
         return ""
 
-    def open_trade(self, s: dict[str, Any], inst: str, ins: dict[str, Any], sz: Decimal, last: float, now: int,
-                   side: int) -> None:
-        """Сделка от входа до выхода по свечам."""
+    def open_trade(self, s: dict[str, Any], inst: str, ins: dict[str, Any], sz: Decimal, last: float, entry: float,
+                   now: int, side: int, touch: bool) -> None:
+        """Сделка от входа до выхода по свечам: вход на открытии свечи now
+        (touch — внутри неё, по границе IOC; тогда в этой свече только стоп)."""
         a = self.a
         slip = a.slippage / 100
         rnd = ROUND_CEILING if side > 0 else ROUND_FLOOR
-        start, entry = now, last * (1 + side * slip)
-        # По рынку — как живой (IOC с границей): не хуже средней цены китов ±
-        # CHASE, проскальзывание за границу не идёт.
-        bound = s["ref_px"] / core.okx_candidate(s["coin"])[1] * (1 + side * lv.CHASE)
-        if side * (entry - bound) > 0:
-            entry = bound
+        start = now
         tick = lv.dec(ins.get("tickSz")) or Decimal("0.0001")
         qty = float(sz) * coin_per_contract(ins, entry)      # монет в позиции
         avg_px = entry
@@ -386,6 +408,18 @@ class Replay:
         for tf, o, h, lo, cl in self.px.candles(inst, start, self.px.now_ms):
             t = int(tf)
             end = t + BAR_MS
+            if touch and t == start:
+                # Вошли внутри этой свечи: что было до входа, а что после —
+                # неизвестно; хуже для нас — стоп, если свеча до него дошла.
+                worst = lo if side > 0 else h
+                if stop > 0 and side * (worst - stop) <= 0:
+                    why, t_out, px_out = "стоп", t, stop * (1 - side * slip)
+                    mae = max(mae, qty * side * (avg_px - px_out))
+                    fees += qty * px_out * a.fee_taker / 100
+                    break
+                mae = max(mae, qty * side * (avg_px - worst))
+                t_out, px_out = end, cl
+                continue
             stalled = peak > 0 and t - peak_at >= lv.STALL_MS
             if stalled and side * (o - lock) >= 0:
                 # Свеча открылась выше +0,8 % — по рынку на открытии, не хуже lock.
@@ -427,6 +461,43 @@ class Replay:
         self.busy.append((t_out if why != "открыта" else 10**18, inst))
         self.trades.append(Trade(s["coin"], side, start, t_out, entry, tp, px_out, qty * avg_px, pnl, why, mae,
                                  tuple(sorted(w for w in s.get("wallets") or {} if isinstance(w, str))), fees))
+
+    def add_watch(self, s: dict[str, Any]) -> None:
+        """Сигнал — ждать цену 15 минут: первая проверка — открытие первой
+        свечи после сделки кита и задержки опроса; новый сигнал той же бумаги и
+        стороны заменяет прежний (его последняя причина — в счёт пропусков)."""
+        key = (s["coin"], s["side"])
+        old = self.watch.get(key)
+        if old is not None and old["s"]["ts"] > s["ts"]:
+            return
+        if old is not None and old["why"]:
+            self.skips[old["why"]] += 1
+        v = old["v"] + 1 if old is not None else 0
+        self.watch[key] = {"s": s, "why": "", "v": v}
+        t0 = s["ts"] + self.a.delay * 1000
+        self.wseq += 1
+        heapq.heappush(self.wheap, (-(-t0 // BAR_MS) * BAR_MS, self.wseq, key, v))
+
+    def check_watch(self, until: int) -> None:
+        """Проверки ждущих сигналов раньше until — по времени: вошли — снять;
+        нет — следующая свеча, пока сигнал свеж (lv.FRESH_MS от сделки кита)."""
+        while self.wheap and self.wheap[0][0] < until:
+            tt, _n, key, v = heapq.heappop(self.wheap)
+            w = self.watch.get(key)
+            if w is None or w["v"] != v:
+                continue
+            if tt - w["s"]["ts"] > lv.FRESH_MS:
+                self.skips[w["why"] or "no_price"] += 1
+                del self.watch[key]
+                continue
+            why = self.decide(w["s"], tt)
+            if not why:
+                self.skips["entered"] += 1
+                del self.watch[key]
+                continue
+            w["why"] = why
+            self.wseq += 1
+            heapq.heappush(self.wheap, (tt + BAR_MS, self.wseq, key, v))
 
     def ma30_15m(self, inst: str, now: int, last: float) -> float:
         """MA30 15-минутного графика на момент now — как у живого бота: 29
@@ -478,12 +549,12 @@ class Replay:
             while rows := cur.fetchmany(5000):
                 for row in rows:
                     done += 1
+                    # Проверки ждущих сигналов — до этой строки: окна китов знают
+                    # только прошлое (строки до момента проверки).
+                    self.check_watch(int(row[4]))
                     self.settle(int(row[4]))
-                    # Строка — по одной: одновременных сигналов (порядок по нашему
-                    # винрейту с китами, как у живого бота в одном опросе) почти нет.
                     for s in reversed(sig.feed([row])):  # как candidates: встречный «крупный» — первым
-                        why = self.decide(s, s["ts"] + self.a.delay * 1000)
-                        self.skips[why or "entered"] += 1
+                        self.add_watch(s)
                 sig.seen.clear()  # повтор идёт по строкам один раз — повторов нет, память не копим
                 if time.time() - last_note > 2:
                     last_note = time.time()
@@ -496,6 +567,7 @@ class Replay:
         finally:
             con.close()
             sig.close()
+        self.check_watch(10**17)   # ждущие сигналы — до конца их 15 минут
         self.settle(10**17)   # закрытые к концу данных — в капитал (открытые — нет)
         self.px.save()
         self.progress({"stage": "готово", "done": total, "total": total, "trades": len(self.trades),

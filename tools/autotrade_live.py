@@ -23,7 +23,9 @@
   владельца 28.11.2026); было — не хуже их цены (CHASE = 0; до того — больше
   чем на 0,3 %) — пропуск; вход — по рынку ордером IOC с границей «средняя
   цена китов × (1 + сторона × CHASE)»: исполняется сразу, но не хуже границы
-  (правило владельца 27.11.2026);
+  (правило владельца 27.11.2026); сигнал ждёт такую цену 15 минут — цена
+  проверяется на каждом опросе (правило владельца 28.11.2026), по стакану:
+  лонг — продавцы (ask), шорт — покупатели (bid);
 - маржа — всегда 5 % капитала счёта, плечо 10×, кросс (сделки владельца
   руками на счёте входу не мешают);
   на ту же бумагу, где ручная позиция, — не входит;
@@ -153,7 +155,12 @@ ENTRY_WAIT_MS = 60_000      # ордер входа (IOC) не исполнен 
 ADOPT_TOL = 0.5            # подхват позиции: средняя цена — не дальше 50 % от рынка
 TP_SLACK = 0.005           # тейк на шаге цены — не дальше +1 % (иначе шаг цены слишком крупный)
 
-FRESH_MS = 15 * 60_000     # сигнал старше — не входим (бот мог отстать, момент ушёл)
+# Сигнал свеж 15 минут от сделки кита: всё это время бот проверяет цену на
+# каждом опросе (правило владельца 28.11.2026 — ждём, пока цена станет на 1 %
+# лучше китов; раньше проверка была только в момент сделки кита). Старше — не
+# входим (момент ушёл).
+FRESH_MS = 15 * 60_000
+MISS_WAIT_MS = 60_000      # IOC входа не исполнился — этот сигнал снова не раньше чем через минуту
 POLL_SEC = 5               # опрос базы
 SYNC_SEC = 15              # сверка счёта
 INSTR_TTL = 3600           # каталог OKX — раз в час
@@ -347,8 +354,15 @@ class Okx:
         return self.call("GET", "/api/v5/public/instruments", {"instType": inst_type}, private=False)
 
     def ticker(self, inst: str) -> float:
+        return self.quote(inst)[0]
+
+    def quote(self, inst: str) -> tuple[float, float, float]:
+        """Цена последней сделки, лучшая покупка и лучшая продажа в стакане
+        (bid, ask); нет или мусор — 0."""
         d = self.call("GET", "/api/v5/market/ticker", {"instId": inst}, private=False)
-        return max(0.0, num(d[0].get("last"))) if d and isinstance(d[0], dict) else 0.0
+        if not (d and isinstance(d[0], dict)):
+            return 0.0, 0.0, 0.0
+        return tuple(max(0.0, num(d[0].get(k))) for k in ("last", "bidPx", "askPx"))  # type: ignore[return-value]
 
     def ma30_15m(self, inst: str, last: float) -> float:
         """MA30 15-минутного графика: средняя 30 закрытий (идущая свеча — по
@@ -908,7 +922,11 @@ class Trader:
         self._checked: dict[str, float] = {}
         self.skip_code = "other"
         self._skip_seen: set[tuple[str, int, str, int]] = set()
-        self.retry: list[dict[str, Any]] = []   # сигналы, пропущенные из-за сбоя свечей — повторить
+        # Свежие сигналы (FRESH_MS) по бумаге и стороне — цена проверяется на
+        # каждом опросе, пока не войдём или сигнал не устареет; новый сигнал той
+        # же бумаги и стороны заменяет прежний.
+        self.watch: dict[tuple[str, int], dict[str, Any]] = {}
+        self.miss_wait: dict[tuple[str, int], int] = {}   # IOC не исполнился — до этого времени не повторять
         self.rating = core.Rating()   # наш винрейт с китами — по trades.jsonl
         self._load_rating()
 
@@ -928,6 +946,7 @@ class Trader:
             if not isinstance(st.get(k), kind):
                 st[k] = kind()
         st["events"] = [e for e in st["events"] if isinstance(e, str)]
+        st.pop("rules", None)   # блок правил прежних версий — код его не читает
         # Свои позиции: opens (список); у прежней версии — одна, open.
         got_opens, got_open = st.get("opens"), st.get("open")
         raw: list[Any] = got_opens if isinstance(got_opens, list) else [got_open] if got_open is not None else []
@@ -1463,14 +1482,21 @@ class Trader:
         ins = self.instruments().get(inst)
         if not ins:
             return self._skip("no_inst", f"{inst} нет на OKX")
-        last = self.okx.ticker(inst)
+        last, bid, ask = self.okx.quote(inst)
         if last <= 0:
             return self._skip("no_price", "нет цены OKX")
         hl_px = last * scale
         if abs(hl_px / s["ref_px"] - 1) > MATCH_TOL:
             return self._skip("other_asset", f"{inst} — другой актив (цена {last} против {s['ref_px'] / scale:.6g})")
-        if s["side"] * (hl_px / s["ref_px"] - 1) > CHASE + PX_EPS:
-            return self._skip("chase", f"цена {last:.6g} при средней китов {s['ref_px'] / scale:.6g} — вход только {chase_rule()}")
+        # Цена, по которой ордер исполнится на самом деле: лонг покупает у
+        # продавцов (ask), шорт продаёт покупателям (bid). Раньше — цена
+        # последней сделки: проверка проходила, а IOC с границей отменялся (POL,
+        # 28.11.2026). Стакана нет или он дальше MATCH_TOL от сделки — по ней.
+        book = ask if s["side"] > 0 else bid
+        px_in = book if book > 0 and abs(book / last - 1) <= MATCH_TOL else last
+        if s["side"] * (px_in * scale / s["ref_px"] - 1) > CHASE + PX_EPS:
+            where = "" if px_in == last else (" (продавцы в стакане)" if s["side"] > 0 else " (покупатели в стакане)")
+            return self._skip("chase", f"цена {px_in:.6g}{where} при средней китов {s['ref_px'] / scale:.6g} — вход только {chase_rule()}")
         # MA30 15м — по стороне сделки (правило владельца 28.11.2026): в шорт не
         # входим, когда цена выше MA30, в лонг — когда ниже.
         why = "" if prio else self.ma_check(inst, last, s["side"])
@@ -1721,20 +1747,31 @@ class Trader:
         new = self.sig.poll(self.clock())
         if time.time() - self.last_sync >= SYNC_SEC or new:
             self.sync()
-        # Сигналы, пропущенные из-за сбоя свечей, — снова, пока свежие (15
-        # минут): сигнал рождается только на сделке кита и сам не повторится.
-        # Первыми в списке — новый сигнал той же бумаги и стороны важнее.
-        sigs, self.retry = [*self.retry, *new], []
+        # Свежие сигналы ждут цену 15 минут (правило владельца 28.11.2026):
+        # сигнал рождается только на сделке кита, а цена может дойти до «на 1 %
+        # лучше китов» через минуту — без ожидания такой вход терялся. Новый
+        # сигнал той же бумаги и стороны (свежее) заменяет прежний.
+        for s in new:
+            key = (s["coin"], s["side"])
+            if key not in self.watch or s["ts"] >= self.watch[key]["ts"]:
+                self.watch[key] = s
+        now = self.clock()
+        self.watch = {k: s for k, s in self.watch.items() if now - s["ts"] <= FRESH_MS}
+        self.miss_wait = {k: t for k, t in self.miss_wait.items() if t > now}
         if not self.is_on():
             self.save()
             return
-        for s in self.candidates(sigs):
+        for s in self.candidates(list(self.watch.values())):
+            key = (s["coin"], s["side"])
+            if key in self.miss_wait:
+                continue   # IOC только что не исполнился — не долбить ордерами каждые 5 с
             self.skip_code = "other"
             why = self.try_enter(s)
-            if self.skip_code == "candles":
-                self.retry.append(s)
             if not why:
-                continue   # вошли — следующие сигналы опроса тоже (до MAX_OPEN позиций)
+                self.watch.pop(key, None)
+                continue   # вошли — следующие сигналы тоже (до MAX_OPEN позиций)
+            if self.skip_code == "limit_miss":
+                self.miss_wait[key] = now + MISS_WAIT_MS
             self.st["last_skip"] = {"coin": s["coin"], "side": s["side"], "why": why, "at": self.clock(),
                                     "code": self.skip_code}
             self.count_skip(s, self.skip_code)
