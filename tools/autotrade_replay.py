@@ -551,7 +551,7 @@ class Replay:
                         continue
                     if after == 0 or (was != 0 and (was > 0) == (after > 0)):
                         continue   # не новая позиция
-                    cur = self.copy_open(str(wallet), str(coin), after, lv.num(px), int(lv.num(acct)), t_ev)
+                    cur = self.copy_open(str(wallet), str(coin), after, lv.num(px), int(lv.num(acct)), t_ev, int(ts))
                 if time.time() - last_note > 2:
                     last_note = time.time()
                     self.progress({"stage": "повтор", "done": done, "total": total, "trades": len(self.trades),
@@ -565,8 +565,12 @@ class Replay:
         self.progress({"stage": "готово", "done": total, "total": total, "trades": len(self.trades),
                        "requests": self.requests()})
 
-    def copy_open(self, wallet: str, coin: str, after: int, px: float, acct: int, t: int) -> dict[str, Any] | None:
-        """Новая позиция трейдера — вход на открытии свечи t (или причина пропуска в skips)."""
+    def copy_open(self, wallet: str, coin: str, after: int, px: float, acct: int, t: int, ts: int) -> dict[str, Any] | None:
+        """Новая позиция трейдера (его сделка в ts) — вход на открытии первой
+        свечи с t, где цена не хуже lv.COPY_CHASE от его входа (лонг — не
+        выше, шорт — не ниже), не позже lv.FRESH_MS от его сделки, как живой
+        бот ждёт цену; по цене открытия с проскальзыванием, но не хуже
+        границы (IOC). Иначе — причина пропуска в skips."""
         def skip(code: str) -> None:
             self.skips[code] += 1
 
@@ -585,7 +589,16 @@ class Replay:
         if not px > 0 or abs(o * scale / px - 1) > lv.MATCH_TOL:
             skip("other_asset")
             return None
+        lim = px / scale * (1 + side * lv.COPY_CHASE)
+        for cc in self.px.candles(inst, t, ts + lv.FRESH_MS + 1):
+            if cc[0] >= t and side * (cc[1] - lim) <= 0:
+                t, o = int(cc[0]), cc[1]
+                break
+        else:
+            skip("chase")
+            return None
         entry = o * (1 + side * self.a.slippage / 100)
+        entry = min(entry, lim) if side > 0 else max(entry, lim)
         n = core.copy_notional(self.equity, entry, side, 0.0, core.his_leverage(after, px, acct),
                                lv.LEVERAGE * lv.COPY_MAX_MARGIN)
         sz = lv.contract_size(ins, n or self.equity * lv.MARGIN_FRAC * lv.LEVERAGE, entry)
@@ -622,7 +635,16 @@ class Replay:
         открытии свечи t; долил — наш объём до его нового плеча (ликвидация —
         как у него), только вверх; закрыл часть — та же доля нашего."""
         cur["his_max"] = max(cur["his_max"], abs(after))
-        if after == 0 or (after > 0) != (cur["side"] > 0) or core.copy_closed(after, cur["his_max"]):
+        out = after == 0 or (after > 0) != (cur["side"] > 0) or core.copy_closed(after, cur["his_max"])
+        if t < cur["entry_t"]:
+            # Его сделка — пока бот ждал цену: вышел — входа не было (живой бот
+            # увидел бы это до входа), иначе — подстройка на свече входа.
+            if out:
+                self.skips["entered"] -= 1
+                self.skips["whale_out"] += 1
+                return None
+            t = cur["entry_t"]
+        if out:
             self.copy_close(cur, t, "кит вышел")
             return None
         c = self.px.candle(cur["inst"], t)

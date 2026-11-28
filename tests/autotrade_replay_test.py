@@ -856,6 +856,36 @@ class CopyReplayTest(unittest.TestCase):
         self.assertEqual((tr.why, tr.exit_t), ("кит вышел", -(-(T + 90 * MIN + 5_000) // rp.BAR_MS) * rp.BAR_MS))
         self.assertAlmostEqual(tr.fees, (0.5 + 0.5 + 0.85 + 0.15) * 100_000 * 0.0005, places=4)
 
+    def test_entry_not_worse_than_his_by_0_3_pct(self) -> None:
+        """Цена +0,4 % от его входа — ждём; через 6 минут +0,2 % — входим на
+        открытии этой свечи; за 10 минут не вернулась — нет входа («chase»);
+        он вышел, пока ждали, — входа нет («whale_out»)."""
+        t0 = -(-(T + 5_000) // rp.BAR_MS) * rp.BAR_MS
+        rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 0.5, "B", 100_000.0),
+                self.his("0xt", "BTC", T + 60 * MIN, 0.5, 0.5, "A", 100_000.0)]
+        r = self.go(rows, step_price(100_000, [(T, 0.004), (t0 + 2 * rp.BAR_MS, 0.002)]))
+        [tr] = r["trades"]
+        self.assertEqual((tr.entry_t, tr.entry_px), (t0 + 2 * rp.BAR_MS, 100_200.0))
+
+    def test_price_never_back(self) -> None:
+        rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 0.5, "B", 100_000.0)]
+        r = self.go(rows, step_price(100_000, [(T, 0.004), (T + 12 * MIN, 0.0)]))   # вернулась — но позже 10 минут
+        self.assertEqual((r["trades"], r["skips"]["chase"], r["skips"].get("entered", 0)), ([], 1, 0))
+
+    def test_trader_out_while_waiting(self) -> None:
+        rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 0.5, "B", 100_000.0),
+                self.his("0xt", "BTC", T + 2 * MIN, 0.5, 0.5, "A", 100_000.0)]
+        r = self.go(rows, step_price(100_000, [(T, 0.004), (T + 8 * MIN, 0.0)]))
+        self.assertEqual((r["trades"], r["skips"]["whale_out"], r["skips"].get("entered", 0)), ([], 1, 0))
+
+    def test_short_entry_capped_at_his_minus_0_3_pct(self) -> None:
+        """Шорт: цена ниже его входа на 0,3 % — можно, с проскальзыванием —
+        не ниже границы 99 700."""
+        rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 0.5, "A", 100_000.0)]
+        r = self.go(rows, step_price(100_000, [(T, -0.003)]), slippage=0.05)
+        [tr] = r["trades"]
+        self.assertAlmostEqual(tr.entry_px, 99_700.0)
+
     def test_flip_exits_and_small_change_ignored(self) -> None:
         rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 0.5, "B", 100_000.0),
                 self.his("0xt", "BTC", T + 30 * MIN, 0.5, 0.01, "B", 100_000.0),

@@ -2406,7 +2406,7 @@ class CopyTest(Base):
         self.his("0xt", "BTC", 0, 0.5, "B", 100_000.0, ago=MIN)
         tr.step()
         [m] = self.market_orders()
-        self.assertEqual((m["side"], m["ordType"], m["sz"], m["px"]), ("buy", "ioc", "50", "100500"))
+        self.assertEqual((m["side"], m["ordType"], m["sz"], m["px"]), ("buy", "ioc", "50", "100300"), "не хуже +0,3 % от его входа")
         self.assertEqual([c[2]["lever"] for c in self.ex.calls if c[1] == "/api/v5/account/set-leverage"], ["10"])
         op = self.state()["open"]
         self.assertEqual((op["margin_pct"], op["lev"], op["copy"]["our0"], op["wallet"]), (25.0, 10, 50.0, "0xt"))
@@ -2684,6 +2684,40 @@ class CopyTest(Base):
         self.assertEqual((self.market_orders(), self.state()["last_skip"]["code"]), ([], "whale_out"))
         self.assertTrue(lv.core.copy_closed(10**8, 10**9) and not lv.core.copy_closed(10**8 + 1, 10**9))
         self.assertTrue(lv.core.copy_closed(-10**8, -10**9), "шорт — по модулю")
+
+    def test_entry_not_worse_than_his_by_0_3_pct(self) -> None:
+        """Цена хуже его входа больше чем на 0,3 % — ждём; вернулась за 10
+        минут — входим IOC с границей «его вход × 1,003»; лучше его входа —
+        входим сразу; шорт — зеркально; ждали дольше 10 минут — нет."""
+        tr = self.go()
+        self.ex.last["BTC-USDT-SWAP"] = 100_400.0
+        self.his("0xt", "BTC", 0, 0.5, "B", 100_000.0, ago=MIN)
+        tr.step()
+        self.assertEqual((self.market_orders(), self.state()["last_skip"]["code"]), ([], "chase"))
+        self.assertIn("хуже входа трейдера 100000 больше чем на 0.3 %", self.state()["last_skip"]["why"])
+        self.ex.last["BTC-USDT-SWAP"] = 100_300.0      # ровно +0,3 % — можно
+        self.step(tr)
+        [m] = self.market_orders()
+        self.assertEqual((m["side"], m["px"]), ("buy", "100300"))
+        self.assertTrue(any("вход не хуже 0.3 % от входа трейдера" in e for e in self.state()["events"]))
+        for last, ago, want in ((99_000.0, MIN, "100300"), (100_400.0, 11 * MIN, None)):
+            self.ex = FakeOkx()
+            os.remove(self.db)
+            shutil.rmtree(os.path.join(self.dir, "live"))
+            tr = self.go()
+            self.ex.last["BTC-USDT-SWAP"] = last
+            self.his("0xt", "BTC", 0, 0.5, "B", 100_000.0, ago=ago)
+            tr.step()
+            self.assertEqual([o["px"] for o in self.market_orders()], [want] if want else [], (last, ago))
+        self.ex = FakeOkx()
+        os.remove(self.db)
+        shutil.rmtree(os.path.join(self.dir, "live"))
+        tr = self.go()
+        self.his("0xt", "BTC", 0, 0.5, "A", 100_000.0, ago=MIN)
+        for last, want in ((99_650.0, []), (99_700.0, ["99700"])):     # шорт: не ниже его входа × 0,997
+            self.ex.last["BTC-USDT-SWAP"] = last
+            self.step(tr)
+            self.assertEqual([(o["side"], o["px"]) for o in self.market_orders()], [("sell", p) for p in want], last)
 
     def test_trader_gone_by_hl_before_entry(self) -> None:
         """В базе он ещё в лонге, а по Hyperliquid уже закрыл или развернул — не входим."""
