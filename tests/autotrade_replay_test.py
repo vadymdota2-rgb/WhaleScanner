@@ -585,6 +585,23 @@ class ReplayTest(unittest.TestCase):
         [t] = r["trades"]
         self.assertEqual((t.entry_t, t.entry_px), (T + 15 * MIN, 100_000.0))
 
+    def test_ma30_uses_decision_price_for_current_bar(self) -> None:
+        """MA30 = 29 закрытых 15-минутных + идущая по цене решения (как живой
+        бот), а не по последнему закрытию: закрытия 100 000 и последнее
+        101 000 (средняя 29 — 100 034,5), цена решения 100 040 — выше MA30 →
+        лонг; с последним закрытием вместо цены MA было бы 100 066,7 — пропуск."""
+        def price(c: str, ts: int) -> float:
+            if T - 5 * MIN <= ts < T:
+                return 101_000.0
+            if ts < T:
+                return 100_000.0
+            return 101_600.0 if ts >= T + 60 * MIN else 100_040.0
+
+        rows = [opn(1, "0xa", "BTC", 1, T - 2 * MIN, 50_000, 100_050), opn(2, "0xb", "BTC", 1, T, 50_000, 100_050)]
+        r = self.go(rows, price)
+        self.assertEqual([(t.entry_t, t.why) for t in r["trades"]], [(T + 5 * MIN, "тейк")])
+        self.assertNotIn("ma30", r["skips"])
+
     def test_signal_waits_15_minutes(self) -> None:
         """Сигнал ждёт цену 15 минут (как живой бот): цена дошла до уровня
         через 10 минут — вход; через 20 — сигнал устарел, входа нет."""
