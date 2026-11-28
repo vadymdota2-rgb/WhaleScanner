@@ -67,7 +67,8 @@ def make_db(path: str, rows: list[tuple]) -> None:
                 "notional_nanos INTEGER, sz TEXT, closed_pnl_nanos INTEGER NOT NULL DEFAULT 0, dir TEXT NOT NULL DEFAULT '', "
                 # как в базе бота: позиция до сделки, сторона, цена, плечо, капитал — для копирования
                 "side TEXT NOT NULL DEFAULT '', px TEXT NOT NULL DEFAULT '', flat INTEGER NOT NULL DEFAULT 0, "
-                "start_pos_nanos INTEGER, leverage INTEGER NOT NULL DEFAULT 0, account_value_nanos INTEGER NOT NULL DEFAULT 0)")
+                "start_pos_nanos INTEGER, leverage INTEGER NOT NULL DEFAULT 0, account_value_nanos INTEGER NOT NULL DEFAULT 0, "
+                "oid INTEGER NOT NULL DEFAULT 0)")
     full = [r for r in rows if len(r) > 9]
     con.executemany("INSERT INTO hl_fills(tid, wallet, coin, dir_code, ts, notional_nanos, sz, closed_pnl_nanos, dir) "
                     "VALUES (?,?,?,?,?,?,?,?,?)", [r for r in rows if len(r) <= 9])
