@@ -18,8 +18,11 @@
 - позиция бота — одна за раз (MAX_OPEN = 1): отобранный трейдер открыл
   новую позицию — входим в его сторону по рынку не хуже 0,3 % от его цены
   входа (COPY_CHASE: лонг — не выше его входа × 1,003, шорт — не ниже × 0,997;
-  IOC с этой границей), цена дальше — ждём до 10 минут от его сделки
-  (FRESH_MS, проверка на каждом шаге); без фильтров (FILTERS = False);
+  IOC с этой границей), цена дальше — ждём до 2 часов от его сделки
+  (COPY_WAIT_MS, проверка на каждом шаге); ждём за всеми отобранными сразу —
+  входим в первую бумагу, где цена дошла, остальные снимаются; трейдер
+  вышел (или закрыл 90 %), пока ждали, — его сигнал снят; без фильтров
+  (FILTERS = False);
 - плечо на OKX — всегда 10× (LEVERAGE), а размер — чтобы наша ликвидация
   совпала с его (плюс-минус): его цена ликвидации с Hyperliquid в момент
   входа, наш капитал — весь за эту одну позицию (кросс), core.copy_notional;
@@ -190,6 +193,10 @@ TP_SLACK = 0.005           # тейк на шаге цены — не дальш
 # проверяет цену на каждом опросе — ждёт, пока она войдёт в полосу «от входа
 # кита до +0,8 %». Старше — не входим (момент ушёл).
 FRESH_MS = SIGNAL_MS
+# Копия (правило владельца 28.11.2026, ночь): «цену ждём, пока не зайдёт или
+# не появится другой трейдер с приемливой точкой входа; смотрим за всеми 2
+# часа, пока не зайдём в любую монету» — сигнал каждого трейдера ждёт 2 часа.
+COPY_WAIT_MS = 2 * 3_600_000
 MISS_WAIT_MS = 60_000      # IOC входа не исполнился — этот сигнал снова не раньше чем через минуту
 POLL_SEC = 5               # опрос базы
 SYNC_SEC = 15              # сверка счёта
@@ -518,6 +525,9 @@ class Signals:
         # вход (средняя) и сумма — кит ли он сейчас.
         self.recent: dict[tuple[str, int, str], list[tuple[int, int, float]]] = {}
         self.copy_seen: dict[int, int] = {}   # tid → ts сделок, уже разобранных copy_poll
+        # Первый опрос после старта — за COPY_WAIT_MS: служба перезапускается с
+        # каждым автодеплоем, ждущие сигналы (до 2 часов) не должны теряться.
+        self.copy_back = COPY_WAIT_MS
 
     def _con(self) -> sqlite3.Connection:
         return core.open_ro(self.db)  # нет базы — OSError: ошибка шага, а не выход службы
@@ -552,12 +562,14 @@ class Signals:
                 con.close()
 
     def copy_poll(self, now: int) -> list[dict[str, Any]]:
-        """Новые позиции кошельков за последние FRESH_MS (позиция была 0 или
-        развернулась) — сигналы копирования; кто из них отобран — решает
-        Trader.candidates. Повторы отсекает copy_seen (tid)."""
+        """Новые позиции кошельков за последние FRESH_MS (первый опрос после
+        старта — за COPY_WAIT_MS; позиция была 0 или развернулась) — сигналы
+        копирования; кто из них отобран — решает Trader.candidates. Повторы
+        отсекает copy_seen (tid)."""
         rows = self._rows(
             "SELECT tid, wallet, coin, dir_code, ts, start_pos_nanos, sz, side, px, leverage, account_value_nanos "
-            "FROM hl_fills WHERE ts >= ? AND ts <= ? ORDER BY ts, tid", (now - FRESH_MS, now))
+            "FROM hl_fills WHERE ts >= ? AND ts <= ? ORDER BY ts, tid", (now - self.copy_back, now))
+        self.copy_back = FRESH_MS
         out: list[dict[str, Any]] = []
         for tid, wallet, coin, code, ts, start, sz, side, px, lev, acct in rows:
             if tid in self.copy_seen or not core.is_perp(coin):
@@ -991,8 +1003,9 @@ class Trader:
         # Свежие сигналы (FRESH_MS) по бумаге и стороне — цена проверяется на
         # каждом опросе, пока не войдём или сигнал не устареет; новый сигнал той
         # же бумаги и стороны заменяет прежний.
-        self.watch: dict[tuple[str, int], dict[str, Any]] = {}
-        self.miss_wait: dict[tuple[str, int], int] = {}   # IOC не исполнился — до этого времени не повторять
+        # Копия — по бумаге, стороне и трейдеру: у каждого своя точка входа.
+        self.watch: dict[tuple[Any, ...], dict[str, Any]] = {}
+        self.miss_wait: dict[tuple[Any, ...], int] = {}   # IOC не исполнился — до этого времени не повторять
         self.rating = core.Rating()   # наш винрейт с китами — по trades.jsonl
         self.leaders: dict[str, list[float]] = {}   # лучшие киты: кошелёк → [сделок, плюсовых, итог $]
         self.leaders_day = -1                       # сутки (UTC), на которые отобраны
@@ -1315,13 +1328,23 @@ class Trader:
             self._record_close(op, got[1])
 
     def _copy_gone(self, cp: dict[str, Any], coin: str, side: int) -> int:
-        """Трейдер уже закрыл или развернул позицию после своей сделки входа —
-        время этого; нет — 0."""
+        """Трейдер уже закрыл, развернул или закрыл COPY_CLOSE_PCT % позиции
+        после своей сделки входа — время этого; нет — 0."""
+        peak = int(cp["his0"])
         for _tid, ts, start, sz, sd, _oid in self.sig.wallet_fills(cp["wallet"], coin, int(cp["ts"]), int(cp["tid"])):
             after = core.position_after(start, sz, sd)
-            if after is not None and (after == 0 or (after > 0) != (side > 0)):
+            if after is None:
+                continue
+            peak = max(peak, abs(after))
+            if after == 0 or (after > 0) != (side > 0) or core.copy_closed(after, peak):
                 return int(ts)
         return 0
+
+    @staticmethod
+    def wkey(s: dict[str, Any]) -> tuple[Any, ...]:
+        """Ключ ждущего сигнала: копия — бумага, сторона и трейдер (у каждого
+        своя точка входа); иначе — бумага и сторона (новый заменяет прежний)."""
+        return (s["coin"], s["side"], s.get("wallet", "")) if COPY else (s["coin"], s["side"])
 
     def _copy_follow(self, op: dict[str, Any]) -> str:
         """Повтор за трейдером: его новые сделки по бумаге — его позиция
@@ -1578,11 +1601,11 @@ class Trader:
 
     def candidates(self, sigs: list[dict[str, Any]]) -> list[dict[str, Any]]:
         now = self.clock()
-        seen: set[tuple[str, int]] = set()
+        seen: set[tuple[Any, ...]] = set()
         out = []
-        for s in reversed(sigs):  # свежие первыми, по бумаге и стороне — один
-            key = (s["coin"], s["side"])
-            if key in seen or now - s["ts"] > FRESH_MS:
+        for s in reversed(sigs):  # свежие первыми, по ключу (wkey) — один
+            key = self.wkey(s)
+            if key in seen or now - s["ts"] > (COPY_WAIT_MS if COPY else FRESH_MS):
                 continue
             seen.add(key)
             out.append(s)
@@ -1752,9 +1775,9 @@ class Trader:
             if why:
                 return why
         elif isinstance(s.get("copy"), dict) and gap > COPY_CHASE + PX_EPS:
-            # Копия — не хуже COPY_CHASE от его входа; сигнал ждёт цену FRESH_MS.
+            # Копия — не хуже COPY_CHASE от его входа; сигнал ждёт цену COPY_WAIT_MS.
             return self._skip("chase", f"цена {last:.6g} хуже входа трейдера {ref:.6g} больше чем на {COPY_CHASE * 100:g} % — "
-                                       "ждём (до 10 минут от его сделки)")
+                                       "ждём (до 2 часов от его сделки)")
         # Стоп — STOP_PCT от входа КИТА (правило владельца 28.11.2026, вечер).
         s = {**s, "stop": core.fixed_stop(ref, s["side"])}
         if self.equity <= 0:
@@ -2028,11 +2051,11 @@ class Trader:
         # лучше китов» через минуту — без ожидания такой вход терялся. Новый
         # сигнал той же бумаги и стороны (свежее) заменяет прежний.
         for s in new:
-            key = (s["coin"], s["side"])
+            key = self.wkey(s)
             if key not in self.watch or s["ts"] >= self.watch[key]["ts"]:
                 self.watch[key] = s
         now = self.clock()
-        self.watch = {k: s for k, s in self.watch.items() if now - s["ts"] <= FRESH_MS}
+        self.watch = {k: s for k, s in self.watch.items() if now - s["ts"] <= (COPY_WAIT_MS if COPY else FRESH_MS)}
         self.miss_wait = {k: t for k, t in self.miss_wait.items() if t > now}
         if not self.is_on():
             self.save()
@@ -2040,14 +2063,20 @@ class Trader:
         if LEADERS_ONLY:
             self.refresh_leaders()
         for s in self.candidates(list(self.watch.values())):
-            key = (s["coin"], s["side"])
+            key = self.wkey(s)
             if key in self.miss_wait:
                 continue   # IOC только что не исполнился — не долбить ордерами каждые 5 с
             self.skip_code = "other"
             why = self.try_enter(s)
             if not why:
                 self.watch.pop(key, None)
+                if COPY:
+                    # Вошли в одну из бумаг — остальные ждущие сигналы снимаются.
+                    self.watch.clear()
+                    break
                 continue   # вошли — следующие сигналы тоже (до MAX_OPEN позиций)
+            if COPY and self.skip_code == "whale_out":
+                self.watch.pop(key, None)   # трейдер вышел, пока ждали, — его сигнал снят
             if self.skip_code == "limit_miss":
                 self.miss_wait[key] = now + MISS_WAIT_MS
             self.st["last_skip"] = {"coin": s["coin"], "side": s["side"], "why": why, "at": self.clock(),

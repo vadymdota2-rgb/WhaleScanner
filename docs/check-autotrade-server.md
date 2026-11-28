@@ -107,7 +107,7 @@ want = {"MIN_WHALE_USD": 1000, "MATCH_TOL": 0.10, "WINDOW_MS": 7_200_000, "SIGNA
         "CHASE": 0.008, "MA_REQUIRED": True, "MARGIN_FRAC": 0.05, "LEVERAGE": 10, "TP": 0.0, "COIN_PAUSE_MS": 10_800_000,
         "MAX_OPEN": 1, "ENTRY_WAIT_MS": 60_000, "LOSS_STREAK": 2, "LOSS_PAUSE_MS": 7_200_000,
         "LEADERS_ONLY": True, "FILTERS": False, "WHALE_EXIT": True, "MAX_SLIP": 0.005,
-        "COPY": True, "COPY_CHASE": 0.003, "COPY_MAX_MARGIN": 0.9, "COPY_MIN_STEP": 0.05, "COPY_POLL_SEC": 30}
+        "COPY": True, "COPY_CHASE": 0.003, "COPY_WAIT_MS": 7_200_000, "COPY_MAX_MARGIN": 0.9, "COPY_MIN_STEP": 0.05, "COPY_POLL_SEC": 30}
 assert not hasattr(lv, "AVG_LOSS"), "усреднения быть не должно"
 for gone in ("AGAINST", "LOCK_PCT", "STALL_MS", "MIN_WHALES"):
     assert not hasattr(lv, gone), f"{gone}: этого правила больше нет (стратегия 28.11.2026, вечер)"
@@ -134,7 +134,8 @@ EOF
 закрывает полностью в течение суток (сейчас нет открытой старше суток); одна
 позиция бота за раз; трейдер открыл новую позицию — вход сразу в его
 сторону по рынку не хуже 0,3 % от его цены входа (IOC с этой границей; цена
-дальше — ждём до 10 минут), без фильтров; плечо
+дальше — ждём до 2 часов за всеми трейдерами сразу, входим в первую
+бумагу, где цена дошла), без фильтров; плечо
 10×, размер — чтобы ликвидация совпала с его (маржа не больше 90 %); его
 доливки — до совпадения ликвидации, частичные закрытия — в той же доле
 (разница от 5 %), закрыл 90 % и больше, закрыл всё или развернул —

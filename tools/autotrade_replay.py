@@ -307,6 +307,7 @@ class Replay:
         self.busy: list[tuple[int, str]] = []          # свои позиции: (время выхода, бумага); открытая — 10^18
         self.closing: list[tuple[int, int]] = []       # куча (время выхода, № сделки): ещё не в капитале и рейтинге
         self.stops_row, self.pause_until = 0, 0         # стопы подряд и пауза входов (как живой бот)
+        self.free_at = 0   # копия: выход прошлой позиции — с него ждущие сигналы снова могут войти
         # Сигналы ждут цену 15 минут (как живой бот): бумага и сторона → сигнал,
         # его последняя причина пропуска и версия; куча — (время проверки, №,
         # бумага и сторона, версия): проверка — на открытии каждой свечи.
@@ -520,8 +521,11 @@ class Replay:
     # ── копирование трейдеров (lv.COPY) ──────────────────────────────────────
     def run_copy(self, since: int, until: int) -> None:
         """Копирование трейдеров по истории (как живой бот, lv.COPY): одна
-        позиция за раз; новая позиция отобранного трейдера — вход на открытии
-        свечи после его сделки (+ задержка опроса), плечо lv.LEVERAGE, размер —
+        позиция за раз; новая позиция отобранного трейдера — ждущий сигнал
+        (copy_signal) с его точкой входа; за всеми ждущими сразу, каждый до
+        lv.COPY_WAIT_MS от его сделки (+ задержка опроса): первая свеча, где
+        цена одного из них не хуже lv.COPY_CHASE от его входа, — вход
+        (copy_wait), остальные сигналы снимаются; плечо lv.LEVERAGE, размер —
         чтобы наша ликвидация совпала с его (истории его цены ликвидации нет —
         по его фактическому плечу: позиция × цена / капитал из сделки); его
         следующие сделки по бумаге — на открытии свечи после каждой: долил —
@@ -531,6 +535,7 @@ class Replay:
         позиция потеряна (как на бирже)."""
         con = core.open_ro(self.a.db)
         cur: dict[str, Any] | None = None
+        pending: dict[tuple[str, str], dict[str, Any]] = {}
         try:
             total = con.execute("SELECT COUNT(*) FROM hl_fills WHERE ts >= ? AND ts <= ?", (since, until)).fetchone()[0]
             rows = con.execute(
@@ -545,13 +550,26 @@ class Replay:
                     if after is None or was is None:
                         continue
                     t_ev = -(-(int(ts) + self.a.delay * 1000) // BAR_MS) * BAR_MS   # свеча, когда бот это увидит
-                    if cur is not None:
-                        if (wallet, coin) == (cur["wallet"], cur["coin"]):
-                            cur = self.copy_event(cur, after, lv.num(px), int(lv.num(acct)), t_ev)
-                        continue
+                    if cur is None and pending:
+                        cur = self.copy_wait(pending, t_ev)   # цена дошла раньше этой сделки — вход
+                    key = (str(wallet), str(coin))
+                    if cur is not None and key == (cur["wallet"], cur["coin"]):
+                        cur = self.copy_event(cur, after, lv.num(px), int(lv.num(acct)), t_ev)
+                    sg = pending.get(key)
+                    if sg is not None:
+                        # Его сделка, пока ждём цену: вышел (или закрыл 90 %) — сигнал
+                        # снят; иначе — его позиция и капитал сейчас (для размера).
+                        sg["his_max"] = max(sg["his_max"], abs(after))
+                        if after == 0 or (after > 0) != (sg["side"] > 0) or core.copy_closed(after, sg["his_max"]):
+                            del pending[key]
+                            self.skips["whale_out"] += 1
+                        else:
+                            sg.update(after=after, lev_px=lv.num(px), acct=int(lv.num(acct)))
                     if after == 0 or (was != 0 and (was > 0) == (after > 0)):
                         continue   # не новая позиция
-                    cur = self.copy_open(str(wallet), str(coin), after, lv.num(px), int(lv.num(acct)), t_ev, int(ts))
+                    sig = self.copy_signal(key[0], key[1], after, lv.num(px), int(lv.num(acct)), t_ev, int(ts))
+                    if sig is not None:
+                        pending[key] = sig
                 if time.time() - last_note > 2:
                     last_note = time.time()
                     self.progress({"stage": "повтор", "done": done, "total": total, "trades": len(self.trades),
@@ -559,18 +577,18 @@ class Replay:
         finally:
             con.close()
             self.sig.close()
+        if cur is None and pending:
+            cur = self.copy_wait(pending, self.px.now_ms)
         if cur is not None:
             self.copy_close(cur, self.px.now_ms, "открыта")
         self.px.save()
         self.progress({"stage": "готово", "done": total, "total": total, "trades": len(self.trades),
                        "requests": self.requests()})
 
-    def copy_open(self, wallet: str, coin: str, after: int, px: float, acct: int, t: int, ts: int) -> dict[str, Any] | None:
-        """Новая позиция трейдера (его сделка в ts) — вход на открытии первой
-        свечи с t, где цена не хуже lv.COPY_CHASE от его входа (лонг — не
-        выше, шорт — не ниже), не позже lv.FRESH_MS от его сделки, как живой
-        бот ждёт цену; по цене открытия с проскальзыванием, но не хуже
-        границы (IOC). Иначе — причина пропуска в skips."""
+    def copy_signal(self, wallet: str, coin: str, after: int, px: float, acct: int, t: int, ts: int) -> dict[str, Any] | None:
+        """Новая позиция трейдера (его сделка в ts, бот видит её на свече t) —
+        ждущий сигнал с его точкой входа px; не отобран, бумаги нет на OKX или
+        другой актив — причина пропуска в skips."""
         def skip(code: str) -> None:
             self.skips[code] += 1
 
@@ -585,31 +603,65 @@ class Replay:
             skip("no_inst" if not ins else "no_price")
             return None
         side = 1 if after > 0 else -1
-        o = c[1]
-        if not px > 0 or abs(o * scale / px - 1) > lv.MATCH_TOL:
+        if not px > 0 or abs(c[1] * scale / px - 1) > lv.MATCH_TOL:
             skip("other_asset")
             return None
-        lim = px / scale * (1 + side * lv.COPY_CHASE)
-        for cc in self.px.candles(inst, t, ts + lv.FRESH_MS + 1):
-            if cc[0] >= t and side * (cc[1] - lim) <= 0:
-                t, o = int(cc[0]), cc[1]
-                break
-        else:
-            skip("chase")
+        return {"wallet": wallet, "coin": coin, "inst": inst, "ins": ins, "side": side, "after": after, "lev_px": px,
+                "acct": acct, "ts": ts, "t": t, "lim": px / scale * (1 + side * lv.COPY_CHASE), "his_max": abs(after)}
+
+    def copy_wait(self, pending: dict[tuple[str, str], dict[str, Any]], until: int) -> dict[str, Any] | None:
+        """Ждущие сигналы — по свечам до until (не включая), с выхода прошлой
+        позиции (free_at): первая свеча, где цена открытия одного из них не
+        хуже lv.COPY_CHASE от входа его трейдера (лонг — не выше, шорт — не
+        ниже), — вход по ней (copy_open), остальные сигналы снимаются. Сигнал
+        старше lv.COPY_WAIT_MS от его сделки без такой цены — пропуск «chase»."""
+        while pending:
+            best: tuple[int, tuple[str, str], float] | None = None
+            for key, sg in list(pending.items()):
+                t, end = max(sg["t"], self.free_at), min(until, sg["ts"] + lv.COPY_WAIT_MS + 1)
+                while t < end and (best is None or t < best[0]):
+                    c = self.px.candle(sg["inst"], t)
+                    if c is not None and sg["side"] * (c[1] - sg["lim"]) <= 0:
+                        best = (t, key, c[1])
+                        break
+                    t += BAR_MS
+                sg["t"] = t
+                if best is not None and best[1] == key:
+                    continue
+                if t > sg["ts"] + lv.COPY_WAIT_MS:
+                    del pending[key]   # окно вышло: цена не дошла или всё это время была своя позиция
+                    self.skips["own_open" if self.free_at > sg["ts"] + lv.COPY_WAIT_MS else "chase"] += 1
+            if best is None:
+                return None
+            sg = pending.pop(best[1])
+            cur = self.copy_open(sg, best[0], best[2])
+            if cur is not None:
+                pending.clear()
+                return cur
+        return None
+
+    def copy_open(self, sg: dict[str, Any], t: int, o: float) -> dict[str, Any] | None:
+        """Вход по ждущему сигналу на открытии свечи t (цена o): с
+        проскальзыванием, но не хуже границы IOC (его вход ± lv.COPY_CHASE);
+        трейдер уже не отобран или объём меньше минимума — пропуск."""
+        if sg["wallet"] not in self.leaders_at(t):
+            self.skips["not_leader"] += 1
             return None
+        ins, side, lim = sg["ins"], sg["side"], sg["lim"]
         entry = o * (1 + side * self.a.slippage / 100)
         entry = min(entry, lim) if side > 0 else max(entry, lim)
-        n = core.copy_notional(self.equity, entry, side, 0.0, core.his_leverage(after, px, acct),
+        n = core.copy_notional(self.equity, entry, side, 0.0, core.his_leverage(sg["after"], sg["lev_px"], sg["acct"]),
                                lv.LEVERAGE * lv.COPY_MAX_MARGIN)
         sz = lv.contract_size(ins, n or self.equity * lv.MARGIN_FRAC * lv.LEVERAGE, entry)
         if self.equity <= 0 or sz <= 0:
-            skip("min_size")
+            self.skips["min_size"] += 1
             return None
         coins = float(sz) * coin_per_contract(ins, entry)
-        skip("entered")
-        return {"wallet": wallet, "coin": coin, "inst": inst, "ins": ins, "side": side, "his_prev": abs(after), "his_max": abs(after),
-                "sz": sz, "coins": coins, "avg": entry, "entry_px": entry, "entry_t": t, "last_t": t,
-                "fees": coins * entry * self.a.fee_taker / 100, "realized": 0.0, "mae": 0.0, "notional": coins * entry}
+        self.skips["entered"] += 1
+        return {"wallet": sg["wallet"], "coin": sg["coin"], "inst": sg["inst"], "ins": ins, "side": side,
+                "his_prev": abs(sg["after"]), "his_max": sg["his_max"], "sz": sz, "coins": coins, "avg": entry,
+                "entry_px": entry, "entry_t": t, "last_t": t, "fees": coins * entry * self.a.fee_taker / 100,
+                "realized": 0.0, "mae": 0.0, "notional": coins * entry}
 
     def copy_mark(self, cur: dict[str, Any], until: int) -> float:
         """Провал внутри сделки до свечи until — по свечам с прошлого события;
@@ -636,14 +688,6 @@ class Replay:
         как у него), только вверх; закрыл часть — та же доля нашего."""
         cur["his_max"] = max(cur["his_max"], abs(after))
         out = after == 0 or (after > 0) != (cur["side"] > 0) or core.copy_closed(after, cur["his_max"])
-        if t < cur["entry_t"]:
-            # Его сделка — пока бот ждал цену: вышел — входа не было (живой бот
-            # увидел бы это до входа), иначе — подстройка на свече входа.
-            if out:
-                self.skips["entered"] -= 1
-                self.skips["whale_out"] += 1
-                return None
-            t = cur["entry_t"]
         if out:
             self.copy_close(cur, t, "кит вышел")
             return None
@@ -706,6 +750,7 @@ class Replay:
         if why != "открыта":
             self.equity += pnl
             self.rating.add([cur["wallet"]], pnl > 0)
+            self.free_at = t   # ждущие сигналы — с выхода
 
     def ma30(self, inst: str, now: int, last: float, bar_ms: int = core.MA_BAR_MS) -> float:
         """MA30 графика bar_ms (3 или 15 минут) на момент now — как у живого

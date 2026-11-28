@@ -2532,8 +2532,13 @@ class CopyTest(Base):
         self.his("0xt", "BTC", 0, 0.5, "B", 100_000.0, ago=MIN)
         self.his("0xu", "STX", 0, 1000.0, "B", 0.5)
         tr.step()
-        self.assertEqual([m["instId"] for m in self.market_orders()], ["BTC-USDT-SWAP"], "одна позиция за раз")
-        self.assertEqual(self.state()["last_skip"]["code"], "own_open")
+        self.assertEqual([m["instId"] for m in self.market_orders()], ["STX-USDT-SWAP"],
+                         "одна позиция за раз: у обоих цена годная — свежий первым; не отобранный — нет")
+        self.assertEqual(tr.watch, {}, "вошли — остальные ждущие сигналы сняты")
+        self.his("0xt", "ETH", 0, 1.0, "B", 3000.0)
+        self.step(tr)
+        self.assertEqual((len(self.market_orders()), self.state()["last_skip"]["code"]), (1, "own_open"))
+        self.assertIn(("ETH", 1, "0xt"), tr.watch, "пока своя позиция — сигнал ждёт (до 2 часов)")
 
     def test_flip_and_small_change(self) -> None:
         """Долил 2 % — мелочь, не гоняем ордером; развернул — выходим."""
@@ -2718,6 +2723,61 @@ class CopyTest(Base):
             self.ex.last["BTC-USDT-SWAP"] = last
             self.step(tr)
             self.assertEqual([(o["side"], o["px"]) for o in self.market_orders()], [("sell", p) for p in want], last)
+
+    def test_waits_two_hours_for_any_trader(self) -> None:
+        """Ждём за всеми отобранными сразу до 2 часов: BTC — цена +0,4 % от его
+        входа; через час STX другого трейдера с годной ценой — входим в STX,
+        сигнал BTC снят. Трейдер вышел, пока ждали, — его сигнал снят. Цена
+        вернулась позже 2 часов — нет."""
+        tr = self.go()
+        self.picked("0xu")
+        self.ex.last["BTC-USDT-SWAP"] = 100_400.0
+        self.his("0xt", "BTC", 0, 0.5, "B", 100_000.0, ago=MIN)
+        tr.step()
+        for _ in range(6):
+            self.now += 10 * MIN
+            tr.step()
+        self.assertEqual((self.market_orders(), list(tr.watch)), ([], [("BTC", 1, "0xt")]), "ждём час")
+        self.his("0xu", "STX", 0, 1000.0, "B", 0.5)
+        self.step(tr)
+        self.assertEqual([m["instId"] for m in self.market_orders()], ["STX-USDT-SWAP"])
+        self.assertEqual(tr.watch, {})
+        for case in ("out", "late"):
+            self.ex = FakeOkx()
+            os.remove(self.db)
+            shutil.rmtree(os.path.join(self.dir, "live"))
+            tr = self.go()
+            self.ex.last["BTC-USDT-SWAP"] = 100_400.0
+            self.his("0xt", "BTC", 0, 0.5, "B", 100_000.0, ago=MIN)
+            tr.step()
+            if case == "out":
+                self.now += 30 * MIN
+                self.his("0xt", "BTC", 0.5, 0.45, "A", 100_000.0)   # закрыл 90 % — тоже «вышел»
+                self.step(tr)
+                self.assertEqual((tr.watch, self.state()["last_skip"]["code"]), ({}, "whale_out"), case)
+            else:
+                self.now += 2 * lv.core.HOUR_MS
+                self.ex.last["BTC-USDT-SWAP"] = 100_000.0
+                self.step(tr)
+                self.assertEqual(tr.watch, {}, case)
+            self.assertEqual(self.market_orders(), [], case)
+
+    def test_restart_picks_up_signals_of_last_two_hours(self) -> None:
+        """Служба перезапустилась (автодеплой): первый опрос — сделки за 2 часа
+        (его позиция 90 минут назад ждёт цену дальше), дальше — за 10 минут."""
+        tr = self.go()
+        self.ex.last["BTC-USDT-SWAP"] = 100_400.0
+        self.his("0xt", "BTC", 0, 0.5, "B", 100_000.0, ago=90 * MIN)
+        self.his("0xt", "STX", 0, 1000.0, "B", 0.5, ago=125 * MIN)     # старше 2 часов — нет
+        tr.step()
+        self.assertEqual(list(tr.watch), [("BTC", 1, "0xt")])
+        self.his("0xu", "STX", 0, 1000.0, "B", 0.5, ago=60 * MIN)       # записалась поздно — не сигнал
+        self.picked("0xu")
+        self.step(tr)
+        self.assertEqual(list(tr.watch), [("BTC", 1, "0xt")])
+        self.ex.last["BTC-USDT-SWAP"] = 100_000.0
+        self.step(tr)
+        self.assertEqual([m["instId"] for m in self.market_orders()], ["BTC-USDT-SWAP"])
 
     def test_trader_gone_by_hl_before_entry(self) -> None:
         """В базе он ещё в лонге, а по Hyperliquid уже закрыл или развернул — не входим."""

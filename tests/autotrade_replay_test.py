@@ -869,8 +869,25 @@ class CopyReplayTest(unittest.TestCase):
 
     def test_price_never_back(self) -> None:
         rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 0.5, "B", 100_000.0)]
-        r = self.go(rows, step_price(100_000, [(T, 0.004), (T + 12 * MIN, 0.0)]))   # вернулась — но позже 10 минут
+        r = self.go(rows, step_price(100_000, [(T, 0.004), (T + 125 * MIN, 0.0)]))   # вернулась — но позже 2 часов
         self.assertEqual((r["trades"], r["skips"]["chase"], r["skips"].get("entered", 0)), ([], 1, 0))
+
+    def test_waits_up_to_two_hours_and_first_acceptable_wins(self) -> None:
+        """Ждём за всеми сразу до 2 часов: BTC (его вход 100 000) — цена +0,4 %
+        весь час; ETH другого трейдера через 20 минут — цена годная через 40
+        минут после его сделки — входим в ETH (раньше), BTC снят; цена BTC
+        вернулась потом — уже не наша."""
+        rows = [*self.picked(), *self.picked("0xu"), self.his("0xt", "BTC", T, 0, 0.5, "B", 100_000.0),
+                self.his("0xu", "ETH", T + 20 * MIN, 0, 10.0, "B", 3000.0)]
+
+        def price(c: str, ts: int) -> float:
+            if c == "BTC":
+                return 100_400.0 if ts < T + 90 * MIN else 100_000.0
+            return 3015.0 if ts < T + 60 * MIN else 3000.0
+        r = self.go(rows, price)
+        [tr] = r["trades"]
+        self.assertEqual((tr.coin, tr.why, tr.entry_t, tr.entry_px), ("ETH", "открыта", T + 60 * MIN, 3000.0))
+        self.assertEqual((r["skips"]["entered"], r["skips"].get("chase", 0)), (1, 0))
 
     def test_trader_out_while_waiting(self) -> None:
         rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 0.5, "B", 100_000.0),
@@ -891,9 +908,11 @@ class CopyReplayTest(unittest.TestCase):
                 self.his("0xt", "BTC", T + 30 * MIN, 0.5, 0.01, "B", 100_000.0),
                 self.his("0xt", "BTC", T + 60 * MIN, 0.51, 1.0, "A", 100_000.0)]
         r = self.go(rows, step_price(100_000, []))
-        [tr] = r["trades"]
+        tr, flip = r["trades"]
         self.assertEqual(tr.why, "кит вышел")
         self.assertAlmostEqual(tr.fees, 2 * 0.5 * 100_000 * 0.0005, msg="2 % долива — без сделки")
+        self.assertEqual((flip.side, flip.why, flip.entry_t), (-1, "открыта", tr.exit_t),
+                         "его разворот — новая позиция: после выхода — в шорт вместе с ним")
 
 
 if __name__ == "__main__":
