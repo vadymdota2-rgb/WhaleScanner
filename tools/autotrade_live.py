@@ -24,8 +24,8 @@
   чем на 0,3 %) — пропуск; вход — по рынку ордером IOC с границей «средняя
   цена китов × (1 + сторона × CHASE)»: исполняется сразу, но не хуже границы
   (правило владельца 27.11.2026); сигнал ждёт такую цену 15 минут — цена
-  проверяется на каждом опросе (правило владельца 28.11.2026), по стакану:
-  лонг — продавцы (ask), шорт — покупатели (bid);
+  проверяется на каждом опросе (правило владельца 28.11.2026) по цене
+  последней сделки (стакан убран по правилу владельца 28.11.2026);
 - маржа — всегда 5 % капитала счёта, плечо 10×, кросс (сделки владельца
   руками на счёте входу не мешают);
   на ту же бумагу, где ручная позиция, — не входит;
@@ -354,15 +354,8 @@ class Okx:
         return self.call("GET", "/api/v5/public/instruments", {"instType": inst_type}, private=False)
 
     def ticker(self, inst: str) -> float:
-        return self.quote(inst)[0]
-
-    def quote(self, inst: str) -> tuple[float, float, float]:
-        """Цена последней сделки, лучшая покупка и лучшая продажа в стакане
-        (bid, ask); нет или мусор — 0."""
         d = self.call("GET", "/api/v5/market/ticker", {"instId": inst}, private=False)
-        if not (d and isinstance(d[0], dict)):
-            return 0.0, 0.0, 0.0
-        return tuple(max(0.0, num(d[0].get(k))) for k in ("last", "bidPx", "askPx"))  # type: ignore[return-value]
+        return max(0.0, num(d[0].get("last"))) if d and isinstance(d[0], dict) else 0.0
 
     def ma30_15m(self, inst: str, last: float) -> float:
         """MA30 15-минутного графика: средняя 30 закрытий (идущая свеча — по
@@ -1482,21 +1475,16 @@ class Trader:
         ins = self.instruments().get(inst)
         if not ins:
             return self._skip("no_inst", f"{inst} нет на OKX")
-        last, bid, ask = self.okx.quote(inst)
+        last = self.okx.ticker(inst)
         if last <= 0:
             return self._skip("no_price", "нет цены OKX")
         hl_px = last * scale
         if abs(hl_px / s["ref_px"] - 1) > MATCH_TOL:
             return self._skip("other_asset", f"{inst} — другой актив (цена {last} против {s['ref_px'] / scale:.6g})")
-        # Цена, по которой ордер исполнится на самом деле: лонг покупает у
-        # продавцов (ask), шорт продаёт покупателям (bid). Раньше — цена
-        # последней сделки: проверка проходила, а IOC с границей отменялся (POL,
-        # 28.11.2026). Стакана нет или он дальше MATCH_TOL от сделки — по ней.
-        book = ask if s["side"] > 0 else bid
-        px_in = book if book > 0 and abs(book / last - 1) <= MATCH_TOL else last
-        if s["side"] * (px_in * scale / s["ref_px"] - 1) > CHASE + PX_EPS:
-            where = "" if px_in == last else (" (продавцы в стакане)" if s["side"] > 0 else " (покупатели в стакане)")
-            return self._skip("chase", f"цена {px_in:.6g}{where} при средней китов {s['ref_px'] / scale:.6g} — вход только {chase_rule()}")
+        # Цена — последней сделки (проверка по стакану убрана: правило владельца
+        # 28.11.2026); IOC с границей всё равно не исполнится хуже границы.
+        if s["side"] * (hl_px / s["ref_px"] - 1) > CHASE + PX_EPS:
+            return self._skip("chase", f"цена {last:.6g} при средней китов {s['ref_px'] / scale:.6g} — вход только {chase_rule()}")
         # MA30 15м — по стороне сделки (правило владельца 28.11.2026): в шорт не
         # входим, когда цена выше MA30, в лонг — когда ниже.
         why = "" if prio else self.ma_check(inst, last, s["side"])

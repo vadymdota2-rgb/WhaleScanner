@@ -538,11 +538,11 @@ class ReplayTest(unittest.TestCase):
         self.assertNotIn("chase", r["skips"])
 
     def test_market_entry_never_worse_than_chase_bound(self) -> None:
-        """По рынку, но не хуже границы (IOC живого бота), с проскальзыванием
-        0,05 % (стакан): 99 930 → исполнение 99 979,97 — в границе 100 000 —
-        вход по нему; открытие 100 100, а внутри свечи 99 900 — вход по границе
-        100 000; 99 980 → исполнение 100 029,99 и внутри свечи не ниже —
-        пропуск «chase» (IOC живого бота тоже не исполнился бы)."""
+        """По рынку, но не хуже границы (IOC живого бота), проскальзывание
+        0,05 %: 99 930 → исполнение 99 979,97 — в границе 100 000 — вход по
+        нему; открытие 100 100, а внутри свечи 99 900 — вход по границе
+        100 000; 99 980 → проверка по цене свечи проходит (стакана нет),
+        исполнение 100 029,99 — за границей, вход по границе 100 000."""
         r = self.go(self.whales(), step_price(99_930, [(T + 60 * MIN, 0.016)]), slippage=0.05)
         [t] = r["trades"]
         self.assertAlmostEqual(t.entry_px, 99_930 * 1.0005, places=6)
@@ -562,8 +562,8 @@ class ReplayTest(unittest.TestCase):
         os.remove(self.db)
         self.cache += "3"
         r = self.go(self.whales(), step_price(99_980, [(T + 60 * MIN, 0.016)]), slippage=0.05)
-        self.assertEqual(r["trades"], [])
-        self.assertEqual(r["skips"].get("chase"), 1)
+        [t] = r["trades"]
+        self.assertAlmostEqual(t.entry_px, 100_000.0, places=6)
 
     def test_no_look_back_decision_after_signal(self) -> None:
         """Честно: цена решения — открытие свечи ПОСЛЕ сделки кита. Свеча, в

@@ -1920,7 +1920,7 @@ class CandlesErrorTest(Base):
 class WatchTest(Base):
     """Сигнал ждёт цену 15 минут (правило владельца 28.11.2026): цена дошла до
     «на 1 % лучше китов» позже сделки кита — бот входит на опросе без новых
-    сделок китов; проверка — по стакану (лонг — ask, шорт — bid)."""
+    сделок китов (по цене последней сделки)."""
 
     AGAINST = True
     CHASE = -0.01
@@ -1950,39 +1950,6 @@ class WatchTest(Base):
         tr.step()
         self.assertEqual(self.market_orders(), [], "сигнал старше 15 минут — не входим")
         self.assertEqual(tr.watch, {})
-
-    def test_chase_checks_bid_for_short(self) -> None:
-        """Последняя сделка 101 200, но покупатели в стакане — 100 900: шорт
-        исполнился бы хуже границы — не входим; покупатели 101 050 — входим."""
-        tr = self.trader(self.whales())
-        self.on()
-        self.ex.last["BTC-USDT-SWAP"] = 101_200.0
-        self.ex.book["BTC-USDT-SWAP"] = (100_900.0, 101_300.0)
-        tr.step()
-        self.assertEqual(self.market_orders(), [])
-        self.assertIn("(покупатели в стакане)", self.state()["last_skip"]["why"])
-        self.ex.book["BTC-USDT-SWAP"] = (101_050.0, 101_300.0)
-        self.now += 5_000
-        tr.step()
-        self.assertEqual(len(self.market_orders()), 1)
-
-    def test_chase_checks_ask_for_long(self) -> None:
-        tr = self.trader(self.whales(side=-1))     # шорты китов по 100 000 → лонг до 99 000
-        self.on()
-        self.ex.last["BTC-USDT-SWAP"] = 98_800.0
-        self.ex.book["BTC-USDT-SWAP"] = (98_700.0, 99_100.0)
-        tr.step()
-        self.assertEqual(self.market_orders(), [])
-        self.assertIn("(продавцы в стакане)", self.state()["last_skip"]["why"])
-
-    def test_book_far_from_last_is_ignored(self) -> None:
-        """Стакан испорчен (bid 1 $) — проверка по цене последней сделки."""
-        tr = self.trader(self.whales())
-        self.on()
-        self.ex.last["BTC-USDT-SWAP"] = 101_200.0
-        self.ex.book["BTC-USDT-SWAP"] = (1.0, 101_300.0)
-        tr.step()
-        self.assertEqual(len(self.market_orders()), 1)
 
     def test_ioc_miss_waits_a_minute(self) -> None:
         """IOC не исполнился (цена ушла) — тот же сигнал снова не раньше чем
