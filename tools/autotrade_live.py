@@ -9,7 +9,20 @@
     OKX_API_KEY, OKX_API_SECRET, OKX_API_PASSPHRASE   — ключ OKX (права: только торговля)
     OKX_SIMULATED=1                                    — демо-счёт OKX (по умолчанию 0 — реальный)
 
-Правила владельца (стратегия 28.11.2026, вечер — «1 кит, сильная сторона»):
+Правила владельца (28.11.2026, ночь — копирование лучших китов):
+- лучшие киты — по ИХ закрытым сделкам за 30 дней до начала суток (UTC),
+  список — раз в сутки: от 10 сделок, винрейт от 90 %, итог в плюсе
+  (core.pick_leaders; LEADERS_ONLY);
+- лучший кит открылся на 1000 $ и больше за 10 минут — входим сразу в его
+  сторону, по рынку (IOC не дальше 0,5 % от цены сделки, MAX_SLIP), без
+  фильтров (FILTERS = False: сильная сторона, полоса, MA30, пауза бумаги —
+  выключены);
+- выход — когда кит закрыл эту позицию (закрытие, разворот, ликвидация;
+  WHALE_EXIT): по рынку, только на закрытие; своего тейка и стопа нет
+  (TP = 0, core.STOP_PCT = 0); маржа 5 % × 10×, до 3 позиций.
+
+Прежние правила (стратегия 28.11.2026, вечер — «1 кит, сильная сторона»;
+включаются FILTERS, тейк — TP, стоп — core.STOP_PCT):
 - сигнал — ОДИН кит Hyperliquid: кошелёк открыл позицию по бумаге на
   1000 $ и больше за последние 10 минут (SIGNAL_MS); вход кита — средняя
   цена его открывающих сделок за эти 10 минут (крупная заявка исполняется
@@ -26,11 +39,11 @@
   (средняя 29 закрытий и идущая — по цене): обе MA30 пробиты — лонг только
   при цене выше обеих, шорт — ниже обеих; MA нет или цена на ней — не
   входим; свечи не получены (сбой) — не входим до следующего опроса;
-- стоп — 1 % от входа КИТА (core.STOP_PCT; лонг — ниже, шорт — выше),
+- стоп — от входа КИТА (core.STOP_PCT; лонг — ниже, шорт — выше),
   ставится на входе и не меняется; цена позиции (mark) и цена сделки дошли —
   снять тейк и закрыть по рынку (только на закрытие; работает и при «Стоп»);
-- тейк — +2 % от НАШЕГО входа (TP), лимитный ордер на бирже;
-- выхода по замедлению, вслед за китом, усреднения и «против китов» нет;
+- тейк — от НАШЕГО входа (TP), лимитный ордер на бирже;
+- выхода по замедлению, усреднения и «против китов» нет;
 - маржа — всегда 5 % капитала счёта, плечо 10×, кросс; до MAX_OPEN = 3 своих
   позиций, на разных бумагах; на бумагу, где своя или ручная позиция, — не
   входит; в одну бумагу — не чаще раза в 3 часа;
@@ -94,7 +107,15 @@ OKX_HINTS = {
 }
 NANOS = core.NANOS
 
-# Правила владельца (стратегия 28.11.2026, вечер — «1 кит, сильная сторона»).
+# Копирование лучших китов (правило владельца 28.11.2026, ночь): вход только
+# с лучшими (core.pick_leaders), без прежних фильтров; выход — вместе с китом;
+# своего тейка и стопа нет. Прежние правила — FILTERS = True, TP, STOP_PCT.
+LEADERS_ONLY = True
+FILTERS = False
+WHALE_EXIT = True
+MAX_SLIP = 0.005   # без фильтров: IOC — не дальше 0,5 % от цены последней сделки
+
+# Правила «1 кит, сильная сторона» (28.11.2026, вечер); сигнал — и для лучших.
 MIN_WHALE_USD = 1000            # кит — от 1000 $ (правило владельца 28.11.2026, вечер: пробовали 3000 $ и 500 $)
 WINDOW_MS = 2 * 3_600_000       # сильная сторона — объём китов за 2 часа
 SIGNAL_MS = 10 * 60_000         # сигнал — кит открылся за последние 10 минут; его вход — средняя за них
@@ -122,7 +143,7 @@ LEVERAGE = 10
 # Своих позиций бота — до MAX_OPEN одновременно, на разных бумагах: каждая — 5 %
 # маржи × 10×.
 MAX_OPEN = 3   # правило владельца 28.11.2026: снова 3 позиции (на час было 1)
-TP = 0.02                   # тейк +2 % от нашего входа (правило владельца 28.11.2026, вечер; было +1 %)
+TP = 0.0                    # своего тейка нет — выход с китом (28.11.2026, ночь; было +2 % от нашего входа)
 COIN_PAUSE_MS = 3 * 3_600_000
 # Два стопа подряд (LOSS_STREAK закрытий по стопу без тейка или замедления
 # между ними) — новых входов нет LOSS_PAUSE_MS (правило владельца 28.11.2026);
@@ -161,7 +182,9 @@ FAIL_PAUSE_MS = 15 * 60_000  # другой отказ ордера — эту �
 
 
 def chase_rule() -> str:
-    """Правило цены входа относительно входа кита — для сообщений."""
+    """Правило цены входа — для сообщений."""
+    if not FILTERS:
+        return f"не дальше {MAX_SLIP * 100:g} % от цены сделки"
     return f"в полосе «вход кита … +{CHASE * 100:g} %»"
 
 
@@ -461,6 +484,29 @@ class Signals:
             return con.execute(sql, args).fetchall()
         finally:
             con.close()
+
+    def leader_results(self, since: int, until: int) -> dict[str, list[float]]:
+        """Итоги закрытых сделок кошельков за [since, until) — для отбора
+        лучших (core.wallet_results); строки — потоком, не списком в память."""
+        sql = ("SELECT wallet, coin, ts, closed_pnl_nanos FROM hl_fills WHERE dir_code IN (3, 4, 5, 6, 7) "
+               "AND ts >= ? AND ts < ? ORDER BY wallet, coin, ts")
+        if self.keep:
+            if self._kept is None:
+                self._kept = self._con()
+            return core.wallet_results(self._kept.execute(sql, (since, until)))
+        con = self._con()
+        try:
+            return core.wallet_results(con.execute(sql, (since, until)))
+        finally:
+            con.close()
+
+    def whale_closed(self, wallet: str, coin: str, side: int, since: int) -> int:
+        """Первое закрытие (закрытие, разворот, ликвидация) позиции кита по
+        бумаге и стороне после since — его время; нет — 0."""
+        a, b, c = core.CLOSES_FOR[side]
+        rows = self._rows("SELECT MIN(ts) FROM hl_fills WHERE wallet = ? AND coin = ? AND dir_code IN (?, ?, ?) "
+                          "AND ts > ?", (wallet, coin, a, b, c, since))
+        return int(rows[0][0] or 0) if rows else 0
 
     def close(self) -> None:
         if self._kept is not None:
@@ -865,6 +911,8 @@ class Trader:
         self.watch: dict[tuple[str, int], dict[str, Any]] = {}
         self.miss_wait: dict[tuple[str, int], int] = {}   # IOC не исполнился — до этого времени не повторять
         self.rating = core.Rating()   # наш винрейт с китами — по trades.jsonl
+        self.leaders: dict[str, list[float]] = {}   # лучшие киты: кошелёк → [сделок, плюсовых, итог $]
+        self.leaders_day = -1                       # сутки (UTC), на которые отобраны
         self.priority: set[str] = set()   # приоритетные киты: наш винрейт с ними от 75 % (от 5 сделок)
         self._load_rating()
 
@@ -892,7 +940,7 @@ class Trader:
         for op in raw:
             if not (isinstance(op, dict) and all(k in op for k in OPEN_KEYS)
                     and op["side"] in (1, -1) and isinstance(op["inst"], str)
-                    and num(op["px"]) > 0 and num(op["tp"]) > 0 and num(op["size"]) > 0) \
+                    and num(op["px"]) > 0 and (num(op["tp"]) > 0 or TP <= 0) and num(op["size"]) > 0) \
                     or any(o["inst"] == op["inst"] for o in opens):
                 # Запись позиции испорчена (или повтор бумаги): забыть её — find_own
                 # узнает свою позицию по метке ордера.
@@ -1031,7 +1079,9 @@ class Trader:
             p = live[0]
             op.update(mark=num(p.get("markPx")), upl=num(p.get("upl")))
             if op.get("exit"):
-                return  # выходим по стопу — тейк не ставить; закрытие повторит follow_whales
+                return  # выходим (стоп или кит вышел) — тейк не ставить; закрытие повторит follow_whales
+            if TP <= 0 and not op.get("tp_id"):
+                return  # своего тейка нет — выход вместе с китом
             if op.get("tp_id") and any(o.get("ordId") == op["tp_id"] for o in self.okx.pending(op["inst"])):
                 return
             # Тейка в ожидающих нет: исполнен — сделка закрыта, хотя позиция на
@@ -1088,8 +1138,8 @@ class Trader:
                  "funding": num(h.get("fundingFee")), "notional": op["notional"],
                  # Тейк — лимит: исполнение ровно по его цене (0,05 % — запас на
                  # среднюю цену); выход по рынку рядом с тейком — не тейк.
-                 "why": "тейк" if out_px > 0 and abs(out_px / op["tp"] - 1) < 0.0005
-                 else {"stop": "стоп", "stall": "замедление"}.get(str(op["exit"].get("kind")), "кит вышел в убыток")
+                 "why": "тейк" if out_px > 0 and op["tp"] > 0 and abs(out_px / op["tp"] - 1) < 0.0005
+                 else {"stop": "стоп", "stall": "замедление", "whale": "кит вышел"}.get(str(op["exit"].get("kind")), "кит вышел в убыток")
                  if op.get("exit")
                  else "закрыта",
                  "wallets": sorted(w for w in op.get("wallets") or {} if isinstance(w, str)),
@@ -1115,20 +1165,22 @@ class Trader:
 
     # выход по рынку: стоп (замедления и выхода вслед за китом нет)
     def follow_whales(self) -> None:
-        """Стоп (цена позиции дошла до стопа входа) — закрыть свою: снять
-        тейк и рыночным ордером только на закрытие. Не вышло (сбой, отказ) —
-        запись «выходим» остаётся, тейк заново не ставится, попытка — раз в
-        минуту."""
+        """Кит сигнала закрыл позицию (WHALE_EXIT) или стоп (цена позиции
+        дошла до стопа входа) — закрыть свою: снять тейк и рыночным ордером
+        только на закрытие. Не вышло (сбой, отказ) — запись «выходим»
+        остаётся, тейк заново не ставится, попытка — раз в минуту."""
         for op in list(self.st["opens"]):
             self._follow_one(op)
 
     def _follow_one(self, op: dict[str, Any]) -> None:
         now = self.clock()
         if not op.get("exit"):
-            why = self._stop_hit(op)
+            why, kind = self._stop_hit(op), "stop"
+            if not why:
+                why, kind = self._whale_exit(op), "whale"
             if not why:
                 return
-            op["exit"] = {"at": now, "tried": 0, "why": why, "kind": "stop"}
+            op["exit"] = {"at": now, "tried": 0, "why": why, "kind": kind}
             self.event(f"{op['inst']}: {why} — закрываю позицию бота по рынку")
         if now - num(op["exit"].get("tried")) < 60_000:
             return
@@ -1175,6 +1227,21 @@ class Trader:
             return
         if got is not None and got[0] >= size_of(op.get("size")):
             self._record_close(op, got[1])
+
+    def _whale_exit(self, op: dict[str, Any]) -> str:
+        """Кит сигнала закрыл эту позицию (закрытие, разворот, ликвидация)
+        после своей сделки входа — причина строкой; нет (или база не
+        ответила — повтор на следующей сверке) — пусто."""
+        w = op.get("wallet")
+        if not WHALE_EXIT or not isinstance(w, str) or not w:
+            return ""
+        try:
+            ts = self.sig.whale_closed(w, str(op["coin"]), op["side"], int(num(op.get("signal_ts"))))
+        except (OSError, sqlite3.Error):
+            return ""
+        if not ts:
+            return ""
+        return f"кит {w[:10]}… закрыл {op['coin']} {'лонг' if op['side'] > 0 else 'шорт'} — выходим вместе с ним"
 
     def _stop_hit(self, op: dict[str, Any]) -> str:
         """Стоп входа: цена позиции (mark) и цена сделки (тикер) обе дошли до
@@ -1225,6 +1292,8 @@ class Trader:
         return {"posSide": "long" if side > 0 else "short"} if self.pos_mode == "long_short_mode" else {}
 
     def _place_tp(self, op: dict[str, Any], size: Decimal) -> None:
+        if TP <= 0:
+            return   # своего тейка нет — выход вместе с китом
         ins = self.instruments().get(op["inst"], {})
         sz = round_step(size, ins.get("lotSz", "1"), ROUND_DOWN)
         # Тейк — только по ту сторону от входа, не ближе тейка (ни нулевой цены,
@@ -1251,10 +1320,38 @@ class Trader:
                 continue
             seen.add(key)
             out.append(s)
+        if LEADERS_ONLY:
+            # Только лучшие киты; выше их винрейт — раньше.
+            out = [s for s in out if s.get("wallet") in self.leaders]
+            out.sort(key=lambda s: -self.leaders[s["wallet"]][1] / self.leaders[s["wallet"]][0])
+            return out
         # Выше наш винрейт с китом сигнала — раньше (приоритетные, от 75 %, —
         # тем самым первыми; свежесть — при равном).
         out.sort(key=lambda s: -self.rating.best(s.get("wallets")))
         return out
+
+    def refresh_leaders(self) -> None:
+        """Лучшие киты — раз в сутки (UTC): по их закрытым сделкам за
+        core.LEADER_DAYS до начала суток. База не ответила — прежний список,
+        повтор на следующем шаге."""
+        now = self.clock()
+        day = now // core.DAY_MS
+        if day == self.leaders_day:
+            return
+        start = day * core.DAY_MS
+        try:
+            res = self.sig.leader_results(start - core.LEADER_DAYS * core.DAY_MS, start)
+        except (OSError, sqlite3.Error) as e:
+            self._log(f"[AUTO-LIVE] лучшие киты не отобраны — {e}; повтор")
+            return
+        self.leaders, self.leaders_day = core.pick_leaders(res), day
+        top = sorted(self.leaders.items(), key=lambda kv: (-kv[1][1] / kv[1][0], -kv[1][2]))[:30]
+        self.st["leaders"] = {"day": start, "count": len(self.leaders), "wallets": len(res),
+                              "top": [{"wallet": w, "trades": int(r[0]), "wins": int(r[1]), "pnl": round(r[2], 2)}
+                                      for w, r in top]}
+        self.event(f"лучшие киты на сутки: {len(self.leaders)} из {len(res)} кошельков с закрытыми сделками "
+                   f"(за {core.LEADER_DAYS} дней: от {core.LEADER_MIN_TRADES} сделок, винрейт от "
+                   f"{core.LEADER_WINRATE * 100:g} %, итог в плюсе)")
 
     def _skip(self, code: str, why: str) -> str:
         """Причина пропуска: текст — вкладке, код — в счётчик за сутки."""
@@ -1329,14 +1426,14 @@ class Trader:
         # Позиции на счёте: свои (mine) проверяются раньше («own_same»), остальные —
         # владельца (руками): на их бумаги бот не входит.
         foreign = [str(p.get("instId")) for p in self.positions]
-        if now - num(self.st["entered"].get(s["coin"])) < COIN_PAUSE_MS:
+        if FILTERS and now - num(self.st["entered"].get(s["coin"])) < COIN_PAUSE_MS:
             return self._skip("coin_pause", "в эту бумагу входили меньше 3 часов назад")
         usd, against, _count = self.sig.balance(s["coin"], s["side"], now)
         s = {**s, "usd": round(usd, 2), "usd_against": round(against, 2)}
         prio = s.get("wallet", "") if s.get("wallet") in self.priority else ""
         if prio:
             s["priority"] = prio
-        if against >= usd and not prio:
+        if FILTERS and against >= usd and not prio:
             # Сильная сторона — где объём китов за 2 часа больше (поровну —
             # сильной нет): с китом слабой стороны не входим (кроме
             # приоритетного: наш винрейт с ним от 75 %).
@@ -1362,6 +1459,13 @@ class Trader:
         ins = self.instruments().get(inst)
         if not ins:
             return self._skip("no_inst", f"{inst} нет на OKX")
+        if WHALE_EXIT and s.get("wallet"):
+            try:
+                gone = self.sig.whale_closed(s["wallet"], s["coin"], s["side"], int(s["ts"]))
+            except (OSError, sqlite3.Error):
+                gone = 0
+            if gone:
+                return self._skip("whale_out", f"кит {s['wallet'][:10]}… уже закрыл {s['coin']} — не входим")
         last = self.okx.ticker(inst)
         if last <= 0:
             return self._skip("no_price", "нет цены OKX")
@@ -1372,13 +1476,14 @@ class Trader:
         # дальше CHASE от него (правило владельца 28.11.2026, вечер).
         ref = s["ref_px"] / scale
         gap = s["side"] * (hl_px / s["ref_px"] - 1)
-        if gap < -PX_EPS:
-            return self._skip("whale_loss", f"цена {last:.6g} хуже входа кита {ref:.6g} — кит в минусе, не входим")
-        if gap > CHASE + PX_EPS:
-            return self._skip("chase", f"цена {last:.6g} дальше +{CHASE * 100:g} % от входа кита {ref:.6g} — за ценой не гонимся")
-        why = self.ma_check(inst, last, s["side"])
-        if why:
-            return why
+        if FILTERS:
+            if gap < -PX_EPS:
+                return self._skip("whale_loss", f"цена {last:.6g} хуже входа кита {ref:.6g} — кит в минусе, не входим")
+            if gap > CHASE + PX_EPS:
+                return self._skip("chase", f"цена {last:.6g} дальше +{CHASE * 100:g} % от входа кита {ref:.6g} — за ценой не гонимся")
+            why = self.ma_check(inst, last, s["side"])
+            if why:
+                return why
         # Стоп — STOP_PCT от входа КИТА (правило владельца 28.11.2026, вечер).
         s = {**s, "stop": core.fixed_stop(ref, s["side"])}
         if self.equity <= 0:
@@ -1395,11 +1500,12 @@ class Trader:
         # цены — исполняется сразу по лучшим ценам стакана, как рыночный, но не
         # хуже границы (лонг — вход кита × (1 + CHASE), шорт — × (1 − CHASE), на
         # шаге цены внутрь); остаток снимается биржей.
-        lim = round_step(s["ref_px"] / scale * (1 + s["side"] * (CHASE + PX_EPS)), tick, ROUND_FLOOR if s["side"] > 0 else ROUND_CEILING)
+        lim = round_step((s["ref_px"] / scale * (1 + s["side"] * (CHASE + PX_EPS)) if FILTERS
+                          else last * (1 + s["side"] * MAX_SLIP)), tick, ROUND_FLOOR if s["side"] > 0 else ROUND_CEILING)
         # Тейк должен встать на шаг цены не ближе TP и не дальше TP + 0,5 %: шаг
         # слишком крупный для этой цены — тейк невозможен, без выхода не входим.
         tp_try = round_step(last * (1 + s["side"] * TP), tick, ROUND_CEILING if s["side"] > 0 else ROUND_FLOOR)
-        if lim <= 0 or tp_try <= 0 or not TP * 0.999 <= s["side"] * (float(tp_try) / last - 1) <= TP + TP_SLACK:
+        if lim <= 0 or (TP > 0 and (tp_try <= 0 or not TP * 0.999 <= s["side"] * (float(tp_try) / last - 1) <= TP + TP_SLACK)):
             return self._skip("tick", f"{inst}: шаг цены {fmt_dec(tick)} слишком крупный для тейка +{TP * 100:g} % при цене {last}")
         if sz <= 0:
             return self._skip("min_size", f"позиция {notional:.0f} $ меньше минимальной на OKX")
@@ -1498,13 +1604,14 @@ class Trader:
         fill_px = avg if avg > 0 and abs(avg / ref - 1) <= FILL_TOL else ref
         ordered = size_of(e.get("ordered"))
         got = min(size_of(o.get("accFillSz")), ordered) if ordered > 0 else size_of(o.get("accFillSz"))
-        tp = round_step(fill_px * (1 + side * TP), ins.get("tickSz", "0.0001"), ROUND_CEILING if side > 0 else ROUND_FLOOR)
+        tp = round_step(fill_px * (1 + side * TP), ins.get("tickSz", "0.0001"),
+                        ROUND_CEILING if side > 0 else ROUND_FLOOR) if TP > 0 else Decimal(0)
         in_usd = str(ins.get("ctValCcy", "")).upper() in ("USD", "USDC", "USDT")
         ct = num(ins.get("ctVal")) * num(ins.get("ctMult"), 1.0)
         now = self.clock()
         op = {"coin": e.get("coin") or inst.split("-", 1)[0], "inst": inst, "side": side,
               "opened": int(num(o.get("fillTime")) or num(o.get("uTime")) or now), "px": fill_px, "size": float(got),
-              "notional": round(float(got) * ct * (1 if in_usd else fill_px), 2), "tp": float(tp), "tp_s": fmt_dec(tp),
+              "notional": round(float(got) * ct * (1 if in_usd else fill_px), 2), "tp": float(tp), "tp_s": fmt_dec(tp) if TP > 0 else "",
               "whales": e.get("whales"), "ref_px": e.get("ref_px"), "signal_ts": e.get("signal_ts"),
               "in_id": str(o.get("ordId") or ""), "margin_pct": round(MARGIN_FRAC * 100, 2),
               "wallets": e.get("wallets") if isinstance(e.get("wallets"), dict) else {},
@@ -1518,7 +1625,10 @@ class Trader:
         self.st.pop("entering", None)
         self.event(f"вход {inst} {'лонг' if side > 0 else 'шорт'} {fmt_dec(got)} по {fill_px} "
                    f"(≈{op['notional']:.0f} $, маржа {MARGIN_FRAC * 100:g} %, вход кита {num(e.get('ref_px')):.6g}), "
-                   f"тейк {op['tp_s']}, стоп {op['stop']:.6g}"
+                   + (f"тейк {op['tp_s']}, стоп {op['stop']:.6g}" if TP > 0 else
+                      f"выход — вместе с китом {str(op.get('wallet', ''))[:10]}…"
+                      + (f" (его винрейт {self.leaders[op['wallet']][1] / self.leaders[op['wallet']][0] * 100:.0f} %, "
+                         f"сделок {self.leaders[op['wallet']][0]:.0f})" if op.get("wallet") in self.leaders else ""))
                    + (f"; приоритетный кит {op['priority'][:10]}… (наш винрейт с ним "
                       f"{(self.rating.rate(op['priority']) or 0) * 100:.0f} %)" if op.get("priority") else ""))
         self._place_tp(op, got)
@@ -1547,24 +1657,26 @@ class Trader:
             return False
         size_d = size_of(p.get("pos"))
         size = float(size_d)
-        tp = round_step(px * (1 + side * TP), ins.get("tickSz", "0.0001"), ROUND_CEILING if side > 0 else ROUND_FLOOR)
+        tp = round_step(px * (1 + side * TP), ins.get("tickSz", "0.0001"),
+                        ROUND_CEILING if side > 0 else ROUND_FLOOR) if TP > 0 else Decimal(0)
         in_usd = str(ins.get("ctValCcy", "")).upper() in ("USD", "USDC", "USDT")
         ct = num(ins.get("ctVal")) * num(ins.get("ctMult"), 1.0)
         info = info or {}
         opened = int(num(order.get("fillTime")) or num(order.get("cTime")) or num(info.get("at")) or self.clock())
         coin = info.get("coin") or inst.split("-", 1)[0]
         op: dict[str, Any] = {"coin": coin, "inst": inst, "side": side, "opened": opened, "px": px, "size": size,
-              "notional": round(size * ct * (1 if in_usd else px), 2), "tp": float(tp), "tp_s": fmt_dec(tp),
+              "notional": round(size * ct * (1 if in_usd else px), 2), "tp": float(tp), "tp_s": fmt_dec(tp) if TP > 0 else "",
               "whales": info.get("whales"), "ref_px": info.get("ref_px"), "signal_ts": info.get("signal_ts"),
               # Стоп — из записи «входим» (от цены решения); её нет — от цены
               # входа (раньше без записи стопа не было вовсе: позиция без защиты).
               "in_id": str(order.get("ordId") or ""), "adopted": True,
               "stop": num(info.get("stop")) or core.fixed_stop(px, side),
-              "wallets": info.get("wallets") if isinstance(info.get("wallets"), dict) else {}}
+              "wallets": info.get("wallets") if isinstance(info.get("wallets"), dict) else {},
+              **({"wallet": info["wallet"]} if isinstance(info.get("wallet"), str) and info["wallet"] else {})}
         self.st["opens"] = [*(o for o in self.st["opens"] if o["inst"] != inst), op]
         self.st["entered"][coin] = opened
         self.event(f"найдена своя позиция без записи: {inst} {'лонг' if side > 0 else 'шорт'} {fmt_dec(Decimal(str(size)))} "
-                   f"по {px} — принята, тейк {op['tp_s']}")
+                   f"по {px} — принята, " + (f"тейк {op['tp_s']}" if TP > 0 else "выход — вместе с китом"))
         pend = [o for o in self.okx.pending(inst) if str(o.get("clOrdId", "")).startswith(TAG)]
         if pend:  # тейк уже стоит (упали после него) — не дублировать
             op["tp_id"] = str(pend[0].get("ordId"))
@@ -1632,6 +1744,8 @@ class Trader:
         if not self.is_on():
             self.save()
             return
+        if LEADERS_ONLY:
+            self.refresh_leaders()
         for s in self.candidates(list(self.watch.values())):
             key = (s["coin"], s["side"])
             if key in self.miss_wait:

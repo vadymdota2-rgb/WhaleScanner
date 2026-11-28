@@ -194,7 +194,10 @@ class Base(unittest.TestCase):
     def setUp(self) -> None:
         # MA30 обязательна в коде (MA_REQUIRED); сценарии без свечей — как без MA
         # (обязательность — MaRequiredTest).
-        for name, value in (("CHASE", self.CHASE), ("MAX_OPEN", self.MAX_OPEN), ("TP", 0.015), ("MA_REQUIRED", self.MA_REQUIRED)):
+        # Сценарии — по правилам «1 кит, сильная сторона» (FILTERS, без отбора
+        # лучших и выхода с китом); копирование лучших — LeadersTest.
+        for name, value in (("CHASE", self.CHASE), ("MAX_OPEN", self.MAX_OPEN), ("TP", 0.015), ("MA_REQUIRED", self.MA_REQUIRED),
+                            ("FILTERS", True), ("LEADERS_ONLY", False), ("WHALE_EXIT", False)):
             patcher = mock.patch.object(lv, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -745,7 +748,7 @@ class WhaleExitTest(Base):
         for code, d in ((3, ""), (6, "Liquidated Isolated Long"), (5, "Long > Short")):
             tr = self.enter()
             self.now += 20 * MIN
-            close_fill(self.db, 50, "0xa", "BTC", code, self.now - MIN, -500.0, d)
+            close_fill(self.db, 50, "0xb", "BTC", code, self.now - MIN, -500.0, d)   # кит сигнала; WHALE_EXIT выкл.
             for _ in range(3):
                 tr.last_sync = 0
                 self.now += MIN
@@ -1363,7 +1366,7 @@ class StopTest(Base):
         op["exit"] = {"kind": "whale", "why": "кит"}
         tr._record_close(dict(op), {"closeAvgPx": "101350", "realizedPnl": "8", "uTime": str(self.now)})
         tr._record_close(dict(op), {"closeAvgPx": "101500", "realizedPnl": "9", "uTime": str(self.now)})
-        self.assertEqual([t["why"] for t in self.trades()], ["кит вышел в убыток", "тейк"])
+        self.assertEqual([t["why"] for t in self.trades()], ["кит вышел", "тейк"])
 
     def test_stop_survives_crash_between_order_and_record(self) -> None:
         """Стоп — и в записи «входим»: служба упала после ордера — принятая
@@ -1396,11 +1399,20 @@ class DefaultsTest(Base):
         import ast
         with open(lv.__file__, encoding="utf-8") as f:
             tree = ast.parse(f.read())
-        names = ("CHASE", "TP", "SIGNAL_MS", "WINDOW_MS", "MIN_WHALE_USD", "MAX_OPEN", "COIN_PAUSE_MS")
+        names = ("CHASE", "TP", "SIGNAL_MS", "WINDOW_MS", "MIN_WHALE_USD", "MAX_OPEN", "COIN_PAUSE_MS",
+                 "LEADERS_ONLY", "FILTERS", "WHALE_EXIT", "MAX_SLIP")
         got = {x.id: ast.literal_eval(n.value) if isinstance(n.value, ast.Constant) else ast.unparse(n.value)
                for n in tree.body if isinstance(n, ast.Assign) for x in n.targets if isinstance(x, ast.Name) and x.id in names}
-        self.assertEqual(got, {"CHASE": 0.008, "TP": 0.02, "SIGNAL_MS": "10 * 60000", "WINDOW_MS": "2 * 3600000",
-                               "MIN_WHALE_USD": 1000, "MAX_OPEN": 3, "COIN_PAUSE_MS": "3 * 3600000"})
+        self.assertEqual(got, {"CHASE": 0.008, "TP": 0.0, "SIGNAL_MS": "10 * 60000", "WINDOW_MS": "2 * 3600000",
+                               "MIN_WHALE_USD": 1000, "MAX_OPEN": 3, "COIN_PAUSE_MS": "3 * 3600000",
+                               "LEADERS_ONLY": True, "FILTERS": False, "WHALE_EXIT": True, "MAX_SLIP": 0.005},
+                         "копирование лучших китов (28.11.2026, ночь): без фильтров, тейка и стопа — выход с китом")
+        with open(lv.core.__file__, encoding="utf-8") as f:
+            core_tree = ast.parse(f.read())
+        leaders = {x.id: ast.unparse(n.value) for n in core_tree.body
+                   if isinstance(n, ast.Assign) for x in n.targets if isinstance(x, ast.Name) and x.id.startswith("LEADER_")}
+        self.assertEqual(leaders, {"LEADER_DAYS": "30", "LEADER_MIN_TRADES": "10", "LEADER_WINRATE": "0.9",
+                                   "LEADER_GAP_MS": "10 * 60000"})
         got_ma = [ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
                   for x in n.targets if isinstance(x, ast.Name) and x.id == "MA_REQUIRED"]
         self.assertEqual(got_ma, [True], "MA30 — главное условие")
@@ -1418,8 +1430,9 @@ class DefaultsTest(Base):
             tree = ast.parse(f.read())
         got = {x.id: ast.unparse(n.value) for n in tree.body if isinstance(n, ast.Assign)
                for x in n.targets if isinstance(x, ast.Name) and x.id in ("STOP_PCT", "MA_BAR", "MA_BARS", "MA_BAR_MS")}
-        self.assertEqual(got, {"STOP_PCT": "0.01", "MA_BAR": "'3m'", "MA_BARS": "30", "MA_BAR_MS": "3 * 60000"})
+        self.assertEqual(got, {"STOP_PCT": "0.0", "MA_BAR": "'3m'", "MA_BARS": "30", "MA_BAR_MS": "3 * 60000"})
         self.assertAlmostEqual(lv.core.fixed_stop(100_000.0, 1, 0.005), 99_500.0)
+        self.assertEqual(lv.core.fixed_stop(100_000.0, 1, 0.0), 0.0, "0 — стопа нет")
 
 class OnePositionTest(Base):
     """Лимит позиций: в коде — 3 (правило владельца); при лимите 1 второй
@@ -2017,6 +2030,189 @@ class EdgeTest(Base):
         shutil.rmtree(os.path.join(self.dir, "live"))
         self.ex = FakeOkx()
         self.now = T0
+
+
+class LeadersTest(Base):
+    """Копирование лучших китов (правило владельца 28.11.2026, ночь): лучшие —
+    по их закрытым сделкам за 30 дней до начала суток (от 10 сделок, винрейт
+    от 90 %, итог в плюсе); с лучшим — сразу по рынку, без фильтров; выход —
+    когда он закрыл; своего тейка и стопа нет."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        for obj, name, value in ((lv, "LEADERS_ONLY", True), (lv, "FILTERS", False), (lv, "WHALE_EXIT", True),
+                                 (lv, "TP", 0.0), (lv.core, "STOP_PCT", 0.0)):
+            patcher = mock.patch.object(obj, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.day = self.now // lv.core.DAY_MS * lv.core.DAY_MS
+        self.tid = 1000
+
+    def history(self, wallet: str, wins: int, n: int, start: int | None = None, coin: str = "ETH") -> None:
+        """n закрытых сделок кошелька (по часу между ними) до start (по
+        умолчанию — начало суток): wins — в плюс 50 $, остальные — −10 $."""
+        start = self.day if start is None else start
+        for i in range(n):
+            self.tid += 1
+            close_fill(self.db, self.tid, wallet, coin, 3, start - (i + 1) * 60 * MIN, 50.0 if i < wins else -10.0)
+
+    def leader(self, rows: list[tuple]) -> lv.Trader:
+        tr = self.trader(rows)
+        self.history("0xb", 9, 10)                    # 90 % из 10 — лучший
+        self.on()
+        return tr
+
+    def trades(self) -> list[dict]:
+        path = os.path.join(self.dir, "live", "trades.jsonl")
+        if not os.path.exists(path):
+            return []
+        with open(path, encoding="utf-8") as f:
+            return [json.loads(x) for x in f]
+
+    def test_wallet_results_and_pick(self) -> None:
+        g = lv.core.LEADER_GAP_MS
+        rows = [("0xa", "BTC", 0, 30 * 10**9), ("0xa", "BTC", g - 1, -10 * 10**9),        # куски одной сделки: +20
+                ("0xa", "BTC", 2 * g, -5 * 10**9),                                          # перерыв 10 минут — новая
+                ("0xa", "ETH", 2 * g + 1, 7 * 10**9),                                       # другая бумага — новая
+                ("0xb", "BTC", 0, -1 * 10**9), ("0xc", "BTC", 0, 0)]
+        self.assertEqual(lv.core.wallet_results(rows), {"0xa": [3, 2, 22.0], "0xb": [1, 0, -1.0], "0xc": [1, 0, 0.0]},
+                         "сделка с итогом 0 — не плюсовая")
+        pick = lv.core.pick_leaders({"in": [10, 9, 5.0], "few": [9, 9, 50.0], "low": [10, 8, 50.0],
+                                     "minus": [10, 9, -1.0], "zero": [20, 18, 0.0], "all": [70, 63, 1.0]})
+        self.assertEqual(sorted(pick), ["all", "in"], "от 10 сделок, винрейт от 90 % (63 из 70 — тоже), итог > 0")
+
+    def test_leader_enters_at_market_without_filters(self) -> None:
+        """Лучший кит 0xb открылся; цена на 3 % выше его входа, MA30 против,
+        сильная сторона — шорты: без фильтров входим по рынку (IOC не дальше
+        0,5 % от цены сделки), тейка и стопа нет. Обычный кит по STX — нет."""
+        self.ex.last["BTC-USDT-SWAP"] = 103_000.0
+        self.ex.ma["BTC-USDT-SWAP"] = 110_000.0
+        rows = [fill(9, "0xs", "BTC", -1, self.now - 30 * MIN, 900_000, 100_000), *self.whales(),
+                fill(20, "0xc", "STX", 1, self.now - MIN, 50_000, 0.5)]
+        tr = self.leader(rows)
+        tr.step()
+        [m] = self.market_orders()
+        self.assertEqual((m["instId"], m["side"], m["ordType"], m["px"]), ("BTC-USDT-SWAP", "buy", "ioc", "103515"))
+        op = self.state()["open"]
+        self.assertEqual((op["wallet"], op["tp"], op["tp_s"], op["stop"]), ("0xb", 0.0, "", 0.0))
+        self.assertEqual([o for o in self.ex.orders if o["ordType"] == "limit"], [], "своего тейка нет")
+        self.assertEqual([c for c in self.ex.calls if c[1] == "/api/v5/market/candles"], [], "MA30 не спрашиваем")
+        st = self.state()
+        self.assertEqual((st["leaders"]["count"], st["leaders"]["top"][0]["wallet"], st["leaders"]["top"][0]["trades"]),
+                         (1, "0xb", 10))
+        self.assertTrue(any("выход — вместе с китом 0xb… (его винрейт 90 %, сделок 10)" in e for e in st["events"]))
+        self.assertTrue(any("(вход не дальше 0.5 % от цены сделки;" in e for e in st["events"]))
+        self.assertFalse(any("не поставлен" in e for e in st["events"]), "тейк и не пытаемся ставить")
+        # Перезапуск службы: позиция без тейка (tp 0) — не «испорченная запись».
+        tr2 = lv.Trader(lv.Okx("K", "S", "P", False, self.ex), lv.Signals(self.db), self.dir,
+                        clock=lambda: self.now, log=self.logs.append)
+        self.assertEqual(tr2.st["open"]["wallet"], "0xb")
+        # Позиция без тейка — сверка тейк не ставит.
+        self.now += MIN
+        tr.last_sync = 0
+        tr.step()
+        self.assertEqual([o for o in self.ex.orders if o["ordType"] == "limit"], [])
+
+    def test_only_past_30_days_count(self) -> None:
+        """Сделки до 30 дней до начала суток и сегодняшние — не в отборе."""
+        tr = self.trader(self.whales())
+        self.history("0xb", 10, 10, start=self.day - 30 * lv.core.DAY_MS)   # старше 30 дней
+        self.history("0xb", 10, 10, start=self.now, coin="SOL")              # сегодня — будущее для отбора
+        self.on()
+        tr.step()
+        self.assertEqual(self.market_orders(), [])
+        self.assertEqual(self.state()["leaders"]["count"], 0)
+        self.history("0xb", 10, 10, start=self.day - 29 * lv.core.DAY_MS, coin="DOGE")  # в окне
+        self.now += lv.core.DAY_MS                                                     # новые сутки — новый список
+        tr.step()
+        self.assertEqual(self.state()["leaders"]["count"], 1)
+
+    def test_list_once_a_day(self) -> None:
+        tr = self.leader(self.whales())
+        with mock.patch.object(tr.sig, "leader_results", wraps=tr.sig.leader_results) as got:
+            tr.step()
+            self.now += 60 * MIN
+            tr.step()
+            self.assertEqual(got.call_count, 1, "в те же сутки — без нового запроса")
+            self.now += lv.core.DAY_MS
+            tr.step()
+            self.assertEqual(got.call_count, 2)
+            got.side_effect = sqlite3.OperationalError("база занята")
+            self.now += lv.core.DAY_MS
+            tr.step()
+            self.assertEqual(self.state()["leaders"]["count"], 1, "база не ответила — прежний список")
+            got.side_effect = None
+            tr.step()
+            self.assertEqual(got.call_count, 4, "повтор на следующем шаге")
+
+    def test_exit_with_whale(self) -> None:
+        """Лучший кит закрыл лонг — бот закрывает свой по рынку (только на
+        закрытие); сделка — «кит вышел». Закрытие другой бумаги — не повод."""
+        tr = self.leader(self.whales())
+        tr.step()
+        self.assertIsNotNone(self.state()["open"])
+        close_fill(self.db, 70, "0xb", "ETH", 3, self.now + MIN, 10.0)      # другая бумага
+        close_fill(self.db, 71, "0xa", "BTC", 3, self.now + MIN, 10.0)      # другой кит
+        close_fill(self.db, 73, "0xb", "BTC", 4, self.now + MIN, 10.0)      # закрыл шорт, а мы с ним в лонге
+        self.now += 2 * MIN
+        tr.last_sync = 0
+        tr.step()
+        self.assertNotIn("exit", self.state()["open"])
+        close_fill(self.db, 72, "0xb", "BTC", 3, self.now, 120.0)
+        self.now += MIN
+        tr.last_sync = 0
+        tr.step()
+        exits = [o for o in self.market_orders() if o["ordType"] == "market"]
+        self.assertEqual(len(exits), 1)
+        self.assertEqual((exits[0]["side"], exits[0].get("reduceOnly")), ("sell", True))
+        self.assertTrue(any("кит 0xb… закрыл BTC лонг — выходим вместе с ним" in e for e in self.state()["events"]))
+        self.ex.pos = []
+        self.ex.history = [{"instId": "BTC-USDT-SWAP", "uTime": str(self.now), "realizedPnl": "30", "closeAvgPx": "100300"}]
+        self.now += 10 * MIN
+        tr.last_sync = 0
+        tr.step()
+        self.assertEqual([t["why"] for t in self.trades()], ["кит вышел"])
+        # Кит открылся снова — входим снова (паузы бумаги 3 часа без фильтров нет).
+        con = sqlite3.connect(self.db)
+        con.execute(INS, fill(74, "0xb", "BTC", 1, self.now, 50_000, 100_000))
+        con.commit()
+        con.close()
+        self.now += MIN
+        tr.step()
+        self.assertEqual(self.state()["open"]["wallet"], "0xb")
+
+    def test_adopted_position_keeps_leader(self) -> None:
+        """Позиция без записи, принятая сверкой, — помнит кита (выход с ним) и
+        без тейка."""
+        tr = self.leader([])
+        tr.sync()
+        ok = tr.adopt({"instId": "BTC-USDT-SWAP", "pos": "1", "avgPx": "100000", "markPx": "100000"}, {"ordId": "1"},
+                      {"wallet": "0xb", "coin": "BTC", "signal_ts": self.now})
+        self.assertTrue(ok)
+        op = tr.st["opens"][0]
+        self.assertEqual((op["wallet"], op["tp"], op["tp_s"]), ("0xb", 0.0, ""))
+        self.assertEqual([o for o in self.ex.orders if o["ordType"] == "limit"], [])
+        self.assertTrue(any("принята, выход — вместе с китом" in e for e in tr.st["events"]))
+
+    def test_whale_already_closed_no_entry(self) -> None:
+        make_db(self.db, self.whales())
+        close_fill(self.db, 80, "0xb", "BTC", 3, self.now - MIN // 2, 5.0)
+        self.history("0xb", 9, 10)
+        okx = lv.Okx("K", "S", "P", False, self.ex)
+        tr = lv.Trader(okx, lv.Signals(self.db), self.dir, clock=lambda: self.now, log=self.logs.append)
+        self.on()
+        tr.step()
+        self.assertEqual(self.market_orders(), [])
+        self.assertEqual(self.state()["last_skip"]["code"], "whale_out")
+
+    def test_db_error_on_exit_check_keeps_position(self) -> None:
+        tr = self.leader(self.whales())
+        tr.step()
+        with mock.patch.object(tr.sig, "whale_closed", side_effect=sqlite3.OperationalError("занята")):
+            self.now += MIN
+            tr.last_sync = 0
+            tr.step()
+        self.assertNotIn("exit", self.state()["open"])
 
 
 class EeaTest(Base):

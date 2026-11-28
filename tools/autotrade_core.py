@@ -16,6 +16,7 @@ import sqlite3
 import urllib.parse
 import urllib.request
 from collections import deque
+from collections.abc import Iterable
 from typing import Any
 
 OKX_API = "https://www.okx.com"
@@ -58,10 +59,10 @@ def okx_candidate(coin: str) -> tuple[str, float]:
     return (OKX_ALIASES.get(base, base) if ":" in coin else base), 1.0
 
 
-# Стоп — 1 % от входа КИТА (стратегия владельца 28.11.2026, вечер: «1 кит,
-# сильная сторона»; бэктест со стопом 0,5 % и тейком 1 % — −48,68 $, стопы
-# 57 % сделок, комиссии 41 $ — владелец: стоп 1 %, тейк 2 %).
-STOP_PCT = 0.01
+# Своего стопа нет (правило владельца 28.11.2026, ночь — копирование лучших
+# китов: выходим только вместе с китом). 0 — стопа нет; было 1 % от входа кита
+# (стратегия «1 кит, сильная сторона»).
+STOP_PCT = 0.0
 
 
 # MA30 на 3-минутном графике в момент входа (правило владельца 28.11.2026,
@@ -125,9 +126,56 @@ def fixed_stop(px: float, side: int, pct: float | None = None) -> float:
     """Стоп входа: pct (по умолчанию STOP_PCT — на момент вызова) от цены
     входа px (лонг — ниже, шорт — выше); цена — мусор — 0 (вызывающий такое
     не открывает)."""
-    if not math.isfinite(px) or px <= 0:
-        return 0.0
-    return px * (1 - side * (STOP_PCT if pct is None else pct))
+    pct = STOP_PCT if pct is None else pct
+    if not math.isfinite(px) or px <= 0 or pct <= 0:
+        return 0.0   # стопа нет (STOP_PCT 0) или цена — мусор
+    return px * (1 - side * pct)
+
+
+# Лучшие киты (правило владельца 28.11.2026, ночь: «отобрать всех лучших и
+# заходить с ними, выходить с ними, тейкаться с ними»): по ИХ собственным
+# закрытым сделкам за LEADER_DAYS до начала текущих суток (UTC) — только
+# прошлое, без взгляда в будущее; список — раз в сутки. Сделка кита — его
+# закрытия одной бумаги подряд (между ними меньше LEADER_GAP_MS: крупную
+# позицию закрывают кусками), итог — сумма closed_pnl; ликвидация — тоже
+# сделка (в минус). Лучший — от LEADER_MIN_TRADES сделок, винрейт от
+# LEADER_WINRATE и итог в плюсе.
+LEADER_DAYS = 30
+LEADER_MIN_TRADES = 10
+LEADER_WINRATE = 0.9
+LEADER_GAP_MS = 10 * 60_000
+
+
+def wallet_results(rows: Iterable[Any]) -> dict[str, list[float]]:
+    """Закрытия (кошелёк, бумага, время, closed_pnl в нано-$), по кошельку,
+    бумаге и времени → {кошелёк: [сделок, плюсовых, итог $]}."""
+    out: dict[str, list[float]] = {}
+    cur: tuple[str, str] | None = None
+    last_ts, pnl = 0, 0
+
+    def done() -> None:
+        if cur is not None:
+            r = out.setdefault(cur[0], [0, 0, 0.0])
+            r[0] += 1
+            r[1] += pnl > 0
+            r[2] += pnl / NANOS
+
+    for wallet, coin, ts, nanos in rows:
+        key = (str(wallet), str(coin))
+        if key != cur or int(ts) - last_ts >= LEADER_GAP_MS:
+            done()
+            cur, pnl = key, 0
+        pnl += int(nanos or 0)
+        last_ts = int(ts)
+    done()
+    return out
+
+
+def pick_leaders(res: dict[str, list[float]]) -> dict[str, list[float]]:
+    """Лучшие из итогов wallet_results: от LEADER_MIN_TRADES сделок, винрейт
+    от LEADER_WINRATE, итог в плюсе."""
+    return {w: r for w, r in res.items()
+            if r[0] >= LEADER_MIN_TRADES and r[1] / r[0] >= LEADER_WINRATE and r[2] > 0}
 
 
 def safe_name(name: str) -> str:

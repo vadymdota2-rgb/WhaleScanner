@@ -3,7 +3,21 @@
 """Бэктест-повтор по актуальным правилам живого бота: история сделок китов из
 базы бота (только чтение) прогоняется через ТОТ ЖЕ код сигналов, что у
 службы торговли (autotrade_live.Signals), и через те же правила входа и
-выхода (стратегия владельца 28.11.2026, вечер — «1 кит, сильная сторона»):
+выхода.
+
+Копирование лучших китов (правило владельца 28.11.2026, ночь; lv.LEADERS_ONLY,
+lv.FILTERS = False, lv.WHALE_EXIT):
+- лучшие киты — на каждые сутки (UTC) по их закрытым сделкам за 30 дней ДО
+  начала суток (без взгляда в будущее, как живой бот): от 10 сделок, винрейт
+  от 90 %, итог в плюсе;
+- лучший кит открылся на 1000 $+ за 10 минут — вход на открытии следующей
+  свечи по рынку (± проскальзывание), без фильтров; кит уже закрылся — нет;
+- выход — на открытии свечи после первого закрытия позиции китом
+  (закрытие, разворот, ликвидация; + задержка опроса); своего тейка и стопа
+  нет (lv.TP = 0, core.STOP_PCT = 0).
+
+Прежние правила (lv.FILTERS — стратегия 28.11.2026, вечер, «1 кит, сильная
+сторона»):
 
 - сигнал — один кит (от 1000 $ за 10 минут), его вход — средняя цена его
   сделок за эти 10 минут; сильная сторона — объём китов по бумаге за 2 часа:
@@ -301,17 +315,22 @@ class Replay:
         self.wseq = 0
         self.skips: defaultdict[str, int] = defaultdict(int)
         self.rating = core.Rating()   # наш винрейт с китами — по закрытым сделкам повтора
+        self.leaders: dict[str, list[float]] = {}   # лучшие киты на текущие сутки (как живой бот)
+        self.leaders_day = -1
+        self.leader_days: list[list[int]] = []      # [начало суток, сколько лучших] — для отчёта
         self.priority: set[str] = set()   # приоритетные киты (наш винрейт от 75 %)
 
     # правила входа — как Trader.try_enter, без биржи
     def decide(self, s: dict[str, Any], now: int) -> str:
         self.settle(now)
+        if lv.LEADERS_ONLY and s.get("wallet") not in self.leaders_at(now):
+            return "not_leader"
         if now < self.pause_until:
             return "loss_pause"
         self.busy = [b for b in self.busy if b[0] > now]
         if len(self.busy) >= lv.MAX_OPEN:
             return "own_open"
-        if now - self.entered.get(s["coin"], -10**15) < lv.COIN_PAUSE_MS:
+        if lv.FILTERS and now - self.entered.get(s["coin"], -10**15) < lv.COIN_PAUSE_MS:
             return "coin_pause"
         # Бумаги нет на OKX — сразу (живой бот проверяет это позже, итог тот же,
         # а повтор не тратит запрос к базе на каждый такой сигнал).
@@ -324,8 +343,11 @@ class Replay:
             return "own_same"
         usd, against, _count = self.sig.balance(s["coin"], s["side"], now)
         prio = s.get("wallet") in self.priority   # приоритетный кит (наш винрейт от 75 %) — и со слабой стороны
-        if against >= usd and not prio:
+        if lv.FILTERS and against >= usd and not prio:
             return "bigger_against"   # кит не на сильной стороне (объём китов за 2 часа)
+        if lv.WHALE_EXIT and s.get("wallet") and 0 < self.sig.whale_closed(s["wallet"], s["coin"], s["side"], s["ts"]) \
+                <= now - self.a.delay * 1000:
+            return "whale_out"   # кит уже закрыл эту позицию (живой бот узнал бы об этом к решению)
         c = self.px.candle(inst, now)   # now — открытие свечи после сигнала: без взгляда назад
         if c is None:
             return "no_price"
@@ -340,7 +362,11 @@ class Replay:
         ref = s["ref_px"] / scale
         bound = ref * (1 + side * lv.CHASE)
         gap = side * (o / ref - 1)
-        if -lv.PX_EPS <= gap <= lv.CHASE + lv.PX_EPS:
+        if not lv.FILTERS:
+            # Без фильтров — по рынку на открытии (IOC не дальше MAX_SLIP).
+            bound = o * (1 + side * lv.MAX_SLIP)
+            last, entry, touch = o, o * (1 + side * slip), False
+        elif -lv.PX_EPS <= gap <= lv.CHASE + lv.PX_EPS:
             last, entry, touch = o, o * (1 + side * slip), False
         elif gap < 0:
             # Открылась хуже входа кита (он в минусе); внутри свечи цена дошла
@@ -358,7 +384,7 @@ class Replay:
         # MA30 3м — главное условие (как живой бот): MA30 пробита — лонг при
         # цене выше, шорт — ниже; MA нет или цена на ней — не входим.
         # И MA30 15м — в ту же сторону (тренд).
-        for bar_ms in (core.MA_BAR_MS, core.MA2_BAR_MS):
+        for bar_ms in (core.MA_BAR_MS, core.MA2_BAR_MS) if lv.FILTERS else ():
             ma = core.ma_ok(self.ma30(inst, now, last, bar_ms), last, side)
             if ma is False or (ma is None and lv.MA_REQUIRED):
                 return "ma30"
@@ -371,7 +397,7 @@ class Replay:
         if tick is None:
             return "bad_params"
         tp_try = lv.round_step(last * (1 + side * lv.TP), tick, ROUND_CEILING if side > 0 else ROUND_FLOOR)
-        if tp_try <= 0 or not lv.TP * 0.999 <= side * (float(tp_try) / last - 1) <= lv.TP + lv.TP_SLACK:
+        if lv.TP > 0 and (tp_try <= 0 or not lv.TP * 0.999 <= side * (float(tp_try) / last - 1) <= lv.TP + lv.TP_SLACK):
             return "tick"
         self.open_trade(s, inst, ins, sz, entry, core.fixed_stop(ref, side), now, side, touch)
         return ""
@@ -389,12 +415,21 @@ class Replay:
         qty = float(sz) * coin_per_contract(ins, entry)      # монет в позиции
         avg_px = entry
         fees = qty * entry * a.fee_taker / 100
-        tp = float(lv.round_step(avg_px * (1 + side * lv.TP), tick, rnd))
+        tp = float(lv.round_step(avg_px * (1 + side * lv.TP), tick, rnd)) if lv.TP > 0 else 0.0
         mae = 0.0
         why, t_out, px_out = "открыта", self.px.now_ms, avg_px
+        # Кит закрыл позицию — выход на открытии свечи после этого (+ задержка
+        # опроса), как живой бот на сверке.
+        gone = self.sig.whale_closed(s["wallet"], s["coin"], side, s["ts"]) if lv.WHALE_EXIT and s.get("wallet") else 0
+        exit_at = -(-(gone + a.delay * 1000) // BAR_MS) * BAR_MS if gone else 10**18
         for tf, o, h, lo, cl in self.px.candles(inst, start, self.px.now_ms):
             t = int(tf)
             end = t + BAR_MS
+            if t >= exit_at:
+                why, t_out, px_out = "кит вышел", t, o * (1 - side * slip)
+                mae = max(mae, qty * side * (avg_px - px_out))
+                fees += qty * px_out * a.fee_taker / 100
+                break
             if touch and t == start:
                 # Вошли внутри этой свечи: что было до входа, а что после —
                 # неизвестно; хуже для нас — стоп, если свеча до него дошла.
@@ -419,7 +454,7 @@ class Replay:
                 break
             mae = max(mae, qty * side * (avg_px - worst))
             best = h if side > 0 else lo
-            if side * (best - tp) >= 0:
+            if tp > 0 and side * (best - tp) >= 0:
                 why, t_out, px_out = "тейк", t, tp
                 fees += qty * tp * a.fee_maker / 100
                 break
@@ -470,6 +505,17 @@ class Replay:
             w["why"] = why
             self.wseq += 1
             heapq.heappush(self.wheap, (tt + BAR_MS, self.wseq, key, v))
+
+    def leaders_at(self, now: int) -> dict[str, list[float]]:
+        """Лучшие киты на сутки момента now — по их закрытым сделкам за
+        core.LEADER_DAYS до начала суток (как живой бот, без будущего)."""
+        day = now // core.DAY_MS
+        if day != self.leaders_day:
+            start = day * core.DAY_MS
+            self.leaders = core.pick_leaders(self.sig.leader_results(start - core.LEADER_DAYS * core.DAY_MS, start))
+            self.leaders_day = day
+            self.leader_days.append([start, len(self.leaders)])
+        return self.leaders
 
     def ma30(self, inst: str, now: int, last: float, bar_ms: int = core.MA_BAR_MS) -> float:
         """MA30 графика bar_ms (3 или 15 минут) на момент now — как у живого
@@ -641,6 +687,11 @@ def summary(a: argparse.Namespace, rp: Replay, since: int, now: int) -> dict[str
         "by_coin": group(lambda t: t.coin),
         "by_session": group(lambda t: "open" if us_open(t.entry_t) else "closed"),
         "by_exit": group(lambda t: t.why),
+        # Наш итог по каждому киту сигнала — кто нам нужен (копирование лучших).
+        "by_wallet": group(lambda t: t.wallets[0] if t.wallets else "")[:50],
+        "leaders": {"days": rp.leader_days, "last": [
+            {"wallet": w, "trades": int(r[0]), "wins": int(r[1]), "pnl": round(r[2], 2)}
+            for w, r in sorted(rp.leaders.items(), key=lambda kv: (-kv[1][1] / kv[1][0], -kv[1][2]))[:30]]},
         "skips": dict(sorted(rp.skips.items(), key=lambda kv: -kv[1])),
         "per_day": round(len(trades) / max(1.0, (now - since) / core.DAY_MS), 2),
         "trades": [row(t) for t in sorted(trades, key=lambda x: x.entry_t)[-100:]],
@@ -709,9 +760,15 @@ def run(a: argparse.Namespace, fetch: Fetch | None = None, now_ms: int | None = 
     text = "\n".join([
         "Бэктест-повтор по актуальным правилам живого бота",
         f"Период: {fmt(since)} — {fmt(now)}; капитал {a.deposit:.2f} $ → {rp.equity:.2f} $ (закрытые сделки); "
-        f"маржа {lv.MARGIN_FRAC * 100:g} % × {lv.LEVERAGE}×, тейк +{lv.TP * 100:g} % от входа, "
-        f"стоп {core.STOP_PCT * 100:g} % от входа кита, вход по рынку {lv.chase_rule()}, "
-        "один кит сильной стороны, в его сторону; MA30 3м.",
+        f"маржа {lv.MARGIN_FRAC * 100:g} % × {lv.LEVERAGE}×, "
+        + ("копирование лучших китов (за 30 дней до суток: от "
+           f"{core.LEADER_MIN_TRADES} сделок, винрейт от {core.LEADER_WINRATE * 100:g} %): вход по рынку "
+           f"{lv.chase_rule()}, выход — вместе с китом"
+           + (f"; лучших в сутки — от {min(d[1] for d in rp.leader_days)} до {max(d[1] for d in rp.leader_days)}"
+              if rp.leader_days else "")
+           if lv.LEADERS_ONLY and not lv.FILTERS else
+           f"тейк +{lv.TP * 100:g} % от входа, стоп {core.STOP_PCT * 100:g} % от входа кита, вход по рынку "
+           f"{lv.chase_rule()}, один кит сильной стороны, в его сторону; MA30 3м и 15м.") + "",
         "Весь период: " + line(s["full"]) + f"; комиссии {s['full']['fees']:.2f} $ "
         f"(до них {s['full']['net'] + s['full']['fees']:+.2f} $); половины периода: "
         f"{s['halves'][0]:+.2f} / {s['halves'][1]:+.2f} $",

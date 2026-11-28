@@ -95,7 +95,10 @@ def step_price(base: float, moves: list[tuple[int, float]]):
 class ReplayTest(unittest.TestCase):
 
     def setUp(self) -> None:
-        for name, value in (("CHASE", 0.0), ("MAX_OPEN", 3), ("TP", 0.015), ("MA_REQUIRED", False)):
+        # Сценарии — по правилам «1 кит, сильная сторона» (FILTERS); копирование
+        # лучших китов — LeadersReplayTest.
+        for name, value in (("CHASE", 0.0), ("MAX_OPEN", 3), ("TP", 0.015), ("MA_REQUIRED", False),
+                            ("FILTERS", True), ("LEADERS_ONLY", False), ("WHALE_EXIT", False)):
             patcher = mock.patch.object(rp.lv, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -629,6 +632,82 @@ class ReplayTest(unittest.TestCase):
         rep = rp.lv.Signals(self.db).feed([(r[0], r[1], r[2], r[3], r[4], r[5], float(r[6])) for r in rows])
         self.assertEqual([(s["coin"], s["side"], s["whales"]) for s in live][-1:],
                          [(s["coin"], s["side"], s["whales"]) for s in rep][-1:])
+
+
+class LeadersReplayTest(unittest.TestCase):
+    """Копирование лучших китов в бэктесте (как живой бот): лучшие — на
+    сутки по их закрытым сделкам за 30 дней ДО начала суток; вход по рынку на
+    открытии свечи после сигнала, без фильтров; выход — на открытии свечи
+    после закрытия кита; своего тейка и стопа нет."""
+
+    args, go, whales = ReplayTest.args, ReplayTest.go, ReplayTest.whales
+
+    def setUp(self) -> None:
+        ReplayTest.setUp(self)  # type: ignore[arg-type]
+        for obj, name, value in ((rp.lv, "LEADERS_ONLY", True), (rp.lv, "FILTERS", False), (rp.lv, "WHALE_EXIT", True),
+                                 (rp.lv, "TP", 0.0), (rp.core, "STOP_PCT", 0.0)):
+            patcher = mock.patch.object(obj, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.day = T // DAY * DAY
+
+    def history(self, wallet: str = "0xb", start: int | None = None, wins: int = 9, n: int = 10) -> list[tuple]:
+        start = self.day if start is None else start
+        return [cls(500 + i, wallet, "ETH", 1, start - (i + 1) * 60 * MIN, 50.0 if i < wins else -10.0) for i in range(n)]
+
+    def test_enter_and_exit_with_leader(self) -> None:
+        """0xb — лучший (9 из 10), 0xa — нет. Цена при входе на 3 % выше входа
+        кита и MA30 против — всё равно входим; кит закрыл через 30 минут —
+        выходим на открытии следующей свечи (101 000)."""
+        rows = [opn(90, "0xs", "BTC", -1, T - 30 * MIN, 900_000, 100_000),      # сильная сторона — шорты
+                *self.whales(), *self.history(), cls(900, "0xb", "BTC", 1, T + 30 * MIN, 500.0)]
+
+        def price(c: str, ts: int) -> float:
+            if ts < T:
+                return 110_000.0                                # MA30 выше цены — фильтр бы не пустил
+            return 101_000.0 if ts >= T + 20 * MIN else 103_000.0
+
+        r = self.go(rows, price, slippage=0.05)
+        [tr] = r["trades"]
+        exit_at = -(-(T + 30 * MIN + 5_000) // rp.BAR_MS) * rp.BAR_MS
+        self.assertEqual((tr.wallets, tr.why, tr.exit_t, tr.tp), (("0xb",), "кит вышел", exit_at, 0.0))
+        self.assertAlmostEqual(tr.entry_px, 103_000 * 1.0005, msg="по рынку — с проскальзыванием")
+        self.assertAlmostEqual(tr.exit_px, 101_000 * 0.9995)
+        s = r["summary"]
+        self.assertEqual(s["leaders"]["days"], [[self.day, 1]])
+        self.assertEqual(s["leaders"]["last"], [{"wallet": "0xb", "trades": 10, "wins": 9, "pnl": 440.0}])
+        self.assertEqual([(w["key"], w["trades"]) for w in s["by_wallet"]], [("0xb", 1)])
+        self.assertIn("копирование лучших китов", r["text"])
+
+    def test_no_look_ahead_in_selection(self) -> None:
+        """Сделки кита — в сутки сигнала и позже (будущее) или старше 30 дней —
+        в отбор не идут: входа нет."""
+        today = self.history(start=T)
+        self.assertTrue(any(r[4] >= self.day for r in today) and any(r[4] < self.day for r in today))
+        for hist in (self.history(start=self.day + DAY), self.history(start=self.day - 30 * DAY), today):
+            r = self.go([*self.whales(), *hist], step_price(100_000, []))
+            self.assertEqual(r["trades"], [])
+            self.assertEqual(r["summary"]["leaders"]["days"][0][1], 0)
+            os.remove(self.db)
+            self.cache += "x"
+
+    def test_not_leader_no_entry(self) -> None:
+        r = self.go([*self.whales(), *self.history(wallet="0xz")], step_price(100_000, []))
+        self.assertEqual(r["trades"], [])
+        self.assertGreater(r["skips"]["not_leader"], 0)
+
+    def test_whale_already_out_no_entry(self) -> None:
+        rows = [*self.whales(), *self.history(), cls(900, "0xb", "BTC", 1, T + 1_000, 5.0)]
+        r = self.go(rows, step_price(100_000, []))
+        self.assertEqual(r["trades"], [])
+        self.assertGreater(r["skips"]["whale_out"], 0)
+
+    def test_open_until_whale_closes(self) -> None:
+        """Кит не закрылся — позиция открыта до конца данных (тейка и стопа
+        нет): провал на 20 % её не закрывает."""
+        r = self.go([*self.whales(), *self.history()], step_price(100_000, [(T + 60 * MIN, -0.2)]))
+        [tr] = r["trades"]
+        self.assertEqual(tr.why, "открыта")
 
 
 if __name__ == "__main__":
