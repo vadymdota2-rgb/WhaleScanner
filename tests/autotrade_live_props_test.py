@@ -29,6 +29,7 @@ import re
 import sys
 import unittest
 from decimal import ROUND_CEILING, ROUND_DOWN, ROUND_FLOOR, Decimal
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -49,6 +50,11 @@ def rnd_garbage(r: random.Random):
 
 class PropsTest(Base):
     def test_entry_size_and_tp_properties(self) -> None:
+        # Полоса входа — как в коде: от входа кита до +0,5 % (с CHASE = 0 из
+        # Base полоса — одна точка, входов почти не было бы).
+        patcher = mock.patch.object(lv, "CHASE", 0.005)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         r = random.Random(20261121)
         entered = shared = 0
         for case in range(PROPS):
@@ -74,7 +80,7 @@ class PropsTest(Base):
                 self.ex.pos = [{"instId": "ETH-USD_UM_XPERP-310815" if manual == "other" else inst,
                                 "instType": "FUTURES", "pos": "1", "posSide": "net", "avgPx": str(price)}]
             on = r.random() < 0.85
-            age = r.choice([1, 5, 14, 16, 60])
+            age = r.choice([1, 3, 5, 9, 11, 60])   # свеж — до 10 минут (FRESH_MS)
             paused = r.random() < 0.15
             if os.path.exists(self.db):
                 os.remove(self.db)
@@ -94,8 +100,10 @@ class PropsTest(Base):
             qty = notional / (ct_val if ct_usd else ct_val * Decimal(repr(price)))
             want_sz = (qty / lot).to_integral_value(rounding=ROUND_DOWN) * lot
             hl = price
-            should = (on and manual != "same" and age <= 15 and not paused
-                      and self.ex.eq > 0 and abs(hl / ref - 1) <= lv.MATCH_TOL and side * (hl / ref - 1) <= lv.CHASE + lv.PX_EPS
+            # Полоса входа: не хуже входа кита (он не в минусе) и не дальше CHASE.
+            should = (on and manual != "same" and age * MIN <= lv.FRESH_MS and not paused
+                      and self.ex.eq > 0 and abs(hl / ref - 1) <= lv.MATCH_TOL
+                      and -lv.PX_EPS <= side * (hl / ref - 1) <= lv.CHASE + lv.PX_EPS
                       and want_sz >= min_sz)
             # Граница ордера — средняя китов ± CHASE (с допуском PX_EPS на погрешность
             # дроби) на шаге внутрь (ноль — не входим);

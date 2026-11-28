@@ -111,10 +111,13 @@ class GarbageTradeTest(Base):
 
     def test_bad_fill_data_uses_ticker_and_ordered_size(self) -> None:
         """Цена исполнения — мусор: позиция по цене рынка на момент ордера
-        (99 900), а не по границе ордера (цена китов 100 000); объём — не
-        больше заказанного."""
+        (100 200), а не по границе ордера (вход кита + 0,5 % — 100 500); объём —
+        не больше заказанного."""
+        patcher = mock.patch.object(lv, "CHASE", 0.005)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         tr = self.trader(self.whales())
-        self.ex.last["BTC-USDT-SWAP"] = 99_900.0
+        self.ex.last["BTC-USDT-SWAP"] = 100_200.0
         self.on()
         real = self.ex.__call__
 
@@ -127,7 +130,7 @@ class GarbageTradeTest(Base):
         tr.okx._t = spoil
         tr.step()
         op = self.state()["open"]
-        self.assertEqual((op["px"], op["size"], op["tp"]), (99_900.0, 10.01, 101_398.5))
+        self.assertEqual((op["px"], op["size"], op["tp"]), (100_200.0, 9.98, 101_703.0))
 
     def test_absurd_fill_price_never_puts_tp_into_market(self) -> None:
         """Шорт, биржа вернула цену исполнения 10^20: тейк (покупка) встал бы

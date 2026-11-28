@@ -93,10 +93,9 @@ def step_price(base: float, moves: list[tuple[int, float]]):
 
 
 class ReplayTest(unittest.TestCase):
-    AGAINST = False   # сценарии по направлению китов; против китов — test_against_whales
 
     def setUp(self) -> None:
-        for name, value in (("AGAINST", self.AGAINST), ("CHASE", 0.0), ("MAX_OPEN", 3)):
+        for name, value in (("CHASE", 0.0), ("MAX_OPEN", 3), ("TP", 0.015)):
             patcher = mock.patch.object(rp.lv, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -174,27 +173,27 @@ class ReplayTest(unittest.TestCase):
                 return after(t)
             return f
 
-        r = self.go(self.whales(), hist(lambda t: 96_000.0 if t >= T + 20 * MIN else 100_000.0))
+        r = self.go(self.whales(), hist(lambda t: 96_000.0 if t >= T + 21 * MIN else 100_000.0))
         [t] = r["trades"]
         self.assertEqual(t.why, "стоп")
         self.assertAlmostEqual(t.exit_px, 96_000, delta=1, msg="свеча открылась за стопом — по её открытию")
         os.remove(self.db)
         self.cache += "2"
-        r = self.go(self.whales(), hist(lambda t: 101_600.0 if t >= T + 90 * MIN else 98_600.0 if t >= T + 20 * MIN else 100_000.0))
+        r = self.go(self.whales(), hist(lambda t: 101_600.0 if t >= T + 90 * MIN else 98_600.0 if t >= T + 21 * MIN else 100_000.0))
         self.assertEqual([t.why for t in r["trades"]], ["тейк"], "98 600 — выше стопа")
         os.remove(self.db)
         self.cache += "3"
-        r = self.go(self.whales(), hist(lambda t: 96_000.0 if T + 21 * MIN <= t < T + 25 * MIN else 100_000.0))
+        r = self.go(self.whales(), hist(lambda t: 96_000.0 if T + 22 * MIN <= t < T + 24 * MIN else 100_000.0))
         [t] = r["trades"]
         self.assertEqual(t.why, "стоп")
         self.assertAlmostEqual(t.exit_px, 98_500, delta=1, msg="по цене стопа")
         os.remove(self.db)
         self.cache += "4"
-        r = self.go(self.whales(), step_price(100_000, [(T + 20 * MIN, -0.014)]))   # история ровно 100 000
+        r = self.go(self.whales(), step_price(100_000, [(T + 21 * MIN, -0.014)]))   # история ровно 100 000
         self.assertEqual([t.why for t in r["trades"]], ["открыта"], "−1,4 % — держим")
         os.remove(self.db)
         self.cache += "5"
-        r = self.go(self.whales(), step_price(100_000, [(T + 20 * MIN, -0.016)]))
+        r = self.go(self.whales(), step_price(100_000, [(T + 21 * MIN, -0.016)]))
         [t] = r["trades"]
         self.assertEqual(t.why, "стоп", "стоп 1,5 % от входа")
         self.assertAlmostEqual(t.exit_px, 98_400, delta=1, msg="свеча открылась за стопом")
@@ -247,7 +246,7 @@ class ReplayTest(unittest.TestCase):
         os.remove(self.db)
         self.cache += "2"
         r = self.go(self.whales(), step_price(99_900, [(T + 60 * MIN, 0.016)]))
-        self.assertEqual(len(r["trades"]), 1)
+        self.assertEqual((r["trades"], r["skips"].get("whale_loss")), ([], 1), "хуже входа кита (он в минусе) — нет")
         os.remove(self.db)
         self.cache += "3"
         r = self.go(self.whales(), step_price(100_001, [(T + 60 * MIN, 0.016)]))
@@ -262,93 +261,47 @@ class ReplayTest(unittest.TestCase):
         def f(c: str, t: int) -> float:
             if t < T:
                 return 90_000.0 if T - 16 * H <= t < T - 12 * H else 130_000.0 if T - 24 * H <= t < T - 20 * H else 100_000.0
-            return 96_950.0 if T + 20 * MIN <= t < T + 25 * MIN else 100_000.0
+            return 96_950.0 if T + 21 * MIN <= t < T + 24 * MIN else 100_000.0
 
         [t] = self.go(self.whales(), f)["trades"]
         self.assertEqual(t.why, "стоп")
         self.assertAlmostEqual(t.exit_px, 96_950, delta=1, msg="свеча открылась за стопом 98 500")
         bars = {c["params"].get("bar") for c in self.market.calls if c.get("okx") == "/api/v5/market/history-candles"}
-        self.assertEqual(bars, {"5m"}, "только 5-минутные свечи — 4ч не запрашиваются")
+        self.assertEqual(bars, {"3m"}, "только 3-минутные свечи (как MA30) — 4ч не запрашиваются")
 
-    def test_ma30_15m(self) -> None:
-        """MA30 15-минутного графика (29 закрытых свечей + идущая по цене).
-        1) 2,5 ч до сигнала — 101 000, раньше — 99 000: MA ≈ 99 700 ниже цены —
-           лонг входит (MA по 5-минуткам была бы 101 000 — не вошёл бы);
-        2) 8 ч — 100 500: MA выше цены — пропуск ma30; провал до 60 000 внутри
-           идущей 5-минутки (её закрытие — будущее) не в счёт;
-        3) 99 000, а последняя закрытая 5-минутка — 120 000: MA ≈ 99 900 — лонг
-           входит (идущая свеча — по цене 100 000, а не по прошлому закрытию)."""
-        H = 60 * MIN
+    def test_ma30_3m(self) -> None:
+        """MA30 3-минутного графика (29 закрытых свечей + идущая по цене, как
+        живой бот): последние полтора часа — 101 000, сейчас 100 000 — MA выше
+        цены — лонг не входит; история 99 000 — входит."""
+        for hist, want in ((101_000.0, []), (99_000.0, ["тейк"])):
+            def price(c: str, ts: int, hist: float = hist) -> float:
+                if ts < T:
+                    return hist
+                return 102_000.0 if ts >= T + 60 * MIN else 100_000.0
 
-        def price(recent):
-            def f(c: str, t: int) -> float:
-                if t >= T:
-                    if T + 1000 <= t < T + 5 * MIN:
-                        return 60_000.0 if recent is None else 100_000.0
-                    return 102_000.0 if t >= T + 60 * MIN else 100_000.0
-                if T - 24 * H <= t < T - 20 * H:
-                    return 97_000.0
-                if T - 16 * H <= t < T - 12 * H:
-                    return 108_000.0
-                if t >= T - 8 * H:
-                    return recent(t) if recent else 100_500.0
-                return 100_000.0
-            return f
-
-        r = self.go(self.whales(), price(lambda t: 101_000.0 if t >= T - 150 * MIN else 99_000.0))
-        self.assertEqual([t.why for t in r["trades"]], ["тейк"])
-        os.remove(self.db)
-        self.cache += "2"
-        r = self.go(self.whales(), price(None))
-        self.assertEqual(r["trades"], [])
-        self.assertEqual(r["skips"].get("ma30"), 1)
-        os.remove(self.db)
-        self.cache += "3"
-        r = self.go(self.whales(), price(lambda t: 120_000.0 if t >= T - 5 * MIN else 99_000.0))
-        self.assertEqual([t.why for t in r["trades"]], ["тейк"])
-
-    def test_rating_priority_whale_alone(self) -> None:
-        """Рейтинг — по сделкам повтора: 5 сделок BTC с китами 0xa и 0xb (каждые
-        4 ч) — все по тейку; потом 0xa один — приоритетный (5 из 5): входим с
-        ним одним, хоть MA30 и против (MA ему не помеха). До пятой сделки
-        одиночный 0xa — не сигнал."""
-        H = 60 * MIN
-        entries = [T + i * 4 * H for i in range(5)]
-
-        def price(c: str, t: int) -> float:
-            if T - 28 * H <= t < T - 24 * H:
-                return 96_000.0                       # прошлое — не важно (уровней нет)
-            if T - 24 * H <= t < T - 20 * H:
-                return 110_000.0
-            for e in entries:
-                if e <= t < e + 10 * MIN:
-                    return 100_000.0                  # вход
-                if e + 10 * MIN <= t < e + 30 * MIN:
-                    return 101_600.0                  # тейк +1,5 %
-            if T + 16 * H + 30 * MIN <= t < T + 20 * H:
-                return 120_000.0                      # перед одиночным: MA30 ≈ 109 000 — выше цены, против лонга
-            if T + 20 * H <= t < T + 20 * H + 10 * MIN:
-                return 100_000.0                      # приоритетный один
-            if T + 20 * H + 10 * MIN <= t < T + 20 * H + 30 * MIN:
-                return 101_600.0                      # тейк +1,5 %
-            return 99_000.0                           # MA30 ниже цены входа
-
-        rows: list[tuple] = []
-        for i, e in enumerate(entries):
-            rows += [opn(10 * i + 1, "0xa", "BTC", 1, e - MIN, 50_000, 100_000), opn(10 * i + 2, "0xb", "BTC", 1, e, 50_000, 100_000)]
-        early = opn(90, "0xa", "BTC", 1, T + 15 * H + 30 * MIN, 50_000, 100_000)   # одиночный после паузы, до пятой — не сигнал
-        rows += [early, opn(99, "0xa", "BTC", 1, T + 20 * H, 50_000, 100_000)]
-        rows.sort(key=lambda r: r[4])
-        r = self.go(rows, price)
-        self.assertEqual([(t.why, (t.entry_t - T) // H) for t in r["trades"]],
-                         [("тейк", 0), ("тейк", 4), ("тейк", 8), ("тейк", 12), ("тейк", 16), ("тейк", 20)])
-        self.assertEqual(r["trades"][-1].wallets, ("0xa",))
+            r = self.go(self.whales(), price)
+            self.assertEqual([x.why for x in r["trades"]], want, hist)
+            if not want:
+                self.assertEqual(r["skips"].get("ma30"), 1)
+            os.remove(self.db)
+            self.cache += str(int(hist))
 
     def test_one_big_against_blocks_small_side(self) -> None:
-        big = [opn(100, "0xbig1", "BTC", -1, T - 40 * MIN, 7_000_000, 100_000)]   # один крупный — сигнала у него нет
-        r = self.go(big + self.whales(), step_price(100_000, [(T + 60 * MIN, 0.016)]))
+        """Сильная сторона — шорты: кошелёк набрал 9 000 $ за 2 часа сделками
+        по 900 $ раз в 11 минут (за любые 10 минут — меньше 1000 $, сигнала
+        у него нет); лонги-киты по 1500 $ (слабая сторона) — «bigger_against»."""
+        shorts = [opn(100 + i, "0xs", "BTC", -1, T - (110 - 11 * i) * MIN, 900, 100_000) for i in range(10)]
+        longs = [opn(1, "0xa", "BTC", 1, T - 2 * MIN, 1500, 100_000), opn(2, "0xb", "BTC", 1, T, 1500, 100_000)]
+        r = self.go(shorts + longs, step_price(100_000, [(T + 60 * MIN, 0.016)]))
         self.assertEqual(r["trades"], [])
         self.assertGreater(r["skips"]["bigger_against"], 0)
+
+    def test_strong_side_whale_enters_alone(self) -> None:
+        """Один крупный кит в шорт — сигнал (одного кита достаточно): вход в
+        шорт с ним; лонги-киты потом — пауза бумаги (уже вошли)."""
+        big = [opn(100, "0xbig1", "BTC", -1, T - 40 * MIN, 7_000_000, 100_000)]
+        r = self.go(big + self.whales(), step_price(100_000, [(T + 60 * MIN, -0.016)]))
+        self.assertEqual([(x.side, x.wallets) for x in r["trades"]], [(-1, ("0xbig1",))])
 
     def test_bigger_against_goes_with_big(self) -> None:
         big = [opn(100, "0xbig1", "BTC", -1, T - 40 * MIN, 7_000_000, 100_000),
@@ -367,7 +320,7 @@ class ReplayTest(unittest.TestCase):
                 *self.whales(coin="DOGE", px=0.2, t=T + 32 * MIN, base=30),
                 *self.whales(coin="NOPE", px=1, t=T + 15 * MIN, base=40)]
         r = self.go(rows, lambda c, t: self.PX[c])
-        self.assertEqual([t.coin for t in r["trades"]], ["BTC", "ETH", "SOL"], "позиций до трёх")
+        self.assertEqual(sorted(t.coin for t in r["trades"]), ["BTC", "ETH", "SOL"], "позиций до трёх")
         self.assertGreater(r["skips"]["own_open"], 0)
         self.assertGreater(r["skips"]["no_inst"], 0)
 
@@ -394,125 +347,22 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(len(r["trades"]), 1)
         self.assertEqual(r["skips"].get("own_same"), 1)
 
-    def test_against_whales(self) -> None:
-        """Против китов (как живой бот: lv.AGAINST, lv.CHASE = −0,01): киты в
-        лонг по 100 000 — шорт только от 101 000; цена −1,6 % — тейк шорта; кит
-        закрыл лонг в убытке — выхода нет; 100 500 — рано («chase»); MA30 — по
-        стороне сделки: цена выше MA30 — в шорт не входим («ma30»)."""
-        with mock.patch.object(rp.lv, "AGAINST", True), mock.patch.object(rp.lv, "CHASE", -0.01):
-            rows = [*self.whales(), cls(9, "0xa", "BTC", 1, T + 10 * MIN, -100.0)]
-            [tr] = self.go(rows, step_price(101_000, [(T + 60 * MIN, -0.016)]))["trades"]
-            self.assertEqual((tr.side, tr.why), (-1, "тейк"))
-            self.assertAlmostEqual(tr.entry_px, 101_000.0, places=6)
-            self.assertAlmostEqual(tr.tp, 99_485.0)
-            os.remove(self.db)
-            self.cache += "1"
-            r = self.go(self.whales(), step_price(100_500, [(T + 60 * MIN, -0.016)]))
-            self.assertEqual((r["trades"], r["skips"].get("chase")), ([], 1))
-            os.remove(self.db)
-            self.cache += "2"
-            r = self.go(self.whales(), lambda c, ts: 100_000.0 if ts < T else 101_000.0)
-            self.assertEqual((r["trades"], r["skips"].get("ma30")), ([], 1), "цена выше MA30 — в шорт не входим")
-            self.assertIn("вход по рынку на 1 % лучше средней цены китов (шорт — выше, лонг — ниже), против китов", r["text"])
-
-    def test_stall_exit_not_below_lock(self) -> None:
-        """Замедление (как живой бот): +1 % и 15 минут без нового максимума —
-        выход по рынку на открытии свечи (не хуже +0,8 %); максимум +1 %, потом
-        +0,5 % и стоит — не выходим (не меньше +0,8 %)."""
-        def stalled(c: str, ts: int) -> float:
-            return 100_000.0 if ts < T + 60 * MIN else 101_000.0 if ts < T + 120 * MIN else 102_000.0
-
-        [tr] = self.go(self.whales(), stalled)["trades"]
-        self.assertEqual(tr.why, "замедление")
-        self.assertAlmostEqual(tr.exit_px, 101_000, places=3)
-        self.assertEqual((tr.exit_t - T) // MIN, 80, "максимум виден в конце свечи (65 мин) + 15 минут")
-        os.remove(self.db)
-        self.cache += "1"
-
-        def dipped(c: str, ts: int) -> float:
-            return 100_000.0 if ts < T + 60 * MIN else 101_000.0 if ts < T + 65 * MIN else 100_500.0
-
-        [tr] = self.go(self.whales(), dipped)["trades"]
-        self.assertEqual(tr.why, "открыта")
-        os.remove(self.db)
-        self.cache += "2"
-
-        def back(c: str, ts: int) -> float:   # +1 %, потом +0,5 %, потом свеча задела +0,8 % — выход по границе
-            if ts < T + 60 * MIN:
-                return 100_000.0
-            if ts < T + 65 * MIN:
-                return 101_000.0
-            return 100_850.0 if T + 120 * MIN <= ts < T + 125 * MIN else 100_500.0
-
-        [tr] = self.go(self.whales(), back)["trades"]
-        self.assertEqual(tr.why, "замедление")
-        self.assertGreaterEqual(tr.exit_px, 100_800.0 - 1e-6)
-
-    def test_big_against_crowd_goes_with_big(self) -> None:
-        """Против китов: крупные шорты (от 2) против толпы лонгов — шорт с
-        крупными (без разворота); одна толпа лонгов — шорт против неё."""
-        with mock.patch.object(rp.lv, "AGAINST", True), mock.patch.object(rp.lv, "CHASE", -0.01):
-            # Крупные шорты по 100 000 пришли первыми: тогда они — толпа, но лонг
-            # против них — только от 99 000 (цена 100 000 — пропуск «chase»).
-            # Толпа лонгов (по 101 000) против крупных: шорт с крупными — от 101 000.
-            big = [opn(100, "0xbig1", "BTC", -1, T - 40 * MIN, 700_000, 100_000),
-                   opn(101, "0xbig2", "BTC", -1, T - 39 * MIN, 700_000, 100_000)]
-            crowd = [opn(1, "0xa", "BTC", 1, T - 2 * MIN, 5000, 101_000), opn(2, "0xb", "BTC", 1, T, 5000, 101_000)]
-
-            def price(c: str, ts: int) -> float:   # до T−45 мин — 103 000: MA30 выше цены, шорт разрешён
-                if ts < T - 45 * MIN:
-                    return 103_000.0
-                return 100_000.0 if ts < T - 5 * MIN else 101_000.0 if ts < T + 60 * MIN else 99_000.0
-
-            r = self.go(big + crowd, price)
-            self.assertEqual([(x.side, x.why) for x in r["trades"]], [(-1, "тейк")])
-            self.assertEqual(r["trades"][0].wallets, ("0xbig1", "0xbig2"), "с крупными, не против толпы лонгов")
-
-    def test_stop_from_decision_price(self) -> None:
-        """Стоп — 1,5 % от цены решения (99 000 → 97 515), как у живого бота,
-        а не от цены входа с проскальзыванием (99 049,5 → 97 563,76): провал
-        до 97 540 — не стоп, потом тейк."""
-        def price(c: str, ts: int) -> float:
-            if T + 17 * MIN <= ts < T + 20 * MIN:
-                return 97_540.0
-            return 100_600.0 if ts >= T + 60 * MIN else 99_000.0
-
-        r = self.go(self.whales(), price, slippage=0.05)
-        [t] = r["trades"]
-        self.assertAlmostEqual(t.entry_px, 99_049.5)
-        self.assertEqual(t.why, "тейк")
-
-    def test_stall_inside_candle(self) -> None:
-        """Замедление внутри свечи: максимум +0,9 %, потом 25 минут ниже +0,8 %,
-        свеча открылась ниже, но внутри дошла до +0,85 % — выход по +0,8 %
-        (100 800), а не стоп потом."""
-        def price(c: str, ts: int) -> float:
-            if ts < T + 10 * MIN:
-                return 100_000.0
-            if ts < T + 15 * MIN:
-                return 100_900.0
-            if T + 44 * MIN <= ts < T + 45 * MIN:
-                return 100_850.0
-            return 98_000.0 if ts >= T + 180 * MIN else 100_500.0
-
-        r = self.go(self.whales(), price)
-        [t] = r["trades"]
-        self.assertEqual((t.why, t.exit_px, t.exit_t), ("замедление", 100_800.0, T + 40 * MIN))
-
-    def test_big_rechecked_at_decision(self) -> None:
-        """«Крупные против толпы» — на момент решения: сигнал крупных шортов
-        против толпы лонгов, а к решению (через 6 минут) лонги вышли из окна —
-        это обычная толпа: против неё, лонг (без пересчёта был бы шорт)."""
-        with mock.patch.object(rp.lv, "AGAINST", True):
-            crowd = [opn(1, "0xa", "BTC", 1, T - 116 * MIN, 5000, 100_000), opn(2, "0xb", "BTC", 1, T - 115 * MIN, 5000, 100_000)]
-            big = [opn(100, "0xbig1", "BTC", -1, T - 2 * MIN, 700_000, 100_000),
-                   opn(101, "0xbig2", "BTC", -1, T, 700_000, 100_000)]
-
+    def test_stop_from_whale_entry(self) -> None:
+        """Стоп — от входа КИТА (100 000 → 98 500 при 1,5 % в сценариях), а не
+        от нашего входа (100 400 → 98 894): провал до 98 700 — не стоп, потом
+        тейк (+1,5 % от нашего входа — 101 906)."""
+        with mock.patch.object(rp.lv, "CHASE", 0.005):
             def price(c: str, ts: int) -> float:
-                return 99_000.0 if ts < T - 60 * MIN else 101_600.0 if ts >= T + 60 * MIN else 100_000.0
+                if ts < T:
+                    return 99_000.0
+                if T + 7 * MIN <= ts < T + 8 * MIN:
+                    return 98_700.0
+                return 102_000.0 if ts >= T + 60 * MIN else 100_400.0
 
-            r = self.go(crowd + big, price, delay=360)
-            self.assertEqual([(x.side, x.why) for x in r["trades"]], [(1, "тейк")])
+            r = self.go(self.whales(), price)
+        [t] = r["trades"]
+        self.assertEqual((t.entry_px, t.why), (100_400.0, "тейк"))
+        self.assertAlmostEqual(t.tp, 101_906.0)
 
     def test_two_stops_pause_two_hours(self) -> None:
         """Два стопа подряд — входов нет 2 часа (как живой бот): BTC и ETH по
@@ -541,74 +391,77 @@ class ReplayTest(unittest.TestCase):
         self.assertNotIn("chase", r["skips"])
 
     def test_market_entry_never_worse_than_chase_bound(self) -> None:
-        """По рынку, но не хуже границы (IOC живого бота), проскальзывание
-        0,05 %: 99 930 → исполнение 99 979,97 — в границе 100 000 — вход по
-        нему; открытие 100 100, а внутри свечи 99 900 — вход по границе
-        100 000; 99 980 → проверка по цене свечи проходит (стакана нет),
-        исполнение 100 029,99 — за границей, вход по границе 100 000."""
-        r = self.go(self.whales(), step_price(99_930, [(T + 60 * MIN, 0.016)]), slippage=0.05)
-        [t] = r["trades"]
-        self.assertAlmostEqual(t.entry_px, 99_930 * 1.0005, places=6)
-        os.remove(self.db)
-        self.cache += "2"
+        """Полоса «вход кита … +0,5 %», проскальзывание 0,05 %: открытие
+        100 200 — вход 100 250,1; 100 480 — исполнение было бы 100 530,2, вход
+        по границе IOC 100 500; открытие 99 900 (кит в минусе), а внутри свечи
+        100 100 — вход по входу кита (+ проскальзывание) 100 050; 99 900 весь
+        период — «whale_loss»."""
+        with mock.patch.object(rp.lv, "CHASE", 0.005):
+            for n, (first, then, want) in enumerate(((100_200.0, 100_200.0, 100_250.1), (100_480.0, 100_480.0, 100_500.0),
+                                                     (99_900.0, 100_100.0, 100_050.0), (99_900.0, 99_900.0, None))):
+                def price(c: str, ts: int, first: float = first, then: float = then) -> float:
+                    if ts < T:
+                        return 99_000.0
+                    if ts >= T + 60 * MIN:
+                        return 102_000.0
+                    return first if ts < T + 5 * MIN else then
 
-        def touch(c: str, ts: int) -> float:
-            if ts < T:
-                return 99_000.0                        # история ниже — MA30 под ценой, лонг разрешён
-            if ts < T + 9 * MIN:
-                return 100_100.0
-            return 101_600.0 if ts >= T + 60 * MIN else 99_900.0
-
-        r = self.go(self.whales(), touch, slippage=0.05)
-        [t] = r["trades"]
-        self.assertEqual((t.entry_px, t.entry_t, t.why), (100_000.0, T + 5 * MIN, "тейк"))
-        os.remove(self.db)
-        self.cache += "3"
-        r = self.go(self.whales(), step_price(99_980, [(T + 60 * MIN, 0.016)]), slippage=0.05)
-        [t] = r["trades"]
-        self.assertAlmostEqual(t.entry_px, 100_000.0, places=6)
+                r = self.go(self.whales(), price, slippage=0.05)
+                if want is None:
+                    self.assertEqual((r["trades"], r["skips"].get("whale_loss")), ([], 1))
+                else:
+                    [t] = r["trades"]
+                    self.assertAlmostEqual(t.entry_px, want, places=6, msg=str(first))
+                    self.assertEqual(t.entry_t, T + 3 * MIN)
+                os.remove(self.db)
+                self.cache += str(n)
 
     def test_no_look_back_decision_after_signal(self) -> None:
-        """Честно: цена решения — открытие свечи ПОСЛЕ сделки кита. Свеча, в
-        которую попала сделка (T+2 мин), открылась по 99 000 (до сигнала) — по этой
-        цене бэктест раньше входил; с T цена 100 500 — хуже китов, вход
-        только когда она дойдёт до 100 000 (свеча T+15), а не по 99 000."""
-        def price(c: str, ts: int) -> float:
-            if T - 5 * MIN <= ts < T + MIN:              # свеча T открылась по 99 000 — до сигнала (T+2 мин)
-                return 99_000.0
-            if T <= ts < T + 15 * MIN:
-                return 100_500.0
-            return 101_600.0 if ts >= T + 60 * MIN else 100_000.0
+        """Честно: цена решения — открытие свечи ПОСЛЕ сделки кита (T+2 мин →
+        свеча T+3). Свеча T, в которую попала сделка, открылась по 100 200 (в
+        полосе, но ДО сигнала) — по ней не входим; дальше 100 700 (дальше
+        +0,5 %) — ждём; с T+12 — 100 300: вход по нему."""
+        with mock.patch.object(rp.lv, "CHASE", 0.005):
+            def price(c: str, ts: int) -> float:
+                if ts < T:
+                    return 99_000.0
+                if ts < T + MIN:
+                    return 100_200.0
+                if ts < T + 12 * MIN:
+                    return 100_700.0
+                return 102_000.0 if ts >= T + 60 * MIN else 100_300.0
 
-        rows = [opn(1, "0xa", "BTC", 1, T - MIN, 50_000, 100_000), opn(2, "0xb", "BTC", 1, T + 2 * MIN, 50_000, 100_000)]
-        r = self.go(rows, price)
+            r = self.go([opn(2, "0xb", "BTC", 1, T + 2 * MIN, 50_000, 100_000)], price)
         [t] = r["trades"]
-        self.assertEqual((t.entry_t, t.entry_px), (T + 15 * MIN, 100_000.0))
+        self.assertEqual((t.entry_t, t.entry_px), (T + 12 * MIN, 100_300.0))
 
     def test_ma30_uses_decision_price_for_current_bar(self) -> None:
-        """MA30 = 29 закрытых 15-минутных + идущая по цене решения (как живой
+        """MA30 = 29 закрытых 3-минутных + идущая по цене решения (как живой
         бот), а не по последнему закрытию: закрытия 100 000 и последнее
-        101 000 (средняя 29 — 100 034,5), цена решения 100 040 — выше MA30 →
-        лонг; с последним закрытием вместо цены MA было бы 100 066,7 — пропуск."""
+        101 000 (свеча T; средняя 29 — 100 034,5), цена решения 100 040 —
+        выше MA30 → лонг; с последним закрытием вместо цены MA было бы
+        100 066,7 — пропуск."""
         def price(c: str, ts: int) -> float:
-            if T - 5 * MIN <= ts < T:
-                return 101_000.0
             if ts < T:
                 return 100_000.0
+            if ts < T + 3 * MIN:
+                return 101_000.0
+            if T + 4 * MIN <= ts < T + 6 * MIN:
+                return 120_000.0                         # закрытие свечи решения — будущее, в MA не входит
             return 101_600.0 if ts >= T + 60 * MIN else 100_040.0
 
-        rows = [opn(1, "0xa", "BTC", 1, T - 2 * MIN, 50_000, 100_050), opn(2, "0xb", "BTC", 1, T, 50_000, 100_050)]
+        rows = [opn(1, "0xa", "BTC", 1, T - 2 * MIN, 50_000, 100_040), opn(2, "0xb", "BTC", 1, T, 50_000, 100_040)]
         r = self.go(rows, price)
-        self.assertEqual([(t.entry_t, t.why) for t in r["trades"]], [(T + 5 * MIN, "тейк")])
+        self.assertEqual([(t.entry_t, t.why) for t in r["trades"]], [(T + 3 * MIN, "тейк")])
         self.assertNotIn("ma30", r["skips"])
 
-    def test_signal_waits_15_minutes(self) -> None:
-        """Сигнал ждёт цену 15 минут (как живой бот): цена дошла до уровня
-        через 10 минут — вход; через 20 — сигнал устарел, входа нет."""
-        for after, want in ((10, 1), (20, 0)):
+    def test_signal_waits_10_minutes(self) -> None:
+        """Сигнал ждёт цену 10 минут (как живой бот): цена дошла до полосы
+        через 9 минут — вход; через 12 — сигнал устарел, входа нет."""
+        for after, want in ((9, 1), (12, 0)):
             def price(c: str, ts: int, after: int = after) -> float:
                 if ts < T:
-                    return 100_000.0
+                    return 99_000.0                      # MA30 под ценой — лонг разрешён
                 return 100_000.0 if ts >= T + after * MIN else 100_400.0
 
             r = self.go(self.whales(), price)
@@ -618,39 +471,23 @@ class ReplayTest(unittest.TestCase):
             os.remove(self.db)
             self.cache += str(after)
 
-    def test_touch_bound_against_whales(self) -> None:
-        """Против китов: лонги китов по 100 000 → шорт от 101 000. Открытие
-        100 800 не дотягивает, внутри свечи цена 101 100 — вход по границе
-        101 000 (IOC живого бота), а не по 99 000 и не по открытию."""
-        with mock.patch.object(rp.lv, "AGAINST", True), mock.patch.object(rp.lv, "CHASE", -0.01):
-            def price(c: str, ts: int) -> float:
-                if ts < T:
-                    return 103_000.0                   # MA30 выше цены — шорт разрешён
-                if ts < T + 9 * MIN:
-                    return 100_800.0
-                return 101_100.0 if ts < T + 60 * MIN else 99_400.0
-
-            r = self.go(self.whales(), price)
-            [t] = r["trades"]
-            self.assertEqual((t.side, t.entry_px, t.entry_t), (-1, 101_000.0, T + 5 * MIN))
-
     def test_touch_candle_only_stop(self) -> None:
-        """Вход внутри свечи (касание границы): порядок цен в ней неизвестен —
+        """Вход внутри свечи (касание полосы): порядок цен в ней неизвестен —
         тейк в этой свече не засчитывается (её максимум 101 600 мог быть до
         входа), а стоп — да (хуже для нас)."""
         for low, want in ((99_900.0, "открыта"), (97_000.0, "стоп")):
-            def price(c: str, ts: int, low: float = low) -> float:   # свеча T+5: открытие 101 600, закрытие low
+            def price(c: str, ts: int, low: float = low) -> float:   # свеча T+3: открытие 101 600, закрытие low
                 if ts < T:
-                    return 100_000.0
-                if ts < T + 9 * MIN:
+                    return 99_000.0
+                if ts < T + 5 * MIN:
                     return 101_600.0
                 return low if ts < T + 20 * MIN else 100_200.0
 
             r = self.go(self.whales(), price)
             [t] = r["trades"]
-            self.assertEqual((t.entry_px, t.entry_t, t.why), (100_000.0, T + 5 * MIN, want), low)
+            self.assertEqual((t.entry_px, t.entry_t, t.why), (100_000.0, T + 3 * MIN, want), low)
             if want == "стоп":
-                self.assertEqual(t.exit_t, T + 5 * MIN, "стоп — в самой свече входа")
+                self.assertEqual(t.exit_t, T + 3 * MIN, "стоп — в самой свече входа")
             os.remove(self.db)
             self.cache += str(int(low))
 
@@ -677,23 +514,20 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(r["trades"][0].why, "тейк")
 
     def test_chase_whale_lost_and_stale_skipped(self) -> None:
-        r = self.go(self.whales(), lambda c, t: 100_400.0)            # цена ушла на 0,4 % — не догоняем
-        self.assertEqual(r["trades"], [])
-        self.assertGreater(r["skips"]["chase"], 0)
+        """Полоса входа (CHASE = 0 в сценариях — ровно вход кита): цена выше —
+        «chase», ниже (кит в минусе) — «whale_loss»; закрытие кита в убыток
+        входу не мешает (выхода вслед за китом нет)."""
+        r = self.go(self.whales(), lambda c, t: 100_400.0)
+        self.assertEqual((r["trades"], r["skips"].get("chase")), ([], 1))
         os.remove(self.db)
-        self.cache += "2"  # свои свечи у каждого случая
-        rows = [*self.whales(), cls(10, "0xa", "BTC", 1, T - MIN, -50.0)]   # кит сигнала уже вышел в убыток — входим
-        rows[1] = opn(2, "0xb", "BTC", 1, T, 50_000, 100_000)
-        r = self.go(rows, lambda c, t: 100_000.0)
-        self.assertEqual(len(r["trades"]), 1)
-        self.assertNotIn("whale_exit", r["skips"])
+        self.cache += "2"
+        r = self.go(self.whales(), lambda c, t: 99_900.0)
+        self.assertEqual((r["trades"], r["skips"].get("whale_loss")), ([], 1))
         os.remove(self.db)
         self.cache += "3"
-        # Кит A — за 2 часа минус 2 секунды до кита B: на момент решения (+5 с) он старше 2 часов.
-        rows = [opn(1, "0xa", "BTC", 1, T - 120 * MIN + 2000, 50_000, 100_000), opn(2, "0xb", "BTC", 1, T, 50_000, 100_000)]
+        rows = [*self.whales(), cls(10, "0xa", "BTC", 1, T - MIN, -50.0)]
         r = self.go(rows, lambda c, t: 100_000.0)
-        self.assertEqual(r["trades"], [])
-        self.assertGreater(r["skips"]["stale"], 0)
+        self.assertEqual(len(r["trades"]), 1)
 
     def test_network_failure_is_not_cached_forever(self) -> None:
         """Ревизия: сбой сети на блоке свечей раньше ложился в кеш пустым
@@ -715,7 +549,7 @@ class ReplayTest(unittest.TestCase):
     def test_corrupted_cache_is_cleaned(self) -> None:
         price = step_price(100_000, [(T + 60 * MIN, 0.016)])
         self.go(self.whales(), price)
-        path = os.path.join(self.cache, "replay_BTC-USDT-SWAP_5m.json")
+        path = os.path.join(self.cache, "replay_BTC-USDT-SWAP_3m.json")
         with open(path, encoding="utf-8") as f:
             raw = json.load(f)
         for k in raw:
