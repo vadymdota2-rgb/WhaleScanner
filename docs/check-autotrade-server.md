@@ -107,7 +107,7 @@ want = {"MIN_WHALE_USD": 1000, "MATCH_TOL": 0.10, "WINDOW_MS": 7_200_000, "SIGNA
         "CHASE": 0.008, "MA_REQUIRED": True, "MARGIN_FRAC": 0.05, "LEVERAGE": 10, "TP": 0.0, "COIN_PAUSE_MS": 10_800_000,
         "MAX_OPEN": 1, "ENTRY_WAIT_MS": 60_000, "LOSS_STREAK": 2, "LOSS_PAUSE_MS": 7_200_000,
         "LEADERS_ONLY": True, "FILTERS": False, "WHALE_EXIT": True, "MAX_SLIP": 0.005,
-        "COPY": True, "COPY_MAX_MARGIN": 0.5, "COPY_MIN_STEP": 0.05, "COPY_POLL_SEC": 30}
+        "COPY": True, "COPY_MAX_MARGIN": 0.9, "COPY_MIN_STEP": 0.05, "COPY_POLL_SEC": 30}
 assert not hasattr(lv, "AVG_LOSS"), "усреднения быть не должно"
 for gone in ("AGAINST", "LOCK_PCT", "STALL_MS", "MIN_WHALES"):
     assert not hasattr(lv, gone), f"{gone}: этого правила больше нет (стратегия 28.11.2026, вечер)"
@@ -117,6 +117,8 @@ c = lv.core
 rest = (c.STOP_PCT, c.MA_BARS, c.MA_BAR_MS, c.RATING_MIN_TRADES, c.PRIORITY_WINRATE)
 if rest != (0.0, 30, 180_000, 5, 0.75) or (c.MA_BAR, c.MA2_BAR, c.MA2_BAR_MS) != ("3m", "15m", 900_000):
     bad["стоп, MA30, рейтинг"] = (rest, c.MA_BAR, c.MA2_BAR, (0.0, 30, 180_000, 5, 0.75), "3m", "15m")
+if c.COPY_MMR != 0.005 or hasattr(c, "margin_share"):
+    bad["размер копии — по ликвидации"] = (c.COPY_MMR, 0.005)
 lead = (c.LEADER_DAYS, c.TRADER_MIN_TRADES, c.TRADER_MAX_TRADES, c.TRADER_WINRATE, c.TRADER_MAX_HOLD_MS)
 if lead != (30, 5, 200, 80, 86_400_000):
     bad["отбор трейдеров"] = (lead, (30, 5, 200, 80, 86_400_000))

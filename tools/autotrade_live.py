@@ -17,11 +17,16 @@
 - позиция бота — одна за раз (MAX_OPEN = 1): отобранный трейдер открыл
   новую позицию — входим в его сторону по рынку (IOC не дальше 0,5 % от цены
   сделки, MAX_SLIP), без фильтров (FILTERS = False);
-- размер — в его пропорции: доля капитала в марже — как у него (его позиция
-  × цена / его плечо / его капитал; не больше COPY_MAX_MARGIN), плечо — его,
-  но не выше 10;
-- дальше — всё как он: долил — доливаем, закрыл часть — закрываем ту же
-  долю, закрыл или развернул — закрываем по рынку (только на закрытие);
+- плечо на OKX — всегда 10× (LEVERAGE), а размер — чтобы наша ликвидация
+  совпала с его (плюс-минус): его цена ликвидации с Hyperliquid в момент
+  входа, наш капитал — весь за эту одну позицию (кросс), core.copy_notional;
+  его ликвидации нет — по его фактическому плечу (позиция × цена / капитал);
+  не больше капитал × 10 × COPY_MAX_MARGIN (иначе OKX не даст маржи —
+  тогда наша ликвидация дальше его);
+- дальше — всё как он: долил — доливаем столько, чтобы ликвидация снова
+  совпала с его новой (по Hyperliquid; из базы — в его пропорции), закрыл
+  часть — закрываем ту же долю, закрыл или развернул — закрываем по рынку
+  (только на закрытие);
 - зеркало — по времени, а не по цене: раз в 30 секунд (COPY_POLL_SEC) его
   позиция по бумаге прямо с Hyperliquid (один кошелёк, только пока копия
   открыта) — сработал его тейк или стоп, закрыл руками, долил — мы сразу так
@@ -122,10 +127,11 @@ FILTERS = False
 WHALE_EXIT = True
 MAX_SLIP = 0.005   # без фильтров: IOC — не дальше 0,5 % от цены последней сделки
 # Копирование трейдеров (28.11.2026, ночь): сигнал — новая позиция отобранного
-# трейдера (core.pick_traders), размер — его доля маржи и плечо (не выше
-# LEVERAGE), дальше — его доливки и частичные закрытия в той же пропорции.
+# трейдера (core.pick_traders), плечо 10×, размер — чтобы ликвидация совпала
+# с его (правило владельца 28.11.2026, ночь), доливки — так же, частичные
+# закрытия — в той же доле.
 COPY = True
-COPY_MAX_MARGIN = 0.5    # доля капитала в марже одной позиции — не больше 50 % (его «всё в одну» — не наша)
+COPY_MAX_MARGIN = 0.9    # маржа копии — не больше 90 % капитала (запас на комиссию и цену)
 COPY_MIN_STEP = 0.05     # подстройка объёма — от 5 % позиции (мелочь не гоняем ордерами)
 # Зеркало по времени (правило владельца 28.11.2026, ночь: «зеркалить будем по
 # времени, а не по цене, опрашивать раз в 30 секунд»): позиция трейдера —
@@ -1333,10 +1339,37 @@ class Trader:
             if after == 0 or (after > 0) != (op["side"] > 0):
                 return (f"трейдер {cp['wallet'][:10]}… {'закрыл' if after == 0 else 'развернул'} {op['coin']} — "
                         "выходим вместе с ним")
-            cp["his_now"] = abs(after)
-        if num(cp.get("his0")) > 0 and num(cp.get("our0")) > 0:
-            self._copy_resize(op, num(cp["our0"]) * num(cp["his_now"]) / num(cp["his0"]))
+            cp["his_now"], cp["his_liq"] = abs(after), 0.0   # из базы — его ликвидации не знаем
+        prev, his = num(cp.get("his_prev")) or num(cp.get("his0")), num(cp.get("his_now"))
+        if prev > 0 and his > 0 and his != prev:
+            cur = float(size_of(op.get("size")))
+            target, by_liq = cur * his / prev, False
+            liq_sz = self._copy_liq_size(op) if his > prev else 0.0
+            if liq_sz > 0:
+                target, by_liq = max(cur, liq_sz), True
+            elif his > prev and num(op.get("notional")) > 0:
+                # В пропорции — тоже не больше предела маржи (иначе OKX не даст).
+                target = max(cur, min(target, cur * self.equity * LEVERAGE * COPY_MAX_MARGIN / num(op["notional"])))
+            got = self._copy_resize(op, target)
+            if got == "done" or (by_liq and got == "small"):
+                cp["his_prev"] = his
         return ""
+
+    def _copy_liq_size(self, op: dict[str, Any]) -> float:
+        """Наш объём (контракты), при котором ликвидация совпадёт с его
+        нынешней (с Hyperliquid): весь капитал — за эту позицию, цена —
+        последняя сделка OKX. Его ликвидации или цены нет — 0 (тогда — в его
+        пропорции)."""
+        liq = num(op["copy"].get("his_liq"))
+        if liq <= 0:
+            return 0.0
+        try:
+            last = self.okx.ticker(op["inst"])
+        except OkxError:
+            return 0.0
+        _base, scale = core.okx_candidate(str(op["coin"]))
+        n = core.copy_notional(self.equity, last, op["side"], liq / scale, None, LEVERAGE * COPY_MAX_MARGIN)
+        return float(contract_size(self.instruments().get(op["inst"], {}), n, last))
 
     def _copy_hl(self, op: dict[str, Any]) -> str:
         """Позиция трейдера по бумаге прямо с Hyperliquid — раз в
@@ -1348,25 +1381,10 @@ class Trader:
             return ""
         cp["hl_at"] = now
         coin = str(op["coin"])
-        try:
-            got = self.hl({"type": "clearinghouseState", "user": cp["wallet"],
-                           **({"dex": coin.split(":", 1)[0]} if ":" in coin else {})})
-        except (OkxError, OSError, ValueError) as e:
-            self._log(f"[AUTO-LIVE] позиция трейдера не получена — {e}; повтор через {COPY_POLL_SEC} с")
+        hl = self._hl_pos(str(cp["wallet"]), coin)
+        if hl is None:
             return ""
-        if not (isinstance(got, dict) and isinstance(got.get("marginSummary"), dict)
-                and isinstance(got.get("assetPositions"), list)):
-            return ""
-        szi = Decimal(0)
-        for ap in got["assetPositions"]:
-            pos = ap.get("position") if isinstance(ap, dict) else None
-            if isinstance(pos, dict) and pos.get("coin") == coin:
-                try:
-                    szi = Decimal(str(pos.get("szi")))
-                except ArithmeticError:
-                    return ""   # размер — мусор: как было
-                if not szi.is_finite():
-                    return ""
+        szi, cp["his_liq"] = hl
         cp["hl_ts"] = now
         if szi == 0 or (szi > 0) != (op["side"] > 0):
             return (f"трейдер {cp['wallet'][:10]}… {'закрыл' if szi == 0 else 'развернул'} {coin} (по Hyperliquid) — "
@@ -1374,20 +1392,49 @@ class Trader:
         cp["his_now"] = int(abs(szi) * core.NANOS)
         return ""
 
-    def _copy_resize(self, op: dict[str, Any], target: float) -> None:
+    def _hl_pos(self, wallet: str, coin: str) -> tuple[Decimal, float] | None:
+        """Позиция кошелька по бумаге прямо с Hyperliquid: (размер со знаком,
+        цена ликвидации — 0, если её нет). Не ответил или ответ не похож на
+        состояние счёта — None (как было: позицию по сбою не закрываем)."""
+        try:
+            got = self.hl({"type": "clearinghouseState", "user": wallet,
+                           **({"dex": coin.split(":", 1)[0]} if ":" in coin else {})})
+        except (OkxError, OSError, ValueError) as e:
+            self._log(f"[AUTO-LIVE] позиция трейдера не получена — {e}; повтор через {COPY_POLL_SEC} с")
+            return None
+        if not (isinstance(got, dict) and isinstance(got.get("marginSummary"), dict)
+                and isinstance(got.get("assetPositions"), list)):
+            return None
+        szi, liq = Decimal(0), 0.0
+        for ap in got["assetPositions"]:
+            pos = ap.get("position") if isinstance(ap, dict) else None
+            if isinstance(pos, dict) and pos.get("coin") == coin:
+                try:
+                    szi = Decimal(str(pos.get("szi")))
+                except ArithmeticError:
+                    return None   # размер — мусор: как было
+                if not szi.is_finite():
+                    return None
+                liq = max(0.0, num(pos.get("liquidationPx")))
+        return szi, liq
+
+    def _copy_resize(self, op: dict[str, Any], target: float) -> str:
         """Наш объём — к target контрактов (на шаге бумаги): долить — IOC не
-        дальше MAX_SLIP от цены, убавить — по рынку только на закрытие.
-        Разница меньше COPY_MIN_STEP позиции или шага бумаги — ничего; не
-        вышло — повтор не раньше чем через минуту."""
+        дальше MAX_SLIP от цены, убавить — по рынку только на закрытие
+        ('done'). Разница меньше COPY_MIN_STEP позиции или шага бумаги —
+        ничего ('small'); не вышло — повтор не раньше чем через минуту
+        ('wait')."""
         cp, now = op["copy"], self.clock()
         ins = self.instruments().get(op["inst"], {})
         lot, min_sz = dec(ins.get("lotSz")), dec(ins.get("minSz"))
         cur = size_of(op.get("size"))
         if lot is None or min_sz is None or cur <= 0:
-            return
+            return "wait"
         diff = round_step(target, lot, ROUND_DOWN) - cur
-        if abs(diff) < max(lot, min_sz) or abs(diff) < cur * Decimal(repr(COPY_MIN_STEP)) or now - num(cp.get("tried")) < 60_000:
-            return
+        if abs(diff) < max(lot, min_sz) or abs(diff) < cur * Decimal(repr(COPY_MIN_STEP)):
+            return "small"
+        if now - num(cp.get("tried")) < 60_000:
+            return "wait"
         cp["tried"] = now
         add = diff > 0
         cl = f"{TAG}{'ad' if add else 'rd'}{now % 10**12}"
@@ -1399,7 +1446,7 @@ class Trader:
                 tick = ins.get("tickSz", "0.0001")
                 lim = round_step(last * (1 + op["side"] * MAX_SLIP), tick, ROUND_FLOOR if op["side"] > 0 else ROUND_CEILING)
                 if last <= 0 or lim <= 0:
-                    return
+                    return "wait"
                 body.update(ordType="ioc", px=fmt_dec(lim))
             else:
                 body["ordType"] = "market"
@@ -1416,10 +1463,10 @@ class Trader:
                 time.sleep(0.5)
         except OkxError as e:
             self.event(f"{op['inst']}: {'долить' if add else 'убавить'} вслед за трейдером не вышло — {e}; повтор через минуту")
-            return
+            return "wait"
         q = size_of(o.get("accFillSz"))
         if q <= 0:
-            return
+            return "wait"
         px = num(o.get("avgPx")) or num(op.get("px"))
         size = float(cur + q if add else cur - q)
         if add:
@@ -1432,6 +1479,7 @@ class Trader:
         self.event(f"{op['inst']}: вслед за трейдером {'долили' if add else 'закрыли часть'} {fmt_dec(q)} по {px:.6g} — "
                    f"теперь {fmt_dec(Decimal(repr(size)))}")
         self.save()
+        return "done"
 
     def _whale_exit(self, op: dict[str, Any]) -> str:
         """Кит сигнала закрыл эту позицию (закрытие, разворот, ликвидация)
@@ -1696,14 +1744,23 @@ class Trader:
         s = {**s, "stop": core.fixed_stop(ref, s["side"])}
         if self.equity <= 0:
             return self._skip("no_equity", "капитал счёта 0")
-        # Копия трейдера — его доля капитала в марже (не больше COPY_MAX_MARGIN)
-        # и его плечо, но не выше LEVERAGE; его данных нет — как обычно, 5 % × 10×.
+        # Копия трейдера — плечо всегда LEVERAGE, размер — чтобы наша ликвидация
+        # совпала с его (его позиция и ликвидация — с Hyperliquid сейчас); его
+        # данных нет — как обычно, 5 % × 10×.
         cp = s.get("copy") if isinstance(s.get("copy"), dict) else None
         lev, frac = LEVERAGE, MARGIN_FRAC
         if cp is not None:
-            lev = max(1, min(LEVERAGE, int(num(cp.get("lev"))) or LEVERAGE))
-            share = core.margin_share(int(cp["his0"]), num(cp.get("px")), int(num(cp.get("lev"))), int(num(cp.get("acct"))))
-            frac = min(COPY_MAX_MARGIN, share) if share else MARGIN_FRAC
+            hl = self._hl_pos(str(cp["wallet"]), s["coin"])
+            if hl is not None and (hl[0] == 0 or (hl[0] > 0) != (s["side"] > 0)):
+                return self._skip("whale_out", f"кит {s['wallet'][:10]}… уже закрыл {s['coin']} — не входим")
+            cp = {**cp, "his_liq": hl[1] if hl is not None else 0.0, "hl_ts": now if hl is not None else 0,
+                  "hl_at": now if hl is not None else 0}
+            if hl is not None:
+                cp["his_now"] = cp["his_prev"] = int(abs(hl[0]) * NANOS)
+            n = core.copy_notional(self.equity, last, s["side"], num(cp["his_liq"]) / scale,
+                                   core.his_leverage(int(cp["his0"]), num(cp.get("px")), int(num(cp.get("acct")))),
+                                   LEVERAGE * COPY_MAX_MARGIN)
+            frac = n / (self.equity * LEVERAGE) if n > 0 else MARGIN_FRAC
         notional = self.equity * frac * lev
         # Параметры бумаги из каталога — только конечные положительные: мусор
         # в каталоге не должен дать ордер неверного размера.

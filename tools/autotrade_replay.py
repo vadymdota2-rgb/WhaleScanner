@@ -521,20 +521,23 @@ class Replay:
     def run_copy(self, since: int, until: int) -> None:
         """Копирование трейдеров по истории (как живой бот, lv.COPY): одна
         позиция за раз; новая позиция отобранного трейдера — вход на открытии
-        свечи после его сделки (+ задержка опроса), размер — его доля маржи и
-        плечо (не выше lv.LEVERAGE); его следующие сделки по бумаге — на
-        открытии свечи после каждой: долил — доливаем, закрыл часть —
-        закрываем ту же долю, закрыл или развернул — закрываем всё."""
+        свечи после его сделки (+ задержка опроса), плечо lv.LEVERAGE, размер —
+        чтобы наша ликвидация совпала с его (истории его цены ликвидации нет —
+        по его фактическому плечу: позиция × цена / капитал из сделки); его
+        следующие сделки по бумаге — на открытии свечи после каждой: долил —
+        доливаем до его нового плеча, закрыл часть — закрываем ту же долю,
+        закрыл или развернул — закрываем всё; цена дошла до нашей ликвидации —
+        позиция потеряна (как на бирже)."""
         con = core.open_ro(self.a.db)
         cur: dict[str, Any] | None = None
         try:
             total = con.execute("SELECT COUNT(*) FROM hl_fills WHERE ts >= ? AND ts <= ?", (since, until)).fetchone()[0]
             rows = con.execute(
-                "SELECT tid, wallet, coin, dir_code, ts, start_pos_nanos, sz, side, px, leverage, account_value_nanos "
+                "SELECT tid, wallet, coin, dir_code, ts, start_pos_nanos, sz, side, px, account_value_nanos "
                 "FROM hl_fills WHERE ts >= ? AND ts <= ? ORDER BY ts, tid", (since, until))
             done, last_note = 0, 0.0
             while batch := rows.fetchmany(5000):
-                for _tid, wallet, coin, code, ts, start, sz, side, px, lev, acct in batch:
+                for _tid, wallet, coin, code, ts, start, sz, side, px, acct in batch:
                     done += 1
                     was = start if start is not None else 0 if code in (core.OPEN_LONG, core.OPEN_SHORT) else None
                     after = core.position_after(was, sz, side)
@@ -543,11 +546,11 @@ class Replay:
                     t_ev = -(-(int(ts) + self.a.delay * 1000) // BAR_MS) * BAR_MS   # свеча, когда бот это увидит
                     if cur is not None:
                         if (wallet, coin) == (cur["wallet"], cur["coin"]):
-                            cur = self.copy_event(cur, after, t_ev)
+                            cur = self.copy_event(cur, after, lv.num(px), int(lv.num(acct)), t_ev)
                         continue
                     if after == 0 or (was != 0 and (was > 0) == (after > 0)):
                         continue   # не новая позиция
-                    cur = self.copy_open(str(wallet), str(coin), after, lv.num(px), int(lv.num(lev)), int(lv.num(acct)), t_ev)
+                    cur = self.copy_open(str(wallet), str(coin), after, lv.num(px), int(lv.num(acct)), t_ev)
                 if time.time() - last_note > 2:
                     last_note = time.time()
                     self.progress({"stage": "повтор", "done": done, "total": total, "trades": len(self.trades),
@@ -561,7 +564,7 @@ class Replay:
         self.progress({"stage": "готово", "done": total, "total": total, "trades": len(self.trades),
                        "requests": self.requests()})
 
-    def copy_open(self, wallet: str, coin: str, after: int, px: float, lev: int, acct: int, t: int) -> dict[str, Any] | None:
+    def copy_open(self, wallet: str, coin: str, after: int, px: float, acct: int, t: int) -> dict[str, Any] | None:
         """Новая позиция трейдера — вход на открытии свечи t (или причина пропуска в skips)."""
         def skip(code: str) -> None:
             self.skips[code] += 1
@@ -581,33 +584,42 @@ class Replay:
         if not px > 0 or abs(o * scale / px - 1) > lv.MATCH_TOL:
             skip("other_asset")
             return None
-        our_lev = max(1, min(lv.LEVERAGE, lev or lv.LEVERAGE))
-        share = core.margin_share(after, px, lev, acct)
-        frac = min(lv.COPY_MAX_MARGIN, share) if share else lv.MARGIN_FRAC
         entry = o * (1 + side * self.a.slippage / 100)
-        sz = lv.contract_size(ins, self.equity * frac * our_lev, entry)
+        n = core.copy_notional(self.equity, entry, side, 0.0, core.his_leverage(after, px, acct),
+                               lv.LEVERAGE * lv.COPY_MAX_MARGIN)
+        sz = lv.contract_size(ins, n or self.equity * lv.MARGIN_FRAC * lv.LEVERAGE, entry)
         if self.equity <= 0 or sz <= 0:
             skip("min_size")
             return None
         coins = float(sz) * coin_per_contract(ins, entry)
         skip("entered")
-        return {"wallet": wallet, "coin": coin, "inst": inst, "ins": ins, "side": side, "his0": abs(after),
-                "our0": sz, "sz": sz, "coins": coins, "avg": entry, "entry_px": entry, "entry_t": t, "last_t": t,
+        return {"wallet": wallet, "coin": coin, "inst": inst, "ins": ins, "side": side, "his_prev": abs(after),
+                "sz": sz, "coins": coins, "avg": entry, "entry_px": entry, "entry_t": t, "last_t": t,
                 "fees": coins * entry * self.a.fee_taker / 100, "realized": 0.0, "mae": 0.0, "notional": coins * entry}
 
     def copy_mark(self, cur: dict[str, Any], until: int) -> float:
-        """Провал внутри сделки до свечи until — по свечам с прошлого события; цена закрытия последней."""
+        """Провал внутри сделки до свечи until — по свечам с прошлого события;
+        цена дошла до нашей ликвидации (кросс, весь капитал за позицию) —
+        cur["liq"] = (время, цена) и дальше не смотрим; цена закрытия последней."""
         last = float(cur["avg"])
-        for _t, _o, h, lo, cl in self.px.candles(cur["inst"], cur["last_t"], until):
-            worst = lo if cur["side"] > 0 else h
-            cur["mae"] = max(cur["mae"], cur["coins"] * cur["side"] * (cur["avg"] - worst))
+        if cur.get("liq"):
+            return last
+        side = cur["side"]
+        liq = core.liq_price(self.equity + cur["realized"] - cur["fees"], cur["avg"], cur["coins"], side)
+        for t, _o, h, lo, cl in self.px.candles(cur["inst"], cur["last_t"], until):
+            worst = lo if side > 0 else h
+            cur["mae"] = max(cur["mae"], cur["coins"] * side * (cur["avg"] - worst))
+            if liq > 0 and side * (worst - liq) <= 0:
+                cur["liq"] = (int(t), liq)
+                break
             last = cl
         cur["last_t"] = until
         return last
 
-    def copy_event(self, cur: dict[str, Any], after: int, t: int) -> dict[str, Any] | None:
+    def copy_event(self, cur: dict[str, Any], after: int, px: float, acct: int, t: int) -> dict[str, Any] | None:
         """Сделка трейдера по его бумаге: закрыл или развернул — выходим на
-        открытии свечи t; иначе — наш объём к той же доле от начального."""
+        открытии свечи t; долил — наш объём до его нового плеча (ликвидация —
+        как у него), только вверх; закрыл часть — та же доля нашего."""
         if after == 0 or (after > 0) != (cur["side"] > 0):
             self.copy_close(cur, t, "кит вышел")
             return None
@@ -615,13 +627,26 @@ class Replay:
         if c is None:
             return cur
         self.copy_mark(cur, t)
+        if cur.get("liq"):
+            self.copy_close(cur, t, "ликвидация")
+            return None
         ins, side, slip = cur["ins"], cur["side"], self.a.slippage / 100
         lot = lv.dec(ins.get("lotSz")) or Decimal(1)
-        target = (cur["our0"] * Decimal(abs(after)) / Decimal(cur["his0"]) / lot).to_integral_value(rounding=ROUND_DOWN) * lot
+        his, prev = abs(after), cur["his_prev"]
+        target = (cur["sz"] * Decimal(his) / Decimal(prev) / lot).to_integral_value(rounding=ROUND_DOWN) * lot
+        by_lev = False
+        if his > prev:
+            eq = self.equity + cur["realized"] - cur["fees"] + cur["coins"] * side * (c[1] - cur["avg"])
+            n = core.copy_notional(eq, c[1], side, 0.0, core.his_leverage(after, px, acct), lv.LEVERAGE * lv.COPY_MAX_MARGIN)
+            if n > 0:
+                target, by_lev = max(cur["sz"], lv.contract_size(ins, n, c[1])), True
         diff = target - cur["sz"]
         min_sz = lv.dec(ins.get("minSz")) or lot
         if abs(diff) < max(lot, min_sz) or abs(diff) < cur["sz"] * Decimal(repr(lv.COPY_MIN_STEP)):
+            if by_lev:
+                cur["his_prev"] = his
             return cur
+        cur["his_prev"] = his
         add = diff > 0
         px = c[1] * (1 + side * slip if add else 1 - side * slip)
         q = float(abs(diff)) * coin_per_contract(ins, px)
@@ -641,12 +666,14 @@ class Replay:
         """Выход: на открытии свечи t (по рынку) или, если позиция осталась
         открытой к концу данных, — по последнему закрытию."""
         side = cur["side"]
-        if why == "открыта":
-            px = self.copy_mark(cur, self.px.now_ms)
-            t = self.px.now_ms
+        last = self.copy_mark(cur, self.px.now_ms if why == "открыта" else t)
+        if cur.get("liq"):
+            t, px = cur["liq"]
+            why = "ликвидация"
+        elif why == "открыта":
+            px, t = last, self.px.now_ms
         else:
             c = self.px.candle(cur["inst"], t)
-            self.copy_mark(cur, t)
             px = (c[1] if c is not None else cur["avg"]) * (1 - side * self.a.slippage / 100)
             cur["fees"] += cur["coins"] * px * self.a.fee_taker / 100
         pnl = cur["realized"] + cur["coins"] * side * (px - cur["avg"]) - cur["fees"]
@@ -905,8 +932,8 @@ def run(a: argparse.Namespace, fetch: Fetch | None = None, now_ms: int | None = 
         f"маржа {lv.MARGIN_FRAC * 100:g} % × {lv.LEVERAGE}×, "
         + ("копирование трейдеров (за 30 дней до суток: "
            f"{core.TRADER_MIN_TRADES}–{core.TRADER_MAX_TRADES} закрытий, винрейт от {core.TRADER_WINRATE} %, позиции "
-           f"не дольше {core.TRADER_MAX_HOLD_MS // core.HOUR_MS} ч): одна позиция за раз, его доля маржи и плечо "
-           f"(не выше {lv.LEVERAGE}), повтор его доливок и закрытий"
+           f"не дольше {core.TRADER_MAX_HOLD_MS // core.HOUR_MS} ч): одна позиция за раз, плечо {lv.LEVERAGE}×, размер — "
+           "ликвидация как у него (по его плечу), повтор его доливок и закрытий"
            + (f"; трейдеров в сутки — от {min(d[1] for d in rp.leader_days)} до {max(d[1] for d in rp.leader_days)}"
               if rp.leader_days else "")
            if lv.COPY else

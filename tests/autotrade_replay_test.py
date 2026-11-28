@@ -722,8 +722,9 @@ class LeadersReplayTest(unittest.TestCase):
 class CopyReplayTest(unittest.TestCase):
     """Копирование трейдеров в бэктесте (как живой бот, lv.COPY): одна позиция
     за раз; вход на открытии свечи после его новой позиции; его доливки и
-    закрытия — на открытии свечи после каждой; размер — его доля маржи и
-    плечо (не выше 10)."""
+    закрытия — на открытии свечи после каждой; плечо 10×, размер — по его
+    фактическому плечу (ликвидация как у него), не больше 90 % капитала в
+    марже; цена дошла до нашей ликвидации — позиция потеряна."""
 
     args, go = ReplayTest.args, ReplayTest.go
 
@@ -738,7 +739,7 @@ class CopyReplayTest(unittest.TestCase):
         self.tid = 3000
 
     def his(self, wallet: str, coin: str, ts: int, start: float, sz: float, side: str, px: float,
-            lev: int = 20, acct: float = 10_000.0) -> tuple:
+            lev: int = 20, acct: float = 20_000.0) -> tuple:
         self.tid += 1
         after = start + (sz if side == "B" else -sz)
         code = (1 if after > 0 else 2) if start == 0 or abs(after) > abs(start) else (3 if start > 0 else 4)
@@ -750,11 +751,13 @@ class CopyReplayTest(unittest.TestCase):
                     5.0 if i < 9 else -1.0) for i in range(10)]
 
     def test_copy_follow_and_pnl(self) -> None:
-        """Депозит 20 000: его маржа 25 % при плече 20 → наша 25 %, плечо 10 —
-        0,5 BTC по 100 000; долил на 50 % (по 101 000), закрыл половину (по
-        102 000), закрыл (по 103 000) — итог с комиссиями тейкера."""
+        """Депозит 20 000: его фактическое плечо 2,5 (0,5 BTC по 100 000 при
+        капитале 20 000) → у нас тоже: 0,5 BTC; долил (по 101 000) до плеча
+        3,7 при его капитале 20 475 — у нас капитал тоже 20 475 (+500 − 25
+        комиссии): доливаем до 0,75; закрыл половину (по 102 000), закрыл (по
+        103 000) — итог с комиссиями тейкера."""
         rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 0.5, "B", 100_000.0),
-                self.his("0xt", "BTC", T + 30 * MIN, 0.5, 0.25, "B", 101_000.0),
+                self.his("0xt", "BTC", T + 30 * MIN, 0.5, 0.25, "B", 101_000.0, acct=20_475.0),
                 self.his("0xt", "ETH", T + 45 * MIN, 0, 1.0, "B", 3000.0),        # другая бумага — не наша
                 self.his("0xt", "BTC", T + 60 * MIN, 0.75, 0.375, "A", 102_000.0),
                 self.his("0xt", "BTC", T + 90 * MIN, 0.375, 0.375, "A", 103_000.0)]
@@ -771,16 +774,16 @@ class CopyReplayTest(unittest.TestCase):
         self.assertEqual(r["summary"]["leaders"]["days"], [[self.day, 1]])
 
     def test_only_picked_one_at_a_time_and_cap(self) -> None:
-        """Не отобран — нет; пока открыта копия — других нет; его маржа — весь
-        капитал — у нас 50 %."""
+        """Не отобран — нет; пока открыта копия — других нет; его плечо 10 — у
+        нас по пределу: маржа 90 % капитала при 10×."""
         rows = [*self.picked(), *self.picked("0xu"),
                 self.his("0xz", "ETH", T - 3 * MIN, 0, 1.0, "B", 3000.0),
-                self.his("0xt", "BTC", T, 0, 1.0, "B", 100_000.0, lev=10),
+                self.his("0xt", "BTC", T, 0, 1.0, "B", 100_000.0, lev=10, acct=10_000.0),
                 self.his("0xu", "ETH", T + 3 * MIN, 0, 1.0, "B", 3000.0)]
         r = self.go(rows, step_price(100_000, []))
         [tr] = r["trades"]
         self.assertEqual((tr.coin, tr.why), ("BTC", "открыта"))
-        self.assertAlmostEqual(tr.notional, 100_000.0, msg="20 000 × 50 % × 10")
+        self.assertAlmostEqual(tr.notional, 180_000.0, msg="20 000 × 90 % × 10")
         self.assertGreater(r["skips"]["not_leader"], 0)
 
     def test_no_look_ahead_in_selection(self) -> None:
@@ -797,12 +800,48 @@ class CopyReplayTest(unittest.TestCase):
                 self.his("0xt", "ETH", T, 0, 10.0, "A", 3000.0, lev=10, acct=100_000.0),
                 self.his("0xt", "ETH", T + 30 * MIN, -10.0, 5.0, "B", 2970.0),
                 self.his("0xt", "ETH", T + 60 * MIN, -5.0, 5.0, "B", 2940.0)]
-        r = self.go(rows, lambda c, ts: 3000.0 if ts < T + 30 * MIN else 2970.0 if ts < T + 60 * MIN else 2940.0)
+        r = self.go(rows, lambda c, ts: 100_000.0 if c.startswith("BTC") else   # BTC — по своей цене: долив отсеян правилом, а не ценой
+                    3000.0 if ts < T + 30 * MIN else 2970.0 if ts < T + 60 * MIN else 2940.0)
         [tr] = r["trades"]
         self.assertEqual((tr.coin, tr.side, tr.why), ("ETH", -1, "кит вышел"))
         coins = tr.notional / 3000.0
         fees = coins * (3000 + 0.5 * 2970 + 0.5 * 2940) * 0.0005
         self.assertAlmostEqual(tr.pnl, coins / 2 * 30 + coins / 2 * 60 - fees, places=4)
+
+    def test_our_liquidation(self) -> None:
+        """Плечо по пределу (1,8 BTC на 20 000): цена −11 % — ниже нашей
+        ликвидации (~89 386): позиция потеряна по цене ликвидации, от капитала
+        — поддерживающая маржа; его закрытие потом — уже не наше."""
+        rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 1.0, "B", 100_000.0, acct=10_000.0),
+                self.his("0xt", "BTC", T + 60 * MIN, 1.0, 1.0, "A", 89_000.0)]
+        r = self.go(rows, step_price(100_000, [(T + 30 * MIN, -0.11)]))
+        [tr] = r["trades"]
+        liq = rp.core.liq_price(20_000.0 - 90.0, 100_000.0, 1.8, 1)
+        self.assertAlmostEqual(liq, 89_385.8, delta=1)
+        self.assertEqual((tr.why, tr.exit_t), ("ликвидация", T + 30 * MIN))
+        self.assertAlmostEqual(tr.exit_px, liq)
+        self.assertAlmostEqual(tr.pnl, 1.8 * (liq - 100_000.0) - 90.0, places=4)
+        self.assertAlmostEqual(20_000.0 + tr.pnl, rp.core.COPY_MMR * 1.8 * liq, places=4)
+
+    def test_add_capped_and_short_liquidation_side(self) -> None:
+        """Шорт: долил до плеча 20 — у нас до предела (9×); цена растёт —
+        ликвидация шорта выше входа (~+10,6 %): +12 % — потеряна; без долива
+        (2,5×) ликвидация дальше."""
+        rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 0.5, "A", 100_000.0),
+                self.his("0xt", "BTC", T + 30 * MIN, -0.5, 3.5, "A", 100_000.0),
+                self.his("0xt", "BTC", T + 90 * MIN, -4.0, 4.0, "B", 100_000.0)]
+        r = self.go(rows, step_price(100_000, [(T + 60 * MIN, 0.12)]))
+        [tr] = r["trades"]
+        self.assertEqual((tr.side, tr.why, tr.exit_t), (-1, "ликвидация", T + 60 * MIN))
+        self.assertAlmostEqual(tr.notional, (20_000.0 - 25.0) * 9, delta=1000)
+        self.assertGreater(tr.exit_px, 100_000.0)
+
+    def test_short_without_add_survives(self) -> None:
+        rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 0.5, "A", 100_000.0),
+                self.his("0xt", "BTC", T + 90 * MIN, -0.5, 0.5, "B", 100_000.0)]
+        r = self.go(rows, step_price(100_000, [(T + 60 * MIN, 0.12)]))
+        [tr] = r["trades"]
+        self.assertEqual(tr.why, "кит вышел", "2,5× — +12 % не ликвидация")
 
     def test_flip_exits_and_small_change_ignored(self) -> None:
         rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 0.5, "B", 100_000.0),
