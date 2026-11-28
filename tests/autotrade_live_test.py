@@ -1268,6 +1268,15 @@ class StopTest(Base):
             os.remove(os.path.join(self.dir, "live", "state.json"))
             os.remove(os.path.join(self.dir, "live", "trades.jsonl"))
 
+    def test_corrupt_record_zero_stop_and_price_is_not_stop(self) -> None:
+        """Запись испорчена в памяти (стоп и цена входа 0): у шорта «цена выше
+        нуля» — не стоп, позицию не закрываем."""
+        tr = self.enter("long_short_mode", -1)
+        tr.st["open"].update(stop=0.0, px=0.0)
+        self.price(100_000.0)
+        self.sync(tr)
+        self.assertEqual(self.exits(), [])
+
     def test_old_record_without_stop_loaded_with_stop(self) -> None:
         """Состояние прежней версии без стопа — при загрузке стоп по правилу
         (виден и во вкладке)."""
