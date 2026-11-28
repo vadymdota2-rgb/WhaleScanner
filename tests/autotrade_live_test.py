@@ -1360,14 +1360,15 @@ class AgainstTest(Base):
         self.ex.last["BTC-USDT-SWAP"] = 101_000.0   # +1 % к средней цене китов (100 000)
 
     def test_default_rules_in_code(self) -> None:
-        """Так в коде службы: AGAINST = True, CHASE = −0,01 (тесты по
-        направлению китов включают свои значения сами)."""
+        """Так в коде службы: по китам — AGAINST = False, CHASE = 0 (правило
+        владельца 28.11.2026, вечер; тесты «против китов» включают свои
+        значения сами)."""
         import ast
         with open(lv.__file__, encoding="utf-8") as f:
             tree = ast.parse(f.read())
         got = {x.id: ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
                for x in n.targets if isinstance(x, ast.Name) and x.id in ("AGAINST", "CHASE")}
-        self.assertEqual(got, {"AGAINST": True, "CHASE": -0.01})
+        self.assertEqual(got, {"AGAINST": False, "CHASE": 0.0})
 
     def test_whales_long_bot_shorts_from_plus_1pct(self) -> None:
         for mode in ("net_mode", "long_short_mode"):
