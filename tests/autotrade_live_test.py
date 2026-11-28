@@ -1446,7 +1446,7 @@ class DefaultsTest(Base):
         leaders = {x.id: ast.unparse(n.value) for n in core_tree.body if isinstance(n, ast.Assign) for x in n.targets
                    if isinstance(x, ast.Name) and (x.id.startswith("LEADER_") or x.id.startswith("TRADER_"))}
         self.assertEqual(leaders, {"LEADER_DAYS": "30", "TRADER_MIN_TRADES": "5", "TRADER_MAX_TRADES": "200",
-                                   "TRADER_WINRATE": "80", "TRADER_MAX_HOLD_MS": "24 * 3600000"})
+                                   "TRADER_WINRATE": "100", "TRADER_MAX_HOLD_MS": "24 * 3600000"})
         got_ma = [ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
                   for x in n.targets if isinstance(x, ast.Name) and x.id == "MA_REQUIRED"]
         self.assertEqual(got_ma, [True], "MA30 — главное условие")
@@ -2092,7 +2092,7 @@ class LeadersTest(Base):
 
     def leader(self, rows: list[tuple]) -> lv.Trader:
         tr = self.trader(rows)
-        self.history("0xb", 9, 10)                    # 90 % из 10 — лучший
+        self.history("0xb", 10, 10)                   # 100 % из 10 — отобран
         self.on()
         return tr
 
@@ -2122,7 +2122,7 @@ class LeadersTest(Base):
         st = self.state()
         self.assertEqual((st["leaders"]["count"], st["leaders"]["top"][0]["wallet"], st["leaders"]["top"][0]["trades"]),
                          (1, "0xb", 10))
-        self.assertTrue(any("выход — вместе с китом 0xb… (его винрейт 90 %, сделок 10)" in e for e in st["events"]))
+        self.assertTrue(any("выход — вместе с китом 0xb… (его винрейт 100 %, сделок 10)" in e for e in st["events"]))
         self.assertTrue(any("(вход не дальше 0.5 % от цены сделки;" in e for e in st["events"]))
         self.assertFalse(any("не поставлен" in e for e in st["events"]), "тейк и не пытаемся ставить")
         # Перезапуск службы: позиция без тейка (tp 0) — не «испорченная запись».
@@ -2219,7 +2219,7 @@ class LeadersTest(Base):
     def test_whale_already_closed_no_entry(self) -> None:
         make_db(self.db, self.whales())
         close_fill(self.db, 80, "0xb", "BTC", 3, self.now - MIN // 2, 5.0)
-        self.history("0xb", 9, 10)
+        self.history("0xb", 10, 10)
         okx = lv.Okx("K", "S", "P", False, self.ex)
         tr = lv.Trader(okx, lv.Signals(self.db), self.dir, clock=lambda: self.now, log=self.logs.append)
         self.on()
@@ -2271,7 +2271,7 @@ class CopyTest(Base):
         con.commit()
         con.close()
 
-    def picked(self, wallet: str = "0xt", wins: int = 9, n: int = 10) -> None:
+    def picked(self, wallet: str = "0xt", wins: int = 10, n: int = 10) -> None:
         """Его закрытые сделки до начала суток (позиция до них неизвестна — длительность не считается)."""
         for i in range(n):
             self.tid += 1
@@ -2331,11 +2331,15 @@ class CopyTest(Base):
                           "0xd": [1, 0, 0.0, 0], "0xe": [1, 0, 0.0, 0], "0xf": [1, 1, 1.0, 2 * h], "0xg": [1, 1, 1.0, 29 * h]},
                          "долгая — шорт 25 ч до разворота; лонг после разворота держится 5 ч; 0xc открыт 30 ч")
         day = 24 * h
-        pick = lv.core.pick_traders({"ok": [5, 4, 1.0, day], "all": [7, 7, 3.0, 0], "r795": [200, 159, -5.0, 0],
-                                     "few": [4, 4, 1.0, 0], "bot": [201, 201, 1.0, 0], "low": [10, 7, 9.0, 0],
-                                     "long": [10, 10, 9.0, day + 1], "none": [0, 0, 0.0, 0]})
-        self.assertEqual(sorted(pick), ["all", "ok", "r795"],
-                         "5–200 закрытий, винрейт от 80 % как во вкладке (79,5 % — 80 %), позиции не дольше суток")
+        pick = lv.core.pick_traders({"ok": [5, 5, 1.0, day], "all": [7, 7, 3.0, 0], "r995": [200, 199, 5.0, 0],
+                                     "max": [200, 200, 1.0, 0], "few": [4, 4, 1.0, 0], "bot": [201, 201, 1.0, 0],
+                                     "low": [10, 9, 9.0, 0], "long": [10, 10, 9.0, day + 1], "none": [0, 0, 0.0, 0]})
+        self.assertEqual(sorted(pick), ["all", "max", "ok"],
+                         "5–200 закрытий, винрейт 100 % точно (99,5 % — нет, хоть во вкладке и «100 %»), "
+                         "позиции закрыты в течение суток")
+        with mock.patch.object(lv.core, "TRADER_WINRATE", 80):
+            self.assertEqual(sorted(lv.core.pick_traders({"a": [5, 4, 1.0, 0], "b": [200, 159, 1.0, 0]})), ["a"],
+                             "порог — точно: 80 % проходит, 79,5 % — нет")
         self.assertEqual(lv.core.position_after(None, "1", "B"), None)
         self.assertEqual(lv.core.position_after(0, "x", "B"), None)
         self.assertEqual(lv.core.position_after(0, "1", "?"), None)
@@ -2369,11 +2373,13 @@ class CopyTest(Base):
         self.assertAlmostEqual(core.liq_price(1000.0, 100.0, 20.0, -1), 150 / (1 + mmr))
 
     def test_selection_from_db(self) -> None:
-        """Отбор из базы: позиция 25 ч — не трейдер дня; забаненный бот — нет."""
+        """Отбор из базы: позиция 25 ч — не трейдер дня; забаненный бот — нет;
+        винрейт 90 % — нет (только 100 %)."""
         tr = self.trader([])
         self.picked("0xt")
         self.picked("0xbot")
         self.picked("0xlong")
+        self.picked("0x90", wins=9)   # 90 % — уже не отбирается
         h = lv.core.HOUR_MS
         con = sqlite3.connect(self.db)
         con.execute("CREATE TABLE hl_banned (wallet TEXT PRIMARY KEY, banned_at INTEGER, trades INTEGER)")
@@ -2388,7 +2394,7 @@ class CopyTest(Base):
         tr.step()
         st = self.state()["leaders"]
         self.assertEqual((st["count"], [w["wallet"] for w in st["top"]]), (1, ["0xt"]))
-        self.assertEqual((st["top"][0]["trades"], st["top"][0]["wins"], st["top"][0]["hold_h"]), (10, 9, 0.0))
+        self.assertEqual((st["top"][0]["trades"], st["top"][0]["wins"], st["top"][0]["hold_h"]), (10, 10, 0.0))
 
     def test_copy_size_lev_and_follow(self) -> None:
         """Трейдер: лонг 0,5 BTC по 100 000, капитал 20 000 — фактическое
@@ -2635,6 +2641,49 @@ class CopyTest(Base):
         tr.step()
         self.assertEqual(self.market_orders(), [])
         self.assertEqual(self.state()["last_skip"]["code"], "whale_out")
+
+    def test_ninety_percent_closed_exits_all(self) -> None:
+        """Закрыл 90 % позиции и больше (от самой большой за копию) —
+        закрываем всё: долил до 1,0, закрыл до 0,15 (85 %) — та же доля; до
+        0,1 (ровно 90 %) — выходим целиком."""
+        tr = self.go()
+        self.his("0xt", "BTC", 0, 0.5, "B", 100_000.0, ago=MIN)
+        tr.step()
+        for szi, want in (("1.0", 100.0), ("0.15", 15.0)):
+            self.hl_orders = self.state_hl(("BTC", szi))
+            self.step(tr)
+            self.assertEqual(self.state()["open"]["size"], want, szi)
+        self.assertEqual(self.state()["open"]["copy"]["his_max"], 10**9)
+        self.hl_orders = self.state_hl(("BTC", "0.1"))
+        self.step(tr)
+        last = self.market_orders()[-1]
+        self.assertEqual((last["side"], last["sz"], last.get("reduceOnly")), ("sell", "15", True))
+        self.assertTrue(any("трейдер 0xt… закрыл 90 % BTC и больше — закрываем всё вместе с ним" in e
+                            for e in self.state()["events"]))
+        [t] = self.trades()
+        self.assertEqual(t["why"], "кит вышел")
+        self.assertIsNone(self.state()["open"])
+
+    def test_ninety_percent_closed_from_db_and_before_entry(self) -> None:
+        """Из базы: 0,5 → 0,05 — выходим целиком; по Hyperliquid при входе у
+        него осталось 10 % — не входим."""
+        tr = self.go()
+        self.his("0xt", "BTC", 0, 0.5, "B", 100_000.0, ago=MIN)
+        tr.step()
+        self.now += 1_000
+        self.his("0xt", "BTC", 0.5, 0.45, "A", 100_000.0)
+        self.step(tr)
+        self.assertEqual((self.market_orders()[-1]["sz"], self.trades()[0]["why"]), ("50", "кит вышел"))
+        self.ex = FakeOkx()
+        os.remove(self.db)
+        shutil.rmtree(os.path.join(self.dir, "live"))
+        tr = self.go()
+        self.hl_orders = self.state_hl(("BTC", "0.05"))
+        self.his("0xt", "BTC", 0, 0.5, "B", 100_000.0, ago=MIN)
+        tr.step()
+        self.assertEqual((self.market_orders(), self.state()["last_skip"]["code"]), ([], "whale_out"))
+        self.assertTrue(lv.core.copy_closed(10**8, 10**9) and not lv.core.copy_closed(10**8 + 1, 10**9))
+        self.assertTrue(lv.core.copy_closed(-10**8, -10**9), "шорт — по модулю")
 
     def test_trader_gone_by_hl_before_entry(self) -> None:
         """В базе он ещё в лонге, а по Hyperliquid уже закрыл или развернул — не входим."""

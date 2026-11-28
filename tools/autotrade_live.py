@@ -11,9 +11,10 @@
 
 Правила владельца (28.11.2026, ночь — копирование трейдеров, COPY):
 - трейдеры — как рейтинг Hyperliquid во вкладке, за 30 дней до начала суток
-  (UTC), список раз в сутки: от 5 до 200 закрытий (больше — бот), винрейт от
-  80 %, не забанен как бот, и ни одна его позиция не держалась дольше суток
-  (сейчас нет открытой старше) — core.pick_traders;
+  (UTC), список раз в сутки: от 5 до 200 закрытий (больше — бот), винрейт
+  100 % (точно — все закрытия в плюс), не забанен как бот, и каждую позицию
+  закрывает полностью в течение суток (ни одна не держалась дольше, сейчас
+  нет открытой старше) — core.pick_traders;
 - позиция бота — одна за раз (MAX_OPEN = 1): отобранный трейдер открыл
   новую позицию — входим в его сторону по рынку (IOC не дальше 0,5 % от цены
   сделки, MAX_SLIP), без фильтров (FILTERS = False);
@@ -25,8 +26,9 @@
   тогда наша ликвидация дальше его);
 - дальше — всё как он: долил — доливаем столько, чтобы ликвидация снова
   совпала с его новой (по Hyperliquid; из базы — в его пропорции), закрыл
-  часть — закрываем ту же долю, закрыл или развернул — закрываем по рынку
-  (только на закрытие);
+  часть — закрываем ту же долю, закрыл 90 % позиции и больше (от самой
+  большой за копию, core.COPY_CLOSE_PCT), закрыл всё или развернул —
+  закрываем всё по рынку (только на закрытие);
 - зеркало — по времени, а не по цене: раз в 30 секунд (COPY_POLL_SEC) его
   позиция по бумаге прямо с Hyperliquid (один кошелёк, только пока копия
   открыта) — сработал его тейк или стоп, закрыл руками, долил — мы сразу так
@@ -1341,6 +1343,10 @@ class Trader:
                         "выходим вместе с ним")
             cp["his_now"], cp["his_liq"] = abs(after), 0.0   # из базы — его ликвидации не знаем
         prev, his = num(cp.get("his_prev")) or num(cp.get("his0")), num(cp.get("his_now"))
+        peak = cp["his_max"] = int(max(num(cp.get("his_max")), num(cp.get("his0")), his))
+        if his > 0 and core.copy_closed(int(his), peak):
+            return (f"трейдер {cp['wallet'][:10]}… закрыл {core.COPY_CLOSE_PCT} % {op['coin']} и больше — "
+                    "закрываем всё вместе с ним")
         if prev > 0 and his > 0 and his != prev:
             cur = float(size_of(op.get("size")))
             target, by_liq = cur * his / prev, False
@@ -1751,12 +1757,13 @@ class Trader:
         lev, frac = LEVERAGE, MARGIN_FRAC
         if cp is not None:
             hl = self._hl_pos(str(cp["wallet"]), s["coin"])
-            if hl is not None and (hl[0] == 0 or (hl[0] > 0) != (s["side"] > 0)):
+            his_hl = int(abs(hl[0]) * NANOS) if hl is not None else 0
+            if hl is not None and (core.copy_closed(his_hl, max(his_hl, int(cp["his0"]))) or (hl[0] > 0) != (s["side"] > 0)):
                 return self._skip("whale_out", f"кит {s['wallet'][:10]}… уже закрыл {s['coin']} — не входим")
             cp = {**cp, "his_liq": hl[1] if hl is not None else 0.0, "hl_ts": now if hl is not None else 0,
-                  "hl_at": now if hl is not None else 0}
+                  "hl_at": now if hl is not None else 0, "his_max": max(his_hl, int(cp["his0"]))}
             if hl is not None:
-                cp["his_now"] = cp["his_prev"] = int(abs(hl[0]) * NANOS)
+                cp["his_now"] = cp["his_prev"] = his_hl
             n = core.copy_notional(self.equity, last, s["side"], num(cp["his_liq"]) / scale,
                                    core.his_leverage(int(cp["his0"]), num(cp.get("px")), int(num(cp.get("acct")))),
                                    LEVERAGE * COPY_MAX_MARGIN)

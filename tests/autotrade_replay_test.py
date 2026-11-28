@@ -659,7 +659,7 @@ class LeadersReplayTest(unittest.TestCase):
             self.addCleanup(patcher.stop)
         self.day = T // DAY * DAY
 
-    def history(self, wallet: str = "0xb", start: int | None = None, wins: int = 9, n: int = 10) -> list[tuple]:
+    def history(self, wallet: str = "0xb", start: int | None = None, wins: int = 10, n: int = 10) -> list[tuple]:
         start = self.day if start is None else start
         return [cls(500 + i, wallet, "ETH", 1, start - (i + 1) * 60 * MIN, 50.0 if i < wins else -10.0) for i in range(n)]
 
@@ -683,7 +683,7 @@ class LeadersReplayTest(unittest.TestCase):
         self.assertAlmostEqual(tr.exit_px, 101_000 * 0.9995)
         s = r["summary"]
         self.assertEqual(s["leaders"]["days"], [[self.day, 1]])
-        self.assertEqual(s["leaders"]["last"], [{"wallet": "0xb", "trades": 10, "wins": 9, "pnl": 440.0, "hold_h": 0.0}])
+        self.assertEqual(s["leaders"]["last"], [{"wallet": "0xb", "trades": 10, "wins": 10, "pnl": 500.0, "hold_h": 0.0}])
         self.assertEqual([(w["key"], w["trades"]) for w in s["by_wallet"]], [("0xb", 1)])
         self.assertIn("копирование лучших китов", r["text"])
 
@@ -748,7 +748,7 @@ class CopyReplayTest(unittest.TestCase):
 
     def picked(self, wallet: str = "0xt") -> list[tuple]:
         return [cls(700 + i + (100 if wallet != "0xt" else 0), wallet, "ETH", 1, self.day - (i + 1) * 60 * MIN,
-                    5.0 if i < 9 else -1.0) for i in range(10)]
+                    5.0) for i in range(10)]
 
     def test_copy_follow_and_pnl(self) -> None:
         """Депозит 20 000: его фактическое плечо 2,5 (0,5 BTC по 100 000 при
@@ -842,6 +842,19 @@ class CopyReplayTest(unittest.TestCase):
         r = self.go(rows, step_price(100_000, [(T + 60 * MIN, 0.12)]))
         [tr] = r["trades"]
         self.assertEqual(tr.why, "кит вышел", "2,5× — +12 % не ликвидация")
+
+    def test_ninety_percent_closed_exits_all(self) -> None:
+        """Долил до 1,0, закрыл до 0,15 — та же доля; до 0,1 (90 % от самой
+        большой) — закрываем всё; его остаток потом — уже не наш."""
+        rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 0.5, "B", 100_000.0),
+                self.his("0xt", "BTC", T + 30 * MIN, 0.5, 0.5, "B", 100_000.0, acct=19_975.0),   # плечо 5 — у нас тоже: 1,0 BTC
+                self.his("0xt", "BTC", T + 60 * MIN, 1.0, 0.85, "A", 100_000.0),
+                self.his("0xt", "BTC", T + 90 * MIN, 0.15, 0.05, "A", 100_000.0),
+                self.his("0xt", "BTC", T + 120 * MIN, 0.1, 0.1, "A", 100_000.0)]
+        r = self.go(rows, step_price(100_000, []))
+        [tr] = r["trades"]
+        self.assertEqual((tr.why, tr.exit_t), ("кит вышел", -(-(T + 90 * MIN + 5_000) // rp.BAR_MS) * rp.BAR_MS))
+        self.assertAlmostEqual(tr.fees, (0.5 + 0.5 + 0.85 + 0.15) * 100_000 * 0.0005, places=4)
 
     def test_flip_exits_and_small_change_ignored(self) -> None:
         rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 0.5, "B", 100_000.0),

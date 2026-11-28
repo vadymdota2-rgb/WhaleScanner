@@ -135,18 +135,20 @@ def fixed_stop(px: float, side: int, pct: float | None = None) -> float:
 
 # Трейдеры для копирования (правило владельца 28.11.2026, ночь: «у нас есть
 # рейтинг, там сотни трейдеров с винрейтом 100 % — взять всех до 80 %, …
-# сделка проходила не дольше суток»). Отбор — как рейтинг Hyperliquid во
+# сделка проходила не дольше суток»; позже — «берём всех только со 100 %
+# винрейтом, которые закрывают сделку полностью в течение дня»). Отбор — как рейтинг Hyperliquid во
 # вкладке (Wallet-Tracker whale_api.load_perp_rank): сделка — каждая строка
 # закрытия (closed_pnl не 0, flat или код 3–7), плюсовая — closed_pnl > 0;
 # от TRADER_MIN_TRADES до TRADER_MAX_TRADES сделок (больше — бот), винрейт
-# (округлённый, как во вкладке) от TRADER_WINRATE %, забаненные боты — нет.
+# от TRADER_WINRATE % — точно, без округления (100 % — ни одной сделки в
+# минус или в ноль), забаненные боты — нет.
 # Плюс стиль: ни одна его позиция не держалась дольше TRADER_MAX_HOLD_MS, и
 # сейчас нет открытой старше. Окно — LEADER_DAYS до начала суток (UTC), без
 # будущего; список — раз в сутки.
 LEADER_DAYS = 30
 TRADER_MIN_TRADES = 5
 TRADER_MAX_TRADES = 200
-TRADER_WINRATE = 80
+TRADER_WINRATE = 100
 TRADER_MAX_HOLD_MS = 24 * 3_600_000
 
 
@@ -215,11 +217,20 @@ def trader_results(rows: Iterable[Any], until: int) -> dict[str, list[float]]:
 
 def pick_traders(res: dict[str, list[float]]) -> dict[str, list[float]]:
     """Отобранные из trader_results: сделок от TRADER_MIN_TRADES до
-    TRADER_MAX_TRADES, винрейт (как во вкладке — округлённый) от
-    TRADER_WINRATE, позиции не дольше TRADER_MAX_HOLD_MS."""
+    TRADER_MAX_TRADES, винрейт от TRADER_WINRATE (точно: 100 — все сделки
+    в плюс), позиции не дольше TRADER_MAX_HOLD_MS."""
     return {w: r for w, r in res.items()
-            if TRADER_MIN_TRADES <= r[0] <= TRADER_MAX_TRADES and round(100.0 * r[1] / r[0]) >= TRADER_WINRATE
+            if TRADER_MIN_TRADES <= r[0] <= TRADER_MAX_TRADES and 100 * r[1] >= TRADER_WINRATE * r[0]
             and r[3] <= TRADER_MAX_HOLD_MS}
+
+
+COPY_CLOSE_PCT = 90   # трейдер закрыл 90 % позиции (от самой большой за копию) и больше — закрываем всё
+
+
+def copy_closed(his: int, peak: int) -> bool:
+    """Трейдер закрыл COPY_CLOSE_PCT % позиции и больше: его позиция сейчас
+    (по модулю) — не больше остатка от самой большой (целыми, без погрешности)."""
+    return abs(his) * 100 <= abs(peak) * (100 - COPY_CLOSE_PCT)
 
 
 COPY_MMR = 0.005   # поддерживающая маржа OKX (оценка; у бумаг 0,4–1 %) — в расчёте нашей ликвидации

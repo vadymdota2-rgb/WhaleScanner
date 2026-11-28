@@ -526,7 +526,8 @@ class Replay:
         по его фактическому плечу: позиция × цена / капитал из сделки); его
         следующие сделки по бумаге — на открытии свечи после каждой: долил —
         доливаем до его нового плеча, закрыл часть — закрываем ту же долю,
-        закрыл или развернул — закрываем всё; цена дошла до нашей ликвидации —
+        закрыл 90 % позиции и больше (core.COPY_CLOSE_PCT), закрыл всё или
+        развернул — закрываем всё; цена дошла до нашей ликвидации —
         позиция потеряна (как на бирже)."""
         con = core.open_ro(self.a.db)
         cur: dict[str, Any] | None = None
@@ -593,7 +594,7 @@ class Replay:
             return None
         coins = float(sz) * coin_per_contract(ins, entry)
         skip("entered")
-        return {"wallet": wallet, "coin": coin, "inst": inst, "ins": ins, "side": side, "his_prev": abs(after),
+        return {"wallet": wallet, "coin": coin, "inst": inst, "ins": ins, "side": side, "his_prev": abs(after), "his_max": abs(after),
                 "sz": sz, "coins": coins, "avg": entry, "entry_px": entry, "entry_t": t, "last_t": t,
                 "fees": coins * entry * self.a.fee_taker / 100, "realized": 0.0, "mae": 0.0, "notional": coins * entry}
 
@@ -620,7 +621,8 @@ class Replay:
         """Сделка трейдера по его бумаге: закрыл или развернул — выходим на
         открытии свечи t; долил — наш объём до его нового плеча (ликвидация —
         как у него), только вверх; закрыл часть — та же доля нашего."""
-        if after == 0 or (after > 0) != (cur["side"] > 0):
+        cur["his_max"] = max(cur["his_max"], abs(after))
+        if after == 0 or (after > 0) != (cur["side"] > 0) or core.copy_closed(after, cur["his_max"]):
             self.copy_close(cur, t, "кит вышел")
             return None
         c = self.px.candle(cur["inst"], t)
@@ -933,7 +935,8 @@ def run(a: argparse.Namespace, fetch: Fetch | None = None, now_ms: int | None = 
         + ("копирование трейдеров (за 30 дней до суток: "
            f"{core.TRADER_MIN_TRADES}–{core.TRADER_MAX_TRADES} закрытий, винрейт от {core.TRADER_WINRATE} %, позиции "
            f"не дольше {core.TRADER_MAX_HOLD_MS // core.HOUR_MS} ч): одна позиция за раз, плечо {lv.LEVERAGE}×, размер — "
-           "ликвидация как у него (по его плечу), повтор его доливок и закрытий"
+           f"ликвидация как у него (по его плечу), повтор его доливок и закрытий, закрыл {core.COPY_CLOSE_PCT} % — "
+           "закрываем всё"
            + (f"; трейдеров в сутки — от {min(d[1] for d in rp.leader_days)} до {max(d[1] for d in rp.leader_days)}"
               if rp.leader_days else "")
            if lv.COPY else
