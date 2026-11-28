@@ -1367,7 +1367,7 @@ class AgainstTest(Base):
             tree = ast.parse(f.read())
         got = {x.id: ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
                for x in n.targets if isinstance(x, ast.Name) and x.id in ("AGAINST", "CHASE")}
-        self.assertEqual(got, {"AGAINST": True, "CHASE": -0.01})
+        self.assertEqual(got, {"AGAINST": True, "CHASE": -0.02})   # правило владельца 28.11.2026: 2 % (было 1 %)
 
     def test_whales_long_bot_shorts_from_plus_1pct(self) -> None:
         for mode in ("net_mode", "long_short_mode"):
