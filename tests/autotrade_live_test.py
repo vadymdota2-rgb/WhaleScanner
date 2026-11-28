@@ -17,6 +17,7 @@ import hashlib
 import hmac
 import json
 import os
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -679,6 +680,14 @@ class SignalsTest(Base):
         [s] = sig.poll(self.now)
         self.assertEqual((s["wallet"], s["usd_against"], s["usd"]), ("0xa", 0.0, 1200.0))
         self.assertAlmostEqual(s["ref_px"], 1200 / (600 / 100_000 + 600 / 101_000), places=6)
+
+    def test_signal_volume_only_last_two_hours(self) -> None:
+        """Объём китов в сигнале — за 2 часа до его сделки: кит той же стороны
+        3 часа назад уже не в нём."""
+        sig = lv.Signals(self.db)
+        self.assertEqual(len(sig.feed([fill(1, "0xs", "BTC", 1, self.now - 3 * 60 * MIN, 9_000_000, 100_000)])), 1)
+        [s] = sig.feed([fill(2, "0xa", "BTC", 1, self.now, 1200, 100_000)])
+        self.assertEqual((s["usd"], s["whales"]), (1200.0, 1))
 
 class OrderTypeTest(Base):
     def test_entry_market_ioc_exit_limit_at_tp(self) -> None:
@@ -1854,6 +1863,7 @@ class RatingTest(Base):
         tr = self.trader([])
         self.assertEqual(tr.rating.rate("0xa"), 1.0)
         self.assertIsNone(tr.rating.rate("0xb"))
+        self.assertAlmostEqual(tr.rating.rate("0xz") or 0, 0.8, msg="сделка с pnl 0 — не плюсовая")
 
     def test_higher_rated_signal_first(self) -> None:
         """BTC — свежее, но киты без рейтинга; STX — раньше, но наш винрейт с его
@@ -1880,6 +1890,85 @@ class RatingTest(Base):
             last = json.loads(f.readlines()[-1])
         self.assertEqual(last["wallets"], ["0xb"], "сделка — киту сигнала (последний кит)")
         self.assertEqual(tr.rating.rate("0xb"), None, "у 0xb одна сделка")
+
+
+class EdgeTest(Base):
+    """Места, которые прежние сценарии не задевали (выжившие мутации CI)."""
+
+    def ioc(self) -> list[dict]:
+        return [o for o in self.ex.orders if o["ordType"] == "ioc"]
+
+    def test_whale_vwap_rounding_still_in_band(self) -> None:
+        """Вход кита — средняя 500 $ и 800 $ по 100 000: в дробях выходит
+        99 999,99999999999 — цена 100 000 ровно на его входе, а не «дальше
+        полосы»: допуск PX_EPS на погрешность дроби."""
+        tr = self.trader([fill(1, "0xa", "BTC", 1, self.now - 2 * MIN, 500, 100_000),
+                          fill(2, "0xa", "BTC", 1, self.now - MIN, 800, 100_000)])
+        self.assertLess(1300 / (0.005 + 0.008), 100_000)
+        self.on()
+        tr.step()
+        self.assertEqual(len(self.ioc()), 1, self.state().get("last_skip"))
+
+    def test_ioc_miss_waits_one_minute(self) -> None:
+        """IOC не исполнился (цена ушла) — тот же сигнал не раньше чем через
+        минуту (MISS_WAIT_MS), а не на каждом опросе."""
+        tr = self.trader(self.whales())
+        self.on()
+        real = tr.okx.order
+        moved = []
+
+        def order(body):
+            if body["ordType"] == "ioc" and not moved:
+                moved.append(1)
+                self.ex.last["BTC-USDT-SWAP"] = 100_400.0
+            return real(body)
+
+        tr.okx.order = order  # type: ignore[method-assign]
+        tr.step()
+        self.assertEqual((len(self.ioc()), self.state()["last_skip"]["code"]), (1, "limit_miss"))
+        self.ex.last["BTC-USDT-SWAP"] = 100_000.0
+        for dt in (5_000, 50_000):
+            self.now += dt
+            tr.step()
+            self.assertEqual(len(self.ioc()), 1, f"+{dt} мс — ещё ждём")
+        self.now += 6_000                             # 61 с после промаха
+        tr.step()
+        self.assertEqual(len(self.ioc()), 2, "минута прошла — снова")
+
+    def test_old_rules_block_dropped(self) -> None:
+        live = os.path.join(self.dir, "live")
+        os.makedirs(live, exist_ok=True)
+        with open(os.path.join(live, "state.json"), "w", encoding="utf-8") as f:
+            json.dump({"rules": {"AGAINST": True}, "events": []}, f)
+        tr = self.trader([])
+        tr.step()
+        self.assertNotIn("rules", self.state())
+
+    def test_fade_trade_not_rated(self) -> None:
+        """Сделка прежнего режима «против китов» (fade) закрылась — в журнале
+        с пометкой, в рейтинг кита не идёт; обычная — идёт."""
+        for fade in (True, False):
+            tr = self.trader(self.whales())
+            self.on()
+            tr.step()
+            if fade:
+                tr.st["opens"][0]["fade"] = True
+            self.ex.pos = []
+            self.ex.history = [{"instId": "BTC-USDT-SWAP", "uTime": str(self.now), "realizedPnl": "50", "closeAvgPx": "100500"}]
+            self.now += 10 * MIN
+            tr.last_sync = 0
+            tr.step()
+            with open(os.path.join(self.dir, "live", "trades.jsonl"), encoding="utf-8") as f:
+                last = json.loads(f.readlines()[-1])
+            self.assertEqual(last.get("fade"), True if fade else None)
+            self.assertEqual(tr.rating.per.get("0xb"), None if fade else [1, 1], fade)
+            self.reset()
+
+    def reset(self) -> None:
+        os.remove(self.db)
+        shutil.rmtree(os.path.join(self.dir, "live"))
+        self.ex = FakeOkx()
+        self.now = T0
 
 
 class EeaTest(Base):

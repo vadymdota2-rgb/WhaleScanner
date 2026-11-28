@@ -355,8 +355,8 @@ class ReplayTest(unittest.TestCase):
             def price(c: str, ts: int) -> float:
                 if ts < T:
                     return 99_000.0
-                if T + 7 * MIN <= ts < T + 8 * MIN:
-                    return 98_700.0
+                if T + 30 * MIN <= ts < T + 33 * MIN:
+                    return 98_700.0   # вся 3-минутная свеча (свечи теста — открытие и закрытие)
                 return 102_000.0 if ts >= T + 60 * MIN else 100_400.0
 
             r = self.go(self.whales(), price)
@@ -485,6 +485,14 @@ class ReplayTest(unittest.TestCase):
                 self.assertEqual(r["skips"].get("chase"), 1, "последняя причина ждавшего сигнала")
             os.remove(self.db)
             self.cache += str(after)
+
+    def test_whale_vwap_rounding_still_in_band(self) -> None:
+        """Вход кита 500 $ + 800 $ по 100 000 — в дробях 99 999,99999999999:
+        открытие 100 000 — в полосе (допуск PX_EPS), а не «дальше полосы»."""
+        rows = [opn(1, "0xa", "BTC", 1, T - MIN, 500, 100_000), opn(2, "0xa", "BTC", 1, T, 800, 100_000)]
+        r = self.go(rows, step_price(100_000, [(T + 60 * MIN, 0.016)]))
+        [t] = r["trades"]
+        self.assertEqual(t.why, "тейк")
 
     def test_touch_candle_only_stop(self) -> None:
         """Вход внутри свечи (касание полосы): порядок цен в ней неизвестен —
