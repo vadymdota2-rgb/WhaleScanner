@@ -357,9 +357,11 @@ class Replay:
             entry = bound   # IOC: за границу проскальзывание не идёт
         # MA30 3м — главное условие (как живой бот): MA30 пробита — лонг при
         # цене выше, шорт — ниже; MA нет или цена на ней — не входим.
-        ma = core.ma_ok(self.ma30(inst, now, last), last, side)
-        if ma is False or (ma is None and lv.MA_REQUIRED):
-            return "ma30"
+        # И MA30 15м — в ту же сторону (тренд).
+        for bar_ms in (core.MA_BAR_MS, core.MA2_BAR_MS):
+            ma = core.ma_ok(self.ma30(inst, now, last, bar_ms), last, side)
+            if ma is False or (ma is None and lv.MA_REQUIRED):
+                return "ma30"
         if self.equity <= 0:
             return "no_equity"
         sz = lv.contract_size(ins, self.equity * lv.MARGIN_FRAC * lv.LEVERAGE, last)  # как у живого бота
@@ -469,14 +471,15 @@ class Replay:
             self.wseq += 1
             heapq.heappush(self.wheap, (tt + BAR_MS, self.wseq, key, v))
 
-    def ma30(self, inst: str, now: int, last: float) -> float:
-        """MA30 графика core.MA_BAR (3 минуты) на момент now — как у живого
-        бота: 29 закрытых свечей и идущая — по цене last. Свечи нет — 0 (MA
-        нет)."""
-        cur = now // core.MA_BAR_MS * core.MA_BAR_MS
+    def ma30(self, inst: str, now: int, last: float, bar_ms: int = core.MA_BAR_MS) -> float:
+        """MA30 графика bar_ms (3 или 15 минут) на момент now — как у живого
+        бота: 29 закрытых свечей и идущая — по цене last. Закрытие свечи
+        графика — закрытие её последней 3-минутной (свой запрос 15м не нужен).
+        Свечи нет — 0 (MA нет)."""
+        cur = now // bar_ms * bar_ms
         closes = []
         for k in range(1, core.MA_BARS):
-            c = self.px.candle(inst, cur - k * core.MA_BAR_MS)
+            c = self.px.candle(inst, cur - k * bar_ms + bar_ms - BAR_MS)
             if c is None:
                 return 0.0
             closes.append(c[4])

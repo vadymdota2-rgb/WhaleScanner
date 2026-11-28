@@ -56,7 +56,8 @@ class FakeOkx:
         self.reject: dict[str, str] = {}   # бумага → код отказа OKX на ордер
         self.hold = False                  # лимиты входа висят (не исполняются сразу)
         self.book: dict[str, tuple[float, float]] = {}   # бумага → (лучшая покупка, лучшая продажа)
-        self.ma: dict[str, object] = {}    # бумага → закрытие 15-минутных свечей (MA30 ≈ оно) или свои строки
+        self.ma: dict[str, object] = {}    # бумага → закрытие свечей 3м и 15м (MA30 ≈ оно) или свои строки
+        self.ma15: dict[str, object] = {}  # бумага → свои свечи 15м (иначе — как self.ma)
 
     def __call__(self, method: str, url: str, headers: dict, body: bytes | None):
         u = urllib.parse.urlparse(url)
@@ -68,8 +69,8 @@ class FakeOkx:
         if p == "/api/v5/public/instruments":
             kind = q.get("instType", "SWAP")
             return ok([r for r in self.instr.values() if r.get("instType", "SWAP") == kind])
-        if p == "/api/v5/market/candles" and q.get("bar") == "3m":
-            got = self.ma.get(q["instId"])
+        if p == "/api/v5/market/candles" and q.get("bar") in ("3m", "15m"):
+            got = (self.ma15 if q["bar"] == "15m" and q["instId"] in self.ma15 else self.ma).get(q["instId"])
             if isinstance(got, (int, float)):
                 return ok([[str(self.n + i), "1", "1", "1", str(got), "1"] for i in range(int(q.get("limit", "30")))])
             return ok(got if isinstance(got, list) else [])
@@ -1638,7 +1639,7 @@ class StrategyTest(Base):
         tr = self.trader(self.one())
         self.on()
         tr.step()
-        self.assertEqual([c[2].get("bar") for c in self.ex.calls if c[1] == "/api/v5/market/candles"], ["3m"])
+        self.assertEqual([c[2].get("bar") for c in self.ex.calls if c[1] == "/api/v5/market/candles"], ["3m", "15m"])
 
     def test_old_stall_exit_dropped_on_load(self) -> None:
         """Выход по замедлению прежней версии (убран) — снят при загрузке:
@@ -1679,6 +1680,51 @@ class MaRequiredTest(Base):
         self.now += 5_000
         tr.step()
         self.assertEqual(len(self.market_orders()), 1)
+
+
+class Ma15Test(Base):
+    """И MA30 15-минутного графика — в ту же сторону (правило владельца
+    28.11.2026, вечер): MA30 3м пробита, а 15м — нет — не входим."""
+
+    def go(self, side: int, ma3: float, ma15: object) -> None:
+        self.ex = FakeOkx()
+        self.ex.ma["BTC-USDT-SWAP"] = ma3
+        self.ex.ma15["BTC-USDT-SWAP"] = ma15
+        tr = self.trader(self.whales(side=side))
+        self.on()
+        tr.step()
+
+    def reset(self) -> None:
+        os.remove(self.db)
+        os.remove(os.path.join(self.dir, "live", "state.json"))
+
+    def test_both_timeframes_must_agree(self) -> None:
+        for side, ma3, ma15, enters in ((1, 99_000.0, 99_000.0, True), (1, 99_000.0, 101_000.0, False),
+                                        (1, 101_000.0, 99_000.0, False),
+                                        (-1, 101_000.0, 101_000.0, True), (-1, 101_000.0, 99_000.0, False)):
+            self.go(side, ma3, ma15)
+            self.assertEqual(len(self.market_orders()), int(enters), (side, ma3, ma15))
+            if not enters:
+                sk = self.state()["last_skip"]
+                self.assertEqual(sk["code"], "ma30")
+                bad = "3m" if ma3 == ma15 or (side > 0) == (ma3 > 100_000) else "15m"
+                self.assertIn(f"{'ниже' if side > 0 else 'выше'} MA30 {bad} ", sk["why"])
+            self.reset()
+
+    def test_15m_required(self) -> None:
+        """MA30 главное условие и для 15м: свечей 15м нет — не входим."""
+        with mock.patch.object(lv, "MA_REQUIRED", True):
+            self.go(1, 99_000.0, [])
+            self.assertEqual(self.market_orders(), [])
+            self.assertIn("MA30 15m не посчитана", self.state()["last_skip"]["why"])
+            self.reset()
+            self.go(1, 99_000.0, 99_000.0)
+            self.assertEqual(len(self.market_orders()), 1)
+
+    def test_15m_request(self) -> None:
+        self.go(1, 99_000.0, 99_000.0)
+        [c] = [c for c in self.ex.calls if c[2].get("bar") == "15m"]
+        self.assertEqual((c[1], c[2]["instId"], c[2]["limit"]), ("/api/v5/market/candles", "BTC-USDT-SWAP", "30"))
 
 
 class PriorityTest(Base):

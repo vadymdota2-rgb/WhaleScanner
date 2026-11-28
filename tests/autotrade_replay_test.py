@@ -435,6 +435,42 @@ class ReplayTest(unittest.TestCase):
         [t] = r["trades"]
         self.assertEqual((t.entry_t, t.entry_px), (T + 12 * MIN, 100_300.0))
 
+    def test_ma30_15m_trend(self) -> None:
+        """MA30 15м — в ту же сторону (как живой бот): последние 1,5 часа —
+        99 000 (MA30 3м ниже цены 100 000), а раньше 101 000 — MA30 15м (7,5
+        часа) выше цены — лонг не входит; всё время 99 000 — входит. MA30 15м
+        — закрытия последних 3-минуток 15-минутных свечей."""
+        for old, want in ((101_000.0, 0), (99_000.0, 1)):
+            def price(c: str, ts: int, old: float = old) -> float:
+                if ts < T - 90 * MIN:
+                    return old
+                if ts < T:
+                    return 99_000.0
+                return 102_000.0 if ts >= T + 60 * MIN else 100_000.0
+
+            r = self.go(self.whales(), price)
+            self.assertEqual(len(r["trades"]), want, old)
+            if not want:
+                self.assertGreater(r["skips"].get("ma30", 0), 0)
+            os.remove(self.db)
+            self.cache += str(int(old))
+
+    def test_ma30_15m_closes(self) -> None:
+        """MA30 15м: 29 закрытых 15-минутных свечей (закрытие — у последней
+        3-минутки) и идущая по цене."""
+        rep = rp.Replay.__new__(rp.Replay)
+        seen: list[int] = []
+
+        class Px:
+            def candle(self, inst: str, t: int) -> list[float]:
+                seen.append(t)
+                return [t, 1.0, 1.0, 1.0, 2.0]
+
+        rep.px = Px()  # type: ignore[assignment]
+        now = 100 * 15 * MIN + 7 * MIN
+        self.assertAlmostEqual(rep.ma30("BTC-USDT-SWAP", now, 5.0, 15 * MIN), (29 * 2.0 + 5.0) / 30)
+        self.assertEqual(seen, [100 * 15 * MIN - k * 15 * MIN + 12 * MIN for k in range(1, 30)])
+
     def test_ma30_required(self) -> None:
         """MA30 — главное условие (как живой бот): цена ровно на MA30 (история
         ровно 100 000) — не входим; пробита (история 99 000) — входим."""

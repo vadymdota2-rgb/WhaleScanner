@@ -22,10 +22,10 @@
   шорт — не выше: кит не в минусе) и не дальше +0,8 % от него (CHASE); вход
   по рынку ордером IOC с границей «вход кита ± 0,8 %»; сигнал ждёт такую
   цену 10 минут от сделки кита, проверка — на каждом опросе;
-- MA30 3-минутного графика в момент входа — ГЛАВНОЕ условие (средняя 29
-  закрытий и идущая — по цене): MA30 пробита — лонг только при цене выше
-  MA30, шорт — ниже; MA нет или цена на ней — не входим; свечи не получены
-  (сбой) — не входим до следующего опроса;
+- MA30 3-минутного и 15-минутного графиков в момент входа — ГЛАВНОЕ условие
+  (средняя 29 закрытий и идущая — по цене): обе MA30 пробиты — лонг только
+  при цене выше обеих, шорт — ниже обеих; MA нет или цена на ней — не
+  входим; свечи не получены (сбой) — не входим до следующего опроса;
 - стоп — 1 % от входа КИТА (core.STOP_PCT; лонг — ниже, шорт — выше),
   ставится на входе и не меняется; цена позиции (mark) и цена сделки дошли —
   снять тейк и закрыть по рынку (только на закрытие; работает и при «Стоп»);
@@ -331,11 +331,11 @@ class Okx:
         d = self.call("GET", "/api/v5/market/ticker", {"instId": inst}, private=False)
         return max(0.0, num(d[0].get("last"))) if d and isinstance(d[0], dict) else 0.0
 
-    def ma30(self, inst: str, last: float) -> float:
-        """MA30 графика core.MA_BAR (3 минуты): средняя 30 закрытий (идущая
-        свеча — по цене last). Свечей меньше 30 или мусор — 0 (MA нет)."""
+    def ma30(self, inst: str, last: float, bar: str = core.MA_BAR) -> float:
+        """MA30 графика bar (3m или 15m): средняя 30 закрытий (идущая свеча —
+        по цене last). Свечей меньше 30 или мусор — 0 (MA нет)."""
         d = self.call_raw("GET", "/api/v5/market/candles",
-                          {"instId": inst, "bar": core.MA_BAR, "limit": str(core.MA_BARS)}, private=False)
+                          {"instId": inst, "bar": bar, "limit": str(core.MA_BARS)}, private=False)
         closes = [num(r[4], math.nan) for r in d if isinstance(r, list) and len(r) >= 5]
         if len(closes) < core.MA_BARS or not all(math.isfinite(c) and c > 0 for c in closes) or last <= 0:
             return 0.0
@@ -1276,22 +1276,24 @@ class Trader:
         self.st["skips"] = skips
 
     def ma_check(self, inst: str, last: float, side: int) -> str:
-        """MA30 3-минутного графика в момент входа — главное условие: '' —
-        MA30 пробита (лонг — цена выше, шорт — ниже), иначе — причина пропуска
-        (и когда MA нет — меньше 30 свечей — или цена ровно на ней). Свечи не
-        получены (сбой) — пропуск до следующего опроса."""
-        try:
-            ma = self.okx.ma30(inst, last)
-        except (OkxError, OSError) as e:
-            return self._skip("candles", f"{inst}: свечи OKX не получены ({str(e)[:120]}) — повтор на следующем опросе")
-        ok = core.ma_ok(ma, last, side)
-        if ok is True or (ok is None and not MA_REQUIRED):
-            return ""
-        if ok is None:
-            what = "не посчитана (свечей меньше 30)" if ma <= 0 else f"{ma:.6g} — цена {last:.6g} ровно на ней"
-            return self._skip("ma30", f"{inst}: MA30 {core.MA_BAR} {what} — MA30 должна быть пробита, не входим")
-        return self._skip("ma30", f"{inst}: цена {last:.6g} {'ниже' if side > 0 else 'выше'} MA30 {core.MA_BAR} {ma:.6g} — "
-                                  f"{'лонг' if side > 0 else 'шорт'} не входит")
+        """MA30 3-минутного и 15-минутного графиков в момент входа — главное
+        условие: '' — обе MA30 пробиты (лонг — цена выше обеих, шорт — ниже),
+        иначе — причина пропуска (и когда MA нет — меньше 30 свечей — или цена
+        ровно на ней). Свечи не получены (сбой) — пропуск до следующего опроса."""
+        for bar in (core.MA_BAR, core.MA2_BAR):
+            try:
+                ma = self.okx.ma30(inst, last, bar)
+            except (OkxError, OSError) as e:
+                return self._skip("candles", f"{inst}: свечи OKX не получены ({str(e)[:120]}) — повтор на следующем опросе")
+            ok = core.ma_ok(ma, last, side)
+            if ok is True or (ok is None and not MA_REQUIRED):
+                continue
+            if ok is None:
+                what = "не посчитана (свечей меньше 30)" if ma <= 0 else f"{ma:.6g} — цена {last:.6g} ровно на ней"
+                return self._skip("ma30", f"{inst}: MA30 {bar} {what} — MA30 должна быть пробита, не входим")
+            return self._skip("ma30", f"{inst}: цена {last:.6g} {'ниже' if side > 0 else 'выше'} MA30 {bar} {ma:.6g} — "
+                                      f"{'лонг' if side > 0 else 'шорт'} не входит")
+        return ""
 
     def _count_stops(self, why: str) -> None:
         """Стопы подряд: стоп — +1, тейк или замедление — сброс. LOSS_STREAK
