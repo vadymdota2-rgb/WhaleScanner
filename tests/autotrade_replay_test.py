@@ -913,6 +913,19 @@ class RiskReplayTest(ReplayBase):
         self.assertEqual((liq.why, liq.exit_t), ("ликвидация", T + 30 * MIN))
         self.assertEqual(doge.entry_t, T + 30 * MIN)
 
+    def test_available_margin_minus_open_positions(self) -> None:
+        """Доступная маржа — как у OKX: капитал (с нереализованным итогом)
+        минус маржа открытых. Две позиции — по 100 % стойла (его маржа — весь
+        его капитал): 2 × 20 000 $; цена −3 % — капитал 60 000 − 12 000 =
+        48 000, стойло 16 000, доступно 8 000: третья — 8 000 $ × 10, а не
+        16 000."""
+        rows = [*self.picked(), *(self.his("0xt", c, T, 0, 2.0, "B", 100_000.0) for c in ("BTC", "ETH")),
+                self.his("0xt", "SOL", T + 20 * MIN, 0, 2.0, "B", 100_000.0)]
+        r = self.go(rows, lambda c, t: 97_000.0 if c in ("BTC", "ETH") and t >= T + 10 * MIN else 100_000.0,
+                    fee_taker=0.0, fee_maker=0.0)
+        sol = next(t for t in r["trades"] if t.coin == "SOL")
+        self.assertAlmostEqual(sol.notional, 80_000.0)
+
     def test_only_coins_the_scan_sees(self) -> None:
         """Опрос по кругу видит бессрочные основной площадки и xyz: сделки
         по споту и другим HIP-3 — не сигналы (бэктест их и не считает)."""

@@ -2069,8 +2069,9 @@ class CopyTest(Base):
 
     def test_trader_gone_by_hl_before_entry(self) -> None:
         """Опрос по кругу увидел его лонг, а при входе Hyperliquid показывает,
-        что он уже закрыл или развернул, — не входим."""
-        for pos in ((("ETH", "1"),), (("BTC", "-0.5", "120000"),)):
+        что он уже закрыл, развернул или закрыл 90 % (0,04 из 0,5), — не
+        входим, сигнал снят."""
+        for pos in ((("ETH", "1"),), (("BTC", "-0.5", "120000"),), (("BTC", "0.04"),)):
             self.reset()
             self.hl_calls.clear()
             tr = self.go()
@@ -2084,6 +2085,35 @@ class CopyTest(Base):
             self.hl_orders = answer
             tr.step()
             self.assertEqual((self.market_orders(), self.state()["last_skip"]["code"]), ([], "whale_out"), pos)
+            self.assertEqual(tr.watch, {}, pos)
+
+    def test_signal_of_dropped_trader_is_not_entered(self) -> None:
+        """Ждущий сигнал трейдера, которого больше нет в отобранных (новые
+        сутки), — не вход."""
+        tr = self.go()
+        tr.step()
+        his = 5 * 10**8
+        tr.watch[("BTC", 1, "0xz")] = {"coin": "BTC", "side": 1, "ts": self.now, "wallet": "0xz", "ref_px": 100_000.0,
+                                       "copy": {"wallet": "0xz", "his0": his, "his_now": his, "ts": self.now, "lev": 10,
+                                                "acct": 20_000 * lv.NANOS, "px": 100_000.0}}
+        self.step(tr)
+        self.assertEqual(self.market_orders(), [])
+
+    def test_size_without_his_data_and_capped_by_available(self) -> None:
+        """Капитала трейдера нет ни на Hyperliquid, ни в опросе — 5 % стойла
+        × 10× (1 000 $ → 10 контрактов BTC); доступной маржи счёта 1 000 $
+        (ручная позиция заняла 59 000) — его 25 % стойла (5 000 $) урезаны до
+        неё: тоже 10 контрактов, а не 50."""
+        tr = self.go()
+        self.his("0xt", "BTC", 0, 0.5, "B", 100_000.0, ago=MIN, acct=0.0)
+        tr.step()
+        self.assertEqual(self.market_orders()[-1]["sz"], "10", "данных нет — 5 % стойла 20 000 × 10")
+        self.reset()
+        self.ex.pos.append({"instId": "PEPE-USDT-SWAP", "pos": "1", "posSide": "net", "avgPx": "0.00001",
+                            "mgnMode": "isolated", "margin": "59000"})
+        tr = self.go()
+        self.opened(tr)
+        self.assertEqual(self.market_orders()[-1]["sz"], "10", "не больше доступной маржи счёта (1 000 $ × 10)")
 
     def test_failed_resize_retried_after_20_seconds(self) -> None:
         tr = self.go()
@@ -2143,8 +2173,9 @@ class CopyTest(Base):
         self.assertEqual((cut["ordType"], cut["side"], cut["px"], cut["sz"], cut.get("reduceOnly")),
                          ("post_only", "sell", "100010", "50", True))
         self.his("0xt", "BTC", 0.5, 0.5, "A", 100_000.0)
-        self.step(tr, 30_000)   # следующий опрос его позиции — он вышел
-        self.assertEqual(cut["state"], "canceled", "выход — сначала снять лимит подстройки")
+        tr.st["opens"][0]["copy"]["hl_at"] = 0   # опрос его позиции — сразу: лимит висит 5 с, а не 20
+        self.step(tr, 5_000)
+        self.assertEqual(cut["state"], "canceled", "выход — сначала снять лимит подстройки (не ждать 20 с)")
         last = self.market_orders()[-1]
         self.assertEqual((last["ordType"], last["sz"], last.get("reduceOnly")), ("market", "100", True))
 
