@@ -67,11 +67,20 @@ def okx_candidate(coin: str) -> tuple[str, float]:
 # Плюс стиль: ни одна его позиция не держалась дольше TRADER_MAX_HOLD_MS, и
 # сейчас нет открытой старше. Окно — LEADER_DAYS до начала суток (UTC), без
 # будущего; список — раз в сутки.
+# Против «залётных» (правило владельца 29.11.2026: «недавно торганул 6 раз в
+# плюс, а потом его ликвидировало»): торгует давно — первая сделка не позже
+# TRADER_MIN_AGE_DAYS до суток отбора; не одним заходом — закрытия в
+# TRADER_MIN_DAYS разных днях; закрытий — от TRADER_MIN_TRADES (было 5); ни
+# одной ликвидации за окно; прибыль закрытий — не меньше TRADER_MIN_PF ×
+# убытков (9 мелких плюсов не прячут один огромный минус).
 LEADER_DAYS = 30
-TRADER_MIN_TRADES = 5
+TRADER_MIN_TRADES = 10
 TRADER_MAX_TRADES = 200
 TRADER_WINRATE = 90
 TRADER_MAX_HOLD_MS = 24 * 3_600_000
+TRADER_MIN_AGE_DAYS = 14
+TRADER_MIN_DAYS = 5
+TRADER_MIN_PF = 2.0
 
 
 def size_nanos(sz: Any) -> int | None:
@@ -96,11 +105,13 @@ def position_after(start: Any, sz: Any, side: Any) -> int | None:
 def trader_results(rows: Iterable[Any], until: int) -> dict[str, list[float]]:
     """Сделки кошельков (кошелёк, бумага, время, код, flat, closed_pnl,
     start_pos, размер, сторона) по кошельку, бумаге и времени → {кошелёк:
-    [сделок, плюсовых, итог $, самая долгая позиция мс]}. Длительность — от
+    [сделок, плюсовых, итог $, самая долгая позиция мс, первая сделка мс,
+    дней с закрытиями, ликвидаций, сумма плюсов $, сумма минусов $]}. Длительность — от
     сделки, открывшей позицию (было 0), до сделки, после которой 0 или
     разворот; открытая к until — до until. Откуда позиция — не видно (кошелёк
     в наблюдении позже) — её длительность не считается."""
     out: dict[str, list[float]] = {}
+    days: dict[str, set[int]] = {}
     key: tuple[str, str] | None = None
     pos: int | None = None
     opened: int | None = None
@@ -110,7 +121,8 @@ def trader_results(rows: Iterable[Any], until: int) -> dict[str, list[float]]:
             r[3] = max(r[3], till - opened)
 
     for wallet, coin, ts, code, flat, nanos, start, sz, side in rows:
-        r = out.setdefault(str(wallet), [0, 0, 0.0, 0])
+        r = out.setdefault(str(wallet), [0, 0, 0.0, 0, int(ts), 0, 0, 0.0, 0.0])
+        r[4] = min(r[4], int(ts))
         if (str(wallet), str(coin)) != key:
             if key is not None:
                 hold(out[key[0]], until)
@@ -120,6 +132,10 @@ def trader_results(rows: Iterable[Any], until: int) -> dict[str, list[float]]:
             r[0] += 1
             r[1] += pnl > 0
             r[2] += pnl / NANOS
+            r[7 if pnl > 0 else 8] += abs(pnl) / NANOS
+            days.setdefault(str(wallet), set()).add(int(ts) // DAY_MS)
+        if int(code or 0) >= LIQ_LONG:
+            r[6] += 1   # ликвидация (6, 7) или иная (8)
         was = int(start) if start is not None else pos if pos is not None else 0 if code in (OPEN_LONG, OPEN_SHORT) else None
         after = position_after(was, sz, side)
         if was is None or after is None:
@@ -134,16 +150,22 @@ def trader_results(rows: Iterable[Any], until: int) -> dict[str, list[float]]:
         pos = after
     if key is not None:
         hold(out[key[0]], until)
+    for w, d in days.items():
+        out[w][5] = len(d)
     return out
 
 
-def pick_traders(res: dict[str, list[float]]) -> dict[str, list[float]]:
-    """Отобранные из trader_results: сделок от TRADER_MIN_TRADES до
-    TRADER_MAX_TRADES, винрейт от TRADER_WINRATE (точно, без округления: 100 — все сделки
-    в плюс), позиции не дольше TRADER_MAX_HOLD_MS."""
+def pick_traders(res: dict[str, list[float]], start: int) -> dict[str, list[float]]:
+    """Отобранные из trader_results на сутки с началом start: сделок от
+    TRADER_MIN_TRADES до TRADER_MAX_TRADES, винрейт от TRADER_WINRATE
+    (точно, без округления), позиции не дольше TRADER_MAX_HOLD_MS; не
+    «залётный»: первая сделка не позже TRADER_MIN_AGE_DAYS до start,
+    закрытия — в TRADER_MIN_DAYS разных днях, ни одной ликвидации, плюсов
+    не меньше TRADER_MIN_PF × минусов."""
     return {w: r for w, r in res.items()
             if TRADER_MIN_TRADES <= r[0] <= TRADER_MAX_TRADES and 100 * r[1] >= TRADER_WINRATE * r[0]
-            and r[3] <= TRADER_MAX_HOLD_MS}
+            and r[3] <= TRADER_MAX_HOLD_MS and r[4] <= start - TRADER_MIN_AGE_DAYS * DAY_MS
+            and r[5] >= TRADER_MIN_DAYS and r[6] == 0 and r[7] >= TRADER_MIN_PF * r[8]}
 
 
 COPY_CLOSE_PCT = 90   # трейдер закрыл 90 % позиции (от самой большой за копию) и больше — закрываем всё

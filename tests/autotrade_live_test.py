@@ -251,12 +251,14 @@ class Base(unittest.TestCase):
         tr.step()
 
     def picked(self, wallet: str = "0xt", wins: int = 10, n: int = 10) -> None:
-        """Его закрытые сделки до начала суток (позиция до них неизвестна — длительность не считается)."""
+        """Его закрытые сделки до начала суток — по одной в 2 дня (давно
+        торгует, в разные дни — не «залётный»; позиция до них неизвестна —
+        длительность не считается)."""
         con = sqlite3.connect(self.db)
         for i in range(n):
             self.tid += 1
             con.execute("INSERT INTO hl_fills(tid, wallet, coin, dir_code, ts, notional_nanos, sz, closed_pnl_nanos) "
-                        "VALUES (?,?,?,?,?,?,?,?)", (self.tid, wallet, "ETH", 3, self.day - (i + 1) * 60 * MIN, 5000 * 10**9,
+                        "VALUES (?,?,?,?,?,?,?,?)", (self.tid, wallet, "ETH", 3, self.day - (i + 1) * 2 * lv.core.DAY_MS, 5000 * 10**9,
                                                     "0.05", int((5.0 if i < wins else -1.0) * 1e9)))
         con.commit()
         con.close()
@@ -1286,8 +1288,9 @@ class DefaultsTest(Base):
             core_tree = ast.parse(f.read())
         rules = {x.id: ast.unparse(n.value) for n in core_tree.body if isinstance(n, ast.Assign) for x in n.targets
                  if isinstance(x, ast.Name) and (x.id.startswith(("LEADER_", "TRADER_", "COPY_")))}
-        self.assertEqual(rules, {"LEADER_DAYS": "30", "TRADER_MIN_TRADES": "5", "TRADER_MAX_TRADES": "200",
-                                 "TRADER_WINRATE": "90", "TRADER_MAX_HOLD_MS": "24 * 3600000",
+        self.assertEqual(rules, {"LEADER_DAYS": "30", "TRADER_MIN_TRADES": "10", "TRADER_MAX_TRADES": "200",
+                                 "TRADER_WINRATE": "90", "TRADER_MAX_HOLD_MS": "24 * 3600000", "TRADER_MIN_AGE_DAYS": "14",
+                                 "TRADER_MIN_DAYS": "5", "TRADER_MIN_PF": "2.0",
                                  "COPY_CLOSE_PCT": "90", "COPY_MMR": "0.005", "COPY_RISK": "0.2"})
         for gone in ("FILTERS", "LEADERS_ONLY", "WHALE_EXIT", "COPY", "TP", "CHASE", "MA_REQUIRED", "MIN_WHALE_USD",
                      "COIN_PAUSE_MS", "LOSS_STREAK", "SIGNAL_MS", "WINDOW_MS"):
@@ -1362,21 +1365,36 @@ class CopyTest(Base):
                 ("0xf", "ADA", 2 * h, 3, 0, n, None, "1", "A"),           # закрыл (start нет — позиция по ходу): 2 ч
                 ("0xg", "DOGE", 0, 2, 0, 0, 0, "1", "A"),                 # шорт
                 ("0xg", "DOGE", h, 5, 0, n, -n, "2", "B"),                # разворот: лонг с 1 ч, держится до смены бумаги
-                ("0xc", "BTC", 0, 1, 0, 0, None, "1", "B")]               # открыта и не закрыта
-        self.assertEqual(lv.core.trader_results(rows, 30 * h),
+                ("0xc", "BTC", 0, 1, 0, 0, None, "1", "B"),               # открыта и не закрыта
+                ("0xh", "ETH", 5 * h, 1, 0, 0, 0, "1", "B"),              # открыл
+                ("0xh", "ETH", 50 * h, 6, 0, -9 * n, n, "1", "A"),        # ликвидирован: −9, на другой день
+                ("0xh", "XRP", h, 1, 0, 0, 0, "1", "B")]                  # другая бумага раньше — первая сделка
+        got = lv.core.trader_results(rows, 30 * h)
+        self.assertEqual({w: r[:4] for w, r in got.items()},
                          {"0xa": [3, 2, 6.0, 25 * h], "0xb": [1, 1, 1.0, 0], "0xc": [0, 0, 0.0, 30 * h],
-                          "0xd": [1, 0, 0.0, 0], "0xe": [1, 0, 0.0, 0], "0xf": [1, 1, 1.0, 2 * h], "0xg": [1, 1, 1.0, 29 * h]},
+                          "0xd": [1, 0, 0.0, 0], "0xe": [1, 0, 0.0, 0], "0xf": [1, 1, 1.0, 2 * h], "0xg": [1, 1, 1.0, 29 * h],
+                          "0xh": [1, 0, -9.0, 45 * h]},
                          "долгая — шорт 25 ч до разворота; лонг после разворота держится 5 ч; 0xc открыт 30 ч")
+        # [первая сделка, дней с закрытиями, ликвидаций, сумма плюсов, сумма минусов]
+        self.assertEqual(got["0xa"][4:], [0, 2, 0, 7.0, 1.0], "закрытия в 2 ч, 3 ч и 25 ч — двое суток")
+        self.assertEqual(got["0xh"][4:], [h, 1, 1, 0.0, 9.0], "ликвидация — сделка, минус и ликвидация; первая — по всем бумагам")
+        self.assertEqual(got["0xc"][4:], [0, 0, 0, 0.0, 0.0])
         day = 24 * h
-        pick = lv.core.pick_traders({"ok": [5, 5, 1.0, day], "all": [7, 7, 3.0, 0], "r895": [200, 179, 5.0, 0],
-                                     "max": [200, 200, 1.0, 0], "few": [4, 4, 1.0, 0], "bot": [201, 201, 1.0, 0],
-                                     "r90": [10, 9, 9.0, 0], "r89": [100, 89, 9.0, 0], "long": [10, 10, 9.0, day + 1],
-                                     "none": [0, 0, 0.0, 0]})
-        self.assertEqual(sorted(pick), ["all", "max", "ok", "r90"],
-                         "5–200 закрытий, винрейт от 90 % точно (89,5 % — нет, хоть во вкладке и «90 %»), "
-                         "позиции закрыты в течение суток")
+
+        def t(n: int, w: int, hold: int = 0, first: int = -20 * day, days: int = 10, liq: int = 0,
+              plus: float = 10.0, minus: float = 0.0) -> list[float]:
+            return [n, w, plus - minus, hold, first, days, liq, plus, minus]
+        pick = lv.core.pick_traders({
+            "ok": t(10, 10, hold=day), "max": t(200, 200), "few": t(9, 9), "bot": t(201, 201),
+            "r90": t(10, 9, minus=1.0), "r895": t(200, 179, minus=1.0), "long": t(10, 10, hold=day + 1),
+            "new": t(10, 10, first=-13 * day), "age14": t(10, 10, first=-14 * day),
+            "burst": t(10, 10, days=4), "days5": t(10, 10, days=5), "liq": t(10, 10, liq=1),
+            "pf": t(10, 9, plus=9.0, minus=5.0), "pf2": t(10, 9, plus=10.0, minus=5.0), "none": t(0, 0, plus=0.0)}, 0)
+        self.assertEqual(sorted(pick), ["age14", "days5", "max", "ok", "pf2", "r90"],
+                         "10–200 закрытий, винрейт от 90 % точно (89,5 % — нет), позиции закрыты за сутки; не «залётный»: "
+                         "торгует от 14 дней, закрытия в 5 разных днях, ни одной ликвидации, плюсов вдвое больше минусов")
         with mock.patch.object(lv.core, "TRADER_WINRATE", 80):
-            self.assertEqual(sorted(lv.core.pick_traders({"a": [5, 4, 1.0, 0], "b": [200, 159, 1.0, 0]})), ["a"],
+            self.assertEqual(sorted(lv.core.pick_traders({"a": t(10, 8, minus=1.0), "b": t(200, 159, minus=1.0)}, 0)), ["a"],
                              "порог — точно: 80 % проходит, 79,5 % — нет")
         self.assertEqual(lv.core.position_after(None, "1", "B"), None)
         self.assertEqual(lv.core.position_after(0, "x", "B"), None)
@@ -1914,7 +1932,7 @@ class CopyTest(Base):
         tr.step()
         self.assertEqual(self.state()["leaders"]["count"], 0)
         for i in range(10):
-            close_fill(self.db, 300 + i, "0xb", "DOGE", 3, self.day - 29 * lv.core.DAY_MS - (i + 1) * MIN, 5.0)   # в окне
+            close_fill(self.db, 300 + i, "0xb", "DOGE", 3, self.day - (19 + i) * lv.core.DAY_MS, 5.0)   # в окне, в разные дни
         self.now += lv.core.DAY_MS   # новые сутки — новый список
         tr.step()
         self.assertEqual(self.state()["leaders"]["count"], 1)

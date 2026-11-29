@@ -432,7 +432,7 @@ class Replay:
         day = now // core.DAY_MS
         if day != self.leaders_day:
             start = day * core.DAY_MS
-            self.leaders = core.pick_traders(self.sig.leader_results(start - core.LEADER_DAYS * core.DAY_MS, start))
+            self.leaders = core.pick_traders(self.sig.leader_results(start - core.LEADER_DAYS * core.DAY_MS, start), start)
             self.leaders_day = day
             self.leader_days.append([start, len(self.leaders)])
         return self.leaders
@@ -991,7 +991,9 @@ def run(a: argparse.Namespace, fetch: Fetch | None = None, now_ms: int | None = 
         "Бэктест-повтор по правилам живого бота",
         f"Период: {fmt(since)} — {fmt(now)}; капитал {a.deposit:.2f} $ → {rp.equity:.2f} $ (закрытые сделки); "
         f"копирование трейдеров (за 30 дней до суток: {core.TRADER_MIN_TRADES}–{core.TRADER_MAX_TRADES} закрытий, "
-        f"винрейт {core.TRADER_WINRATE} %, позиции не дольше {core.TRADER_MAX_HOLD_MS // core.HOUR_MS} ч): одна позиция "
+        f"винрейт {core.TRADER_WINRATE} %, позиции не дольше {core.TRADER_MAX_HOLD_MS // core.HOUR_MS} ч, торгуют от "
+        f"{core.TRADER_MIN_AGE_DAYS} дней в {core.TRADER_MIN_DAYS} разных днях, без ликвидаций, плюсы ≥ "
+        f"{core.TRADER_MIN_PF:g} × минусы): одна позиция "
         f"за раз, вход не хуже {lv.COPY_CHASE * 100:g} % от его входа (ждём до {lv.COPY_WAIT_MS // core.HOUR_MS} ч за "
         f"всеми), плечо {lv.LEVERAGE}×, размер — при его ликвидации теряем не больше {core.COPY_RISK * 100:g} % капитала "
         f"(маржа не больше {lv.COPY_MAX_MARGIN * 100:g} %), повтор его доливок и закрытий, "

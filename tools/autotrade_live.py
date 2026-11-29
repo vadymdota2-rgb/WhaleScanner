@@ -9,12 +9,14 @@
     OKX_API_KEY, OKX_API_SECRET, OKX_API_PASSPHRASE   — ключ OKX (права: только торговля)
     OKX_SIMULATED=1                                    — демо-счёт OKX (по умолчанию 0 — реальный)
 
-Правила владельца (28.11.2026, ночь; винрейт — 29.11):
+Правила владельца (28.11.2026, ночь; винрейт и «залётные» — 29.11):
 - трейдеры — как рейтинг Hyperliquid во вкладке, за 30 дней до начала суток
-  (UTC), список раз в сутки: от 5 до 200 закрытий (больше — бот), винрейт
+  (UTC), список раз в сутки: от 10 до 200 закрытий (больше — бот), винрейт
   от 90 % (точно, без округления), не забанен как бот, и каждую позицию
   закрывает полностью в течение суток (ни одна не держалась дольше, сейчас
-  нет открытой старше) — core.pick_traders;
+  нет открытой старше); не «залётный»: первая сделка — не позже 14 дней до
+  суток, закрытия — в 5 разных днях, ни одной ликвидации, плюсов не меньше
+  2 × минусов — core.pick_traders;
 - сигнал — новая позиция отобранного трейдера (сделки — из базы бота,
   только чтение); позиция бота — одна за раз (MAX_OPEN = 1);
 - вход — в его сторону по рынку не хуже 0,2 % от его цены входа
@@ -1358,14 +1360,16 @@ class Trader:
         except (OSError, sqlite3.Error) as e:
             self._log(f"[AUTO-LIVE] трейдеры не отобраны — {e}; повтор")
             return
-        self.leaders, self.leaders_day = core.pick_traders(res), day
+        self.leaders, self.leaders_day = core.pick_traders(res, start), day
         top = sorted(self.leaders.items(), key=lambda kv: (-kv[1][1] / kv[1][0], -kv[1][0]))[:30]
         self.st["leaders"] = {"day": start, "count": len(self.leaders), "wallets": len(res),
                               "top": [{"wallet": w, "trades": int(r[0]), "wins": int(r[1]), "pnl": round(r[2], 2),
                                        "hold_h": round(r[3] / core.HOUR_MS, 1)} for w, r in top]}
         self.event(f"трейдеры на сутки: {len(self.leaders)} из {len(res)} кошельков (за {core.LEADER_DAYS} дней: "
                    f"{core.TRADER_MIN_TRADES}–{core.TRADER_MAX_TRADES} закрытий, винрейт {core.TRADER_WINRATE} %, "
-                   f"позиции не дольше {core.TRADER_MAX_HOLD_MS // core.HOUR_MS} ч)")
+                   f"позиции не дольше {core.TRADER_MAX_HOLD_MS // core.HOUR_MS} ч; не «залётные»: торгуют от "
+                   f"{core.TRADER_MIN_AGE_DAYS} дней, закрытия в {core.TRADER_MIN_DAYS} разных днях, без ликвидаций, "
+                   f"плюсов не меньше {core.TRADER_MIN_PF:g} × минусов)")
 
     def _skip(self, code: str, why: str) -> str:
         """Причина пропуска: текст — вкладке, код — в счётчик за сутки."""

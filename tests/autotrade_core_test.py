@@ -86,17 +86,20 @@ class ScaleTest(unittest.TestCase):
         n = int(os.environ.get("AUTOTRADE_SCALE_ROWS", "300000"))
         now = int(time.time() * 1000)  # процесс повтора берёт «сейчас» сам
         start = now - 30 * t.DAY + 60_000
-        # Пары «открыл — закрыл в течение часа» у 2000 кошельков; у первых 300 —
-        # все закрытия в плюс (отбираются в трейдеры — повтор их копирует).
+        # Пары «открыл — закрыл в течение часа» у 2000 кошельков; у первых W —
+        # все закрытия в плюс и каждая пятая пара — их (≈ 50 закрытий за 30
+        # дней в разные дни: давние, не «залётные» — отбираются в трейдеры,
+        # повтор их копирует).
         pairs = []
+        top = max(20, n // 500)
         for _ in range(n // 2):
-            wi = r.randrange(2000)
+            wi = r.randrange(top) if r.random() < 0.2 else r.randrange(top, 2000)
             c = r.choice(coins)
             ts = start + r.randrange(now - 2 * 3_600_000 - start)
             px = 100_000.0 if c == "BTC" else 3000.0
             sz = r.choice([0.1, 0.5, 1.0])
             side = r.choice("BA")
-            pnl = 5.0 if wi < 300 else r.choice([5.0, -1.0])
+            pnl = 5.0 if wi < top else r.choice([5.0, -1.0])
             w = f"0x{wi:04x}"
             pairs.append((ts, w, c, 1 if side == "B" else 2, sz, side, px, 0.0, 0.0))
             pairs.append((ts + r.randrange(1, 3_600_000), w, c, 3 if side == "B" else 4, sz, "A" if side == "B" else "B", px,

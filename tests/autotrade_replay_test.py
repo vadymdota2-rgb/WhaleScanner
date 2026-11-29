@@ -156,7 +156,8 @@ class ReplayBase(unittest.TestCase):
                 round(start * 1e9), lev, int(acct * 1e9))
 
     def picked(self, wallet: str = "0xt") -> list[tuple]:
-        return [cls(700 + i + (100 if wallet != "0xt" else 0), wallet, "ETH", 1, self.day - (i + 1) * 60 * MIN,
+        """10 закрытий в плюс — по одному в 2 дня до суток сигнала (давно, в разные дни — не «залётный»)."""
+        return [cls(700 + i + (100 if wallet != "0xt" else 0), wallet, "ETH", 1, self.day - (i + 1) * 2 * DAY,
                     5.0) for i in range(10)]
 
     def copy(self, coin: str = "BTC", px: float = 100_000.0) -> list[tuple]:
