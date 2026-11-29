@@ -67,7 +67,8 @@ def okx_candidate(coin: str) -> tuple[str, float]:
 # и «80 %»), забаненные боты — нет.
 # Плюс стиль: ни одна его позиция не держалась дольше TRADER_MAX_HOLD_MS, и
 # сейчас нет открытой старше. Окно — LEADER_DAYS до начала суток (UTC), без
-# будущего; список — раз в сутки.
+# будущего; список — раз в сутки. Предел — 7 дней (правило владельца 29.11.2026:
+# сутки отсеивали 217 из 234 трейдеров с винрейтом от 80 %).
 # Против «залётных» (правило владельца 29.11.2026: «недавно торганул 6 раз в
 # плюс, а потом его ликвидировало»): торгует давно — первая сделка не позже
 # TRADER_MIN_AGE_DAYS до суток отбора; не одним заходом — закрытия в
@@ -78,7 +79,7 @@ LEADER_DAYS = 30
 TRADER_MIN_TRADES = 5
 TRADER_MAX_TRADES = 200
 TRADER_WINRATE = 80
-TRADER_MAX_HOLD_MS = 24 * 3_600_000
+TRADER_MAX_HOLD_MS = 7 * 24 * 3_600_000
 TRADER_MIN_AGE_DAYS = 14
 TRADER_MIN_DAYS = 5
 TRADER_MIN_PF = 2.0
@@ -174,7 +175,7 @@ def trader_rules(start: int) -> list[tuple[str, bool, Callable[[list[float]], bo
     ни одной ликвидации, плюсов не меньше TRADER_MIN_PF × минусов."""
     return [(f"{TRADER_MIN_TRADES}–{TRADER_MAX_TRADES} закрытий", False, lambda r: TRADER_MIN_TRADES <= r[0] <= TRADER_MAX_TRADES),
             (f"винрейт от {TRADER_WINRATE} %", False, lambda r: 100 * r[1] >= TRADER_WINRATE * r[0]),
-            (f"позиции не дольше {TRADER_MAX_HOLD_MS // HOUR_MS} ч", False, lambda r: r[3] <= TRADER_MAX_HOLD_MS),
+            (f"позиции не дольше {TRADER_MAX_HOLD_MS // DAY_MS} дней", False, lambda r: r[3] <= TRADER_MAX_HOLD_MS),
             (f"торгует от {TRADER_MIN_AGE_DAYS} дней", True, lambda r: r[4] <= start - TRADER_MIN_AGE_DAYS * DAY_MS),
             (f"закрытия в {TRADER_MIN_DAYS} разных днях", True, lambda r: r[5] >= TRADER_MIN_DAYS),
             ("без ликвидаций", True, lambda r: r[6] == 0),
