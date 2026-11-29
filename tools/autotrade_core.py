@@ -233,19 +233,30 @@ def liq_price(margin: float, price: float, coins: float, side: int) -> float:
     return (price - side * margin / coins) / (1 - side * COPY_MMR)
 
 
-def copy_size(avail: float, notional: float, lev: float, acct: float, margin: float = 0.0) -> tuple[float, int]:
-    """Копия трейдера (правило владельца 29.11.2026): изолированная маржа —
-    та же доля нашей доступной маржи avail, какую он вложил в позицию от
-    своего капитала acct (его маржа margin; её нет — его позиция notional / его
-    плечо lev; плечо неизвестно — notional / COPY_MAX_LEV), не больше всей;
-    плечо — его, выше COPY_MAX_LEV — COPY_MAX_LEV (неизвестно — COPY_MAX_LEV).
-    При том же плече ликвидация — как у него (у изолированной позиции она
-    зависит только от плеча). → (наша маржа $, наше плечо); его капитала нет —
-    (0, плечо)."""
+def copy_size(avail: float, notional: float, lev: float, acct: float, margin: float = 0.0,
+              cross: bool = False) -> tuple[float, int]:
+    """Копия трейдера в стойле avail (правила владельца 29.11.2026) → (наша
+    маржа $, наше плечо); его капитала acct нет — (0, плечо).
+
+    Изолированная у него — и у нас: маржа — та же доля стойла, какую он
+    вложил в позицию от своего капитала (его маржа margin; её нет — его
+    позиция notional / его плечо lev; плечо неизвестно — notional /
+    COPY_MAX_LEV), не больше всего стойла; плечо — его, выше COPY_MAX_LEV —
+    COPY_MAX_LEV (неизвестно — COPY_MAX_LEV). При том же плече ликвидация —
+    как у него (у изолированной позиции она зависит только от плеча).
+
+    Кросс у него (cross) — и у нас кросс: весь его капитал — наше стойло
+    («его 100 % депо — наши деньги одного стойла»): наша позиция — стойло ×
+    его позиция / его капитал, не больше COPY_MAX_LEV стойл; плечо на OKX —
+    COPY_MAX_LEV (у кросса оно задаёт лишь начальную маржу: позиция /
+    плечо — та маржа, что занята от стойла); ликвидацию держит весь счёт."""
     known = math.isfinite(lev) and lev >= 1
     ours = min(COPY_MAX_LEV, int(lev)) if known else COPY_MAX_LEV
     if not (math.isfinite(avail) and avail > 0 and math.isfinite(acct) and acct > 0):
-        return 0.0, ours
+        return 0.0, COPY_MAX_LEV if cross else ours
+    if cross:
+        e = notional / acct
+        return (avail * min(1.0, e / COPY_MAX_LEV), COPY_MAX_LEV) if math.isfinite(e) and e > 0 else (0.0, COPY_MAX_LEV)
     m = margin if math.isfinite(margin) and margin > 0 else notional / (lev if known else COPY_MAX_LEV)
     if not (math.isfinite(m) and m > 0):
         return 0.0, ours

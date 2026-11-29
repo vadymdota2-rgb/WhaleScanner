@@ -140,6 +140,10 @@ class ReplayBase(unittest.TestCase):
         self.market = FakeMarket(price, **(market or {}))
         return rp.run(self.args(**kw), fetch=self.market, now_ms=NOW)
 
+    def go_iso(self, rows: list[tuple], price, market: dict | None = None, **kw) -> dict:
+        """Повтор с изолированной маржой трейдеров (--margin isolated)."""
+        return self.go(rows, price, market, margin="isolated", **kw)
+
     def his(self, wallet: str, coin: str, ts: int, start: float, sz: float, side: str, px: float,
             lev: int = 10, acct: float = 20_000.0) -> tuple:
         self.tid += 1
@@ -362,7 +366,7 @@ class CopyReplayTest(ReplayBase):
         self.addCleanup(his.stop)
         rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 1.0, "B", 100_000.0),
                 self.his("0xt", "BTC", T + 60 * MIN, 1.0, 1.0, "A", 89_000.0)]
-        r = self.go(rows, step_price(100_000, [(T + 30 * MIN, -0.11)]))
+        r = self.go_iso(rows, step_price(100_000, [(T + 30 * MIN, -0.11)]))
         [tr] = r["trades"]
         liq = rp.core.liq_price(10_000.0, 100_000.0, 1.0, 1)
         self.assertAlmostEqual(liq, 90_452.3, delta=1)
@@ -381,7 +385,7 @@ class CopyReplayTest(ReplayBase):
         rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 0.5, "A", 100_000.0),
                 self.his("0xt", "BTC", T + 30 * MIN, -0.5, 3.5, "A", 100_000.0),
                 self.his("0xt", "BTC", T + 90 * MIN, -4.0, 4.0, "B", 100_000.0)]
-        r = self.go(rows, step_price(100_000, [(T + 60 * MIN, 0.12)]))
+        r = self.go_iso(rows, step_price(100_000, [(T + 60 * MIN, 0.12)]))
         [tr] = r["trades"]
         self.assertEqual((tr.side, tr.why, tr.exit_t), (-1, "ликвидация", T + 60 * MIN))
         self.assertAlmostEqual(tr.notional, 190_000.0)
@@ -528,11 +532,11 @@ class AccuracyTest(ReplayBase):
         rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 1.0, "B", 100_000.0, acct=10_000.0),
                 self.his("0xt", "BTC", T + 60 * MIN, 1.0, 1.0, "A", 100_000.0)]
         dip = step_price(100_000, [(T + 30 * MIN, -0.11), (T + 40 * MIN, 0.0)])
-        r = self.go(rows, dip, market={"mark": lambda c, t: 100_000.0})
+        r = self.go_iso(rows, dip, market={"mark": lambda c, t: 100_000.0})
         self.assertEqual([t.why for t in r["trades"]], ["трейдер вышел"], "маркировочная цена не дошла")
         for mark in (dip, "нет"):
             os.remove(self.db)
-            r = self.go(rows, step_price(100_000, []) if mark is dip else dip, market={"mark": mark})
+            r = self.go_iso(rows, step_price(100_000, []) if mark is dip else dip, market={"mark": mark})
             [tr] = r["trades"]
             self.assertEqual((tr.why, tr.exit_t), ("ликвидация", T + 30 * MIN), mark)
 
@@ -749,7 +753,8 @@ class LiveAccuracyTest(ReplayBase):
         r = self.go([*self.picked(), btc, eth, eth_out, sol, doge, doge_out],
                     lambda c, t: 101_000.0 if c.startswith("SOL") and t >= T + 90 * MIN else 100_000.0, live_dir=live)
         [tr] = r["trades"]
-        self.assertEqual((tr.coin, tr.seen_t, tr.margin_pct), ("ETH", T + 11 * MIN, 10.0))
+        self.assertEqual((tr.coin, tr.seen_t, tr.margin_pct, tr.td), ("ETH", T + 11 * MIN, 10.0, "isolated"),
+                         "вход бота: маржа, плечо и режим — как у него (режима в записи нет — изолированная)")
         self.assertAlmostEqual(tr.notional, 18_000.0, msg="маржа 10 % капитала 60 000 и плечо 3× — как у входа бота")
         self.assertEqual((r["skips"]["manual_same"], r["skips"]["off"], r["skips"]["unseen"], r["skips"]["entered"]), (1, 1, 1, 1))
         s = r["summary"]
@@ -887,16 +892,17 @@ class RiskReplayTest(ReplayBase):
     def test_size_isolated_share_and_lev(self) -> None:
         """Его плечо 10, маржа 25 % капитала — у нас 25 % × 10 = 50 000 $; его
         плечо 20 (маржа 12,5 %) — у нас 12,5 % × 10 = 25 000 $."""
-        r = self.go(self.copy(), step_price(100_000, []))
+        r = self.go_iso(self.copy(), step_price(100_000, []))
         self.assertAlmostEqual(r["trades"][0].notional, 50_000.0)
-        self.assertIn("изолированная маржа — его доля капитала от стойла, плечо — его, не выше 10×", r["text"])
+        self.assertIn("маржа — как у него: кросс — его капитал — наше стойло (не больше 10 стойл), изолированная — его доля "
+                      "капитала от стойла, плечо — его, не выше 10× (режим трейдеров без данных — изолированная)", r["text"])
         self.assertIn("3 стойла по трети капитала (в каждом одна позиция)", r["text"])
         self.assertEqual((r["summary"]["sizing"]["max_open"], r["summary"]["sizing"]["margin_mode"],
                           r["summary"]["sizing"]["max_margin_pct"]), (3, "isolated", 95.0))
         os.remove(self.db)
         rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 0.5, "B", 100_000.0, lev=20),
                 self.his("0xt", "BTC", T + 60 * MIN, 0.5, 0.5, "A", 100_000.0)]
-        r = self.go(rows, step_price(100_000, []))
+        r = self.go_iso(rows, step_price(100_000, []))
         self.assertAlmostEqual(r["trades"][0].notional, 25_000.0)
 
     def test_liquidation_frees_slot_in_its_minute(self) -> None:
@@ -907,7 +913,7 @@ class RiskReplayTest(ReplayBase):
         rows = [*self.picked(), *(self.his("0xt", c, T, 0, 0.5, "B", 100_000.0) for c in ("BTC", "ETH", "SOL")),
                 self.his("0xt", "DOGE", T + 20 * MIN, 0, 50_000.0, "B", 1.0),
                 self.his("0xz", "BTC", T + 45 * MIN, 0, 1.0, "B", 100_000.0)]   # чужая сделка — шаг повтора
-        r = self.go(rows, lambda c, t: 1.0 if c == "DOGE" else 85_000.0 if c == "BTC" and t >= T + 30 * MIN else 100_000.0)
+        r = self.go_iso(rows, lambda c, t: 1.0 if c == "DOGE" else 85_000.0 if c == "BTC" and t >= T + 30 * MIN else 100_000.0)
         liq = next(t for t in r["trades"] if t.coin == "BTC")
         doge = next(t for t in r["trades"] if t.coin == "DOGE")
         self.assertEqual((liq.why, liq.exit_t), ("ликвидация", T + 30 * MIN))
@@ -936,6 +942,26 @@ class RiskReplayTest(ReplayBase):
         r = self.go(rows, step_price(100_000, []))
         self.assertEqual((r["trades"], r["summary"]["data"]["signals"]), ([], 0))
 
+
+    def test_cross_by_default_his_capital_is_our_slot(self) -> None:
+        """Режима его маржи в базе нет — кросс (по умолчанию у Hyperliquid):
+        его капитал — наше стойло. Плечо 20, 1 BTC при капитале 20 000 —
+        позиция 5 его капиталов, у нас 5 стойл (100 000 $; изолированно было
+        бы 50 000: его доля маржи 25 % × плечо 10). Цена −12 %: изолированную
+        при 10× ликвидировало бы, кросс держит весь счёт — выходим с ним."""
+        rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 1.0, "B", 100_000.0, lev=20),
+                self.his("0xt", "BTC", T + 60 * MIN, 1.0, 1.0, "A", 88_000.0)]
+        price = lambda c, t: 88_000.0 if t >= T + 30 * MIN else 100_000.0  # noqa: E731
+        r = self.go(rows, price)
+        [tr] = r["trades"]
+        self.assertEqual((tr.td, tr.why), ("cross", "трейдер вышел"))
+        self.assertAlmostEqual(tr.notional, 100_000.0)
+        self.assertEqual(tr.margin_pct, 16.667, "начальная маржа 10 000 $ из 60 000")
+        os.remove(self.db)
+        r = self.go_iso(rows, price)
+        [tr] = r["trades"]
+        self.assertEqual((tr.td, tr.why), ("isolated", "ликвидация"))
+        self.assertAlmostEqual(tr.notional, 50_000.0)
 
     def test_trader_liquidated_we_exit(self) -> None:
         """Его плечо 20 при кросс-марже (1 BTC, капитал 6 000): его ликвидация

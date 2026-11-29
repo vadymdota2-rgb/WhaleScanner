@@ -154,7 +154,7 @@ class FakeOkx:
                                                                       else float(b["sz"])),
                                  "posSide": b.get("posSide", "net"), "avgPx": o["avgPx"], "markPx": o["avgPx"],
                                  "upl": "0", "lever": str(lever), "mgnMode": b["tdMode"], "cTime": "1",
-                                 **({"margin": str(margin)} if b["tdMode"] == "isolated" else {})})
+                                 **({"margin": str(margin)} if b["tdMode"] == "isolated" else {"imr": str(margin)})})
             self.orders.append(o)
             return ok([{"ordId": o["ordId"], "clOrdId": b.get("clOrdId", ""), "sCode": "0"}])
         if p == "/api/v5/trade/order":
@@ -222,6 +222,7 @@ class Base(unittest.TestCase):
         self.hl_calls: list[dict] = []
         self.book: dict[str, dict[str, list]] = {}   # кошелёк → бумага → [размер со знаком, средняя цена, плечо]
         self.book_acct: dict[str, float] = {}
+        self.cross: set[str] = set()   # трейдеры на кросс-марже Hyperliquid (остальные — изолированная)
         for patch in (mock.patch.object(lv.time, "sleep", lambda _s: None), mock.patch.object(lv, "SCAN_SEC", 0)):
             patch.start()
             self.addCleanup(patch.stop)
@@ -246,7 +247,8 @@ class Base(unittest.TestCase):
         pos = [(c, p) for c, p in self.book.get(payload["user"], {}).items() if (c.split(":", 1)[0] if ":" in c else "") == dex]
         return {"marginSummary": {"accountValue": repr(self.book_acct.get(payload["user"], 0.0))},
                 "assetPositions": [{"type": "oneWay", "position": {
-                    "coin": c, "szi": repr(p[0]), "entryPx": repr(p[1]), "leverage": {"type": "isolated", "value": p[2]},
+                    "coin": c, "szi": repr(p[0]), "entryPx": repr(p[1]),
+                    "leverage": {"type": "cross" if payload["user"] in self.cross else "isolated", "value": p[2]},
                     "marginUsed": repr(abs(p[0]) * p[1] / p[2])}} for c, p in pos]}
 
     def trader(self) -> lv.Trader:
@@ -365,7 +367,7 @@ class Base(unittest.TestCase):
         self.ex = FakeOkx()
         self.now = T0
         self.hl_orders = BOOK
-        self.book, self.book_acct = {}, {}
+        self.book, self.book_acct, self.cross = {}, {}, set()
 
 
 class SignTest(unittest.TestCase):
@@ -1553,6 +1555,14 @@ class CopyTest(Base):
             self.assertEqual(core.copy_size(avail, 5_000.0, 5, acct)[0], 0.0, (avail, acct))
         self.assertEqual(core.copy_size(1_000.0, math.nan, 5, 10_000.0), (0.0, 5))
         self.assertEqual(core.copy_size(1_000.0, 0.0, 5, 10_000.0, margin=math.nan), (0.0, 5))
+        # Кросс у него — его капитал — наше стойло: позиция — стойло × его позиция /
+        # его капитал (не больше 10 стойл), плечо на OKX — 10 (начальная маржа).
+        self.assertEqual(core.copy_size(20_000.0, 100_000.0, 20, 20_000.0, cross=True), (10_000.0, 10), "его 5× капитала — наши 5 стойл")
+        self.assertEqual(core.copy_size(20_000.0, 10_000.0, 3, 100_000.0, margin=9e9, cross=True), (200.0, 10),
+                         "его 0,1 капитала — 0,1 стойла; его плечо и маржа ни при чём")
+        self.assertEqual(core.copy_size(20_000.0, 1e9, 50, 20_000.0, cross=True), (20_000.0, 10), "не больше 10 стойл")
+        for notional, acct in ((0.0, 10_000.0), (math.nan, 10_000.0), (5_000.0, 0.0)):
+            self.assertEqual(core.copy_size(1_000.0, notional, 5, acct, cross=True), (0.0, 10), (notional, acct))
         # Изолированная позиция при плече 10: ликвидация ≈ −9,5 % (у него при том же плече — там же).
         mmr = core.COPY_MMR
         self.assertAlmostEqual(core.liq_price(10.0, 100.0, 1.0, 1), 90 / (1 - mmr))
@@ -2086,6 +2096,30 @@ class CopyTest(Base):
             tr.step()
             self.assertEqual((self.market_orders(), self.state()["last_skip"]["code"]), ([], "whale_out"), pos)
             self.assertEqual(tr.watch, {}, pos)
+
+    def test_cross_trader_his_capital_is_our_slot(self) -> None:
+        """Трейдер на кросс-марже (Hyperliquid: leverage.type cross) — и мы
+        кросс (правило владельца 29.11.2026: «его 100 % депо — наши деньги
+        одного стойла»): 1 BTC при капитале 20 000 — его позиция 5 капиталов,
+        у нас 5 стойл (20 000 × 5 = 100 000 $ = 100 контрактов), плечо на OKX
+        — 10 в режиме cross (без стороны), начальная маржа — 10 000 $ (половина
+        стойла); в записи позиции и сделки — cross."""
+        tr = self.go()
+        self.cross.add("0xt")
+        self.his("0xt", "BTC", 0, 1.0, "B", 100_000.0, ago=MIN, lev=20)
+        tr.step()
+        [m] = self.market_orders()
+        self.assertEqual((m["tdMode"], m["sz"]), ("cross", "100"))
+        lever = [c[2] for c in self.ex.calls if c[1] == "/api/v5/account/set-leverage"]
+        self.assertEqual(lever, [{"instId": "BTC-USDT-SWAP", "lever": "10", "mgnMode": "cross"}])
+        op = self.open()
+        self.assertEqual((op["td"], op["lev"], op["margin_pct"]), ("cross", 10, 16.67), "10 000 $ из 60 000")
+        self.assertTrue(any("кросс (его капитал — стойло)" in e for e in self.state()["events"]))
+        tr.sync()
+        self.assertAlmostEqual(tr.available(), 50_000.0, msg="у кросса занята начальная маржа (imr)")
+        self.his("0xt", "BTC", 1.0, 1.0, "A", 100_000.0)
+        self.step(tr)
+        self.assertEqual((self.market_orders()[-1]["tdMode"], self.trades()[-1]["td"]), ("cross", "cross"))
 
     def test_signal_of_dropped_trader_is_not_entered(self) -> None:
         """Ждущий сигнал трейдера, которого больше нет в отобранных (новые

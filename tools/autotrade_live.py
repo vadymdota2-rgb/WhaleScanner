@@ -32,12 +32,16 @@
   позицию (COPY_WAIT_MS), за всеми отобранными сразу: первая бумага, где цена дошла, —
   вход, остальные сигналы снимаются; трейдер вышел (или закрыл 90 %), пока
   ждали, — его сигнал снят;
-- маржа — всегда изолированная (правило владельца 29.11.2026): та же доля
-  стойла (трети капитала на входе), какую он вложил в позицию от своего
-  капитала; плечо — его, выше 10× — 10× (core.COPY_MAX_LEV), так что
-  ликвидация — как у него (core.copy_size); его маржа, плечо и капитал — с
-  Hyperliquid в момент входа (не ответил — из опроса по кругу); его данных
-  нет совсем — 5 % стойла × 10×; не больше доступной маржи счёта;
+- маржа — как у него (правила владельца 29.11.2026, core.copy_size): у
+  него изолированная — и у нас: та же доля стойла (трети капитала на входе),
+  какую он вложил в позицию от своего капитала, плечо — его, выше 10× — 10×
+  (core.COPY_MAX_LEV), так что ликвидация — как у него; у него кросс — и у
+  нас кросс, а весь его капитал — наше стойло («его 100 % депо — наши деньги
+  одного стойла»): позиция — стойло × его позиция / его капитал (не больше
+  10 стойл), плечо на OKX — 10 (начальная маржа), ликвидацию держит весь
+  счёт; его маржа, плечо, режим и капитал — с Hyperliquid в момент входа (не
+  ответил — из опроса по кругу); его данных нет совсем — 5 % стойла × 10×,
+  изолированная; не больше доступной маржи счёта;
 - держим, сколько держит он: своего выхода по времени нет (правило
   владельца 29.11.2026: «полностью следуем за трейдером»);
 - дальше — всё как он: долил — доливаем в его пропорции, пока маржа позиции
@@ -251,8 +255,8 @@ DEC_MAX = Decimal("1e15")  # параметр бумаги больше — не
 
 
 def td_of(op: dict[str, Any]) -> str:
-    """Режим маржи позиции бота для её ордеров: новые копии — изолированная;
-    записи прежних версий (кросс) — кросс."""
+    """Режим маржи позиции бота для её ордеров: как у трейдера при входе
+    (isolated или cross); записи без режима (прежние версии) — кросс."""
     return "isolated" if op.get("td") == "isolated" else "cross"
 
 
@@ -371,10 +375,12 @@ class Okx:
         return [p for p in self.call("GET", "/api/v5/account/positions")
                 if isinstance(p, dict) and num(p.get("pos")) != 0]
 
-    def set_leverage(self, inst: str, lever: int, pos_side: str = "") -> None:
-        """Плечо изолированной маржи по бумаге (в режиме long/short — по стороне)."""
+    def set_leverage(self, inst: str, lever: int, pos_side: str = "", mode: str = "isolated") -> None:
+        """Плечо по бумаге в режиме маржи mode (isolated — по стороне в режиме
+        long/short; cross — на бумагу)."""
         self.call("POST", "/api/v5/account/set-leverage",
-                  body={"instId": inst, "lever": str(lever), "mgnMode": "isolated", **({"posSide": pos_side} if pos_side else {})})
+                  body={"instId": inst, "lever": str(lever), "mgnMode": mode,
+                        **({"posSide": pos_side} if pos_side and mode == "isolated" else {})})
 
     def order(self, body: dict[str, Any]) -> str:
         d = self.call("POST", "/api/v5/trade/order", body=body)
@@ -1090,7 +1096,7 @@ class Trader:
                  else "трейдер вышел" if isinstance(op.get("exit"), dict) else "закрыта",
                  **({"wallet": op["wallet"]} if isinstance(op.get("wallet"), str) and op["wallet"] else {}),
                  # для сверки с бэктестом: когда бот увидел его позицию, наша маржа и плечо, цена на решении
-                 **{k: op[k] for k in ("sig_ts", "margin_pct", "lev", "px_dec") if k in op}}
+                 **{k: op[k] for k in ("sig_ts", "margin_pct", "lev", "px_dec", "td") if k in op}}
         with open(os.path.join(self.dir, "trades.jsonl"), "a", encoding="utf-8") as f:
             f.write(json.dumps(trade, ensure_ascii=False) + "\n")
         self.st["opens"] = [o for o in self.st["opens"] if (o["inst"], o["side"]) != (op["inst"], op["side"])]
@@ -1213,10 +1219,10 @@ class Trader:
         cp["his_now"] = int(abs(szi) * core.NANOS)
         return ""
 
-    def _hl_state(self, wallet: str, dex: str = "") -> tuple[dict[str, tuple[Decimal, float, float, float]], float] | None:
+    def _hl_state(self, wallet: str, dex: str = "") -> tuple[dict[str, tuple[Decimal, float, float, float, bool]], float] | None:
         """Позиции кошелька прямо с Hyperliquid (основная площадка или HIP-3
         dex): {бумага: (размер со знаком, его средняя цена входа, плечо, маржа
-        позиции $)} и капитал $ (0 — чего-то нет). Не ответил, ответ не похож
+        позиции $, кросс ли)} и капитал $ (0 — чего-то нет). Не ответил, ответ не похож
         на состояние счёта или размер — мусор — None (как было: по сбою ни
         позицию не закрываем, ни входим)."""
         try:
@@ -1227,7 +1233,7 @@ class Trader:
         if not (isinstance(got, dict) and isinstance(got.get("marginSummary"), dict)
                 and isinstance(got.get("assetPositions"), list)):
             return None
-        out: dict[str, tuple[Decimal, float, float, float]] = {}
+        out: dict[str, tuple[Decimal, float, float, float, bool]] = {}
         for ap in got["assetPositions"]:
             pos = ap.get("position") if isinstance(ap, dict) else None
             if not (isinstance(pos, dict) and isinstance(pos.get("coin"), str)):
@@ -1241,17 +1247,19 @@ class Trader:
             lv_ = pos.get("leverage")
             out[pos["coin"]] = (szi, max(0.0, num(pos.get("entryPx"))),
                                 max(0.0, num(lv_.get("value"))) if isinstance(lv_, dict) else 0.0,
-                                max(0.0, num(pos.get("marginUsed"))))
+                                max(0.0, num(pos.get("marginUsed"))),
+                                isinstance(lv_, dict) and lv_.get("type") == "cross")
         return out, max(0.0, num(got["marginSummary"].get("accountValue")))
 
-    def _hl_pos(self, wallet: str, coin: str) -> tuple[Decimal, float, float, float] | None:
+    def _hl_pos(self, wallet: str, coin: str) -> tuple[Decimal, float, float, float, bool] | None:
         """Позиция кошелька по бумаге прямо с Hyperliquid: (размер со знаком,
-        плечо, маржа позиции $, капитал $ — 0, если чего-то нет); сбой — None."""
+        плечо, маржа позиции $, капитал $ — 0, если чего-то нет, кросс ли);
+        сбой — None."""
         got = self._hl_state(wallet, coin.split(":", 1)[0] if ":" in coin else "")
         if got is None:
             return None
         p = got[0].get(coin)
-        return (p[0], p[2], p[3], got[1]) if p is not None else (Decimal(0), 0.0, 0.0, got[1])
+        return (p[0], p[2], p[3], got[1], p[4]) if p is not None else (Decimal(0), 0.0, 0.0, got[1], False)
 
     def scan(self) -> list[dict[str, Any]]:
         """Отобранные трейдеры — прямо с Hyperliquid по кругу: один кошелёк
@@ -1274,7 +1282,7 @@ class Trader:
         w = wallets[m % len(wallets)]
         for k in [k for k in self.scan_pos if k not in self.leaders]:
             del self.scan_pos[k]   # не отобран больше — его позиции не нужны
-        pos: dict[str, tuple[Decimal, float, float, float, float]] = {}
+        pos: dict[str, tuple[Decimal, float, float, float, bool, float]] = {}
         for dex in SCAN_DEXES:
             got = self._hl_state(w, dex)
             if got is None:
@@ -1294,14 +1302,14 @@ class Trader:
         prev = self.scan_pos.get(w)
         self.scan_pos[w] = {c: p[0] for c, p in pos.items()}
         out: list[dict[str, Any]] = []
-        for coin, (szi, px, lev, _margin, acct) in pos.items() if prev is not None else ():
+        for coin, (szi, px, lev, _margin, cross, acct) in pos.items() if prev is not None else ():
             was = prev.get(coin, Decimal(0)) if prev is not None else Decimal(0)
             if szi == 0 or not px > 0 or not scanned(coin) or (was != 0 and (was > 0) == (szi > 0)):
                 continue
             his = int(abs(szi) * NANOS)
             out.append({"coin": coin, "side": 1 if szi > 0 else -1, "ts": now, "wallet": w, "ref_px": px,
                         "copy": {"wallet": w, "his0": his, "his_now": his, "ts": now, "lev": int(lev),
-                                 "acct": int(acct * NANOS), "px": px}})
+                                 "acct": int(acct * NANOS), "px": px, "cross": cross}})
         return out
 
     def _copy_resize(self, op: dict[str, Any], target: float) -> str:
@@ -1585,8 +1593,9 @@ class Trader:
         if avail <= 0:
             return self._skip("no_equity", "доступной маржи нет" if self.equity > 0 else "капитал счёта 0")
         # Размер (core.copy_size): стойло — треть капитала, для сигнала это весь
-        # депозит; изолированная маржа — его доля капитала в этой позиции от
-        # стойла, плечо — его (не выше 10×); его маржа, плечо и капитал — с
+        # депозит; у него изолированная — его доля капитала в этой позиции от
+        # стойла, плечо — его (не выше 10×); кросс — его капитал — наше стойло
+        # (кросс на OKX, плечо 10); его маржа, плечо, режим и капитал — с
         # Hyperliquid сейчас, не ответил — из опроса по кругу; он уже вышел (или
         # закрыл 90 %) — не входим; его данных нет — 5 % стойла × 10×; не больше
         # доступной маржи счёта.
@@ -1597,14 +1606,17 @@ class Trader:
         cp = {**cp, "hl_at": now if hl is not None else 0, "his_max": max(his_hl, int(cp["his0"]))}
         if hl is not None:
             cp["his_now"] = cp["his_prev"] = his_hl
-        his_n = int(cp["his0"]) / NANOS * num(cp.get("px"))
+        his_n = (his_hl or int(cp["his0"])) / NANOS * num(cp.get("px"))
         slot, cap = self.free_slot(), self.equity / MAX_OPEN
         if hl is not None and hl[1] > 0 and hl[2] > 0 and hl[3] > 0:   # с Hyperliquid — всё сразу
-            margin, lev = core.copy_size(cap, his_n, hl[1], hl[3], hl[2])
+            cross = hl[4]
+            margin, lev = core.copy_size(cap, his_n, hl[1], hl[3], hl[2], cross=cross)
         else:
-            margin, lev = core.copy_size(cap, his_n, num(cp.get("lev")), num(cp.get("acct")) / NANOS)
+            cross = cp.get("cross") is True
+            margin, lev = core.copy_size(cap, his_n, num(cp.get("lev")), num(cp.get("acct")) / NANOS, cross=cross)
         if margin <= 0:
-            margin, lev = cap * MARGIN_FRAC, LEVERAGE
+            margin, lev, cross = cap * MARGIN_FRAC, LEVERAGE, False
+        td = "cross" if cross else "isolated"   # как у трейдера: кросс — его капитал — наше стойло
         margin = min(margin, avail)
         frac = margin / self.equity
         notional = margin * lev
@@ -1619,17 +1631,17 @@ class Trader:
         cl = f"{TAG}in{now % 10**12}"
         try:
             ps = str(self._ps(s["side"]).get("posSide", ""))
-            if self.lever_set.get(f"{inst}:{ps}") != lev:
-                self.okx.set_leverage(inst, lev, ps)
-                self.lever_set[f"{inst}:{ps}"] = lev
+            if self.lever_set.get(f"{inst}:{ps}:{td}") != lev:
+                self.okx.set_leverage(inst, lev, ps, td)
+                self.lever_set[f"{inst}:{ps}:{td}"] = lev
             # Сначала — запись «входим» (если служба упадёт посреди, при старте
             # ордер найдётся по clOrdId, а не будет повторён).
             self.st["entering"] = {"inst": inst, "cl": cl, "at": now, "coin": s["coin"], "side": s["side"],
                                    "ref_px": ref, "last": last, "ordered": fmt_dec(sz), "wallet": s["wallet"], "margin_frac": frac,
-                                   "lev": lev, "slot": slot, "slot_cap": round(cap, 4),
+                                   "lev": lev, "td": td, "slot": slot, "slot_cap": round(cap, 4),
                                    "copy": cp}
             self.save()
-            self.okx.order({"instId": inst, "tdMode": "isolated", "side": "buy" if s["side"] > 0 else "sell",
+            self.okx.order({"instId": inst, "tdMode": td, "side": "buy" if s["side"] > 0 else "sell",
                             "ordType": "market", "sz": fmt_dec(sz), "clOrdId": cl, **self._ps(s["side"])})
         except OkxError as e:
             if self.st.get("entering") and not (e.code.isdigit() and len(e.code) == 5):
@@ -1659,7 +1671,8 @@ class Trader:
         if (self.st.get("key_problem") or {}).get("market") == inst_type(inst):
             self.st.pop("key_problem", None)  # ордер на этом рынке принят — ключ в порядке
         self.event(f"вход {inst} {'лонг' if s['side'] > 0 else 'шорт'} по рынку {fmt_dec(sz)}, цена {last:.6g} "
-                   f"(не хуже {COPY_CHASE * 100:g} % от входа трейдера; стойло {slot + 1}: изолированная маржа {margin:.2f} $ — "
+                   f"(не хуже {COPY_CHASE * 100:g} % от входа трейдера; стойло {slot + 1}: "
+                   f"{'кросс (его капитал — стойло), начальная маржа' if cross else 'изолированная маржа'} {margin:.2f} $ — "
                    f"{frac * 100:.3g} % капитала, плечо {lev}×)")
         self.save()
         # Исполнился (обычно сразу) — позиция сейчас; иначе — на сверке.
@@ -1708,7 +1721,8 @@ class Trader:
               "px_dec": ref,   # цена OKX на решении — для бэктеста: проскальзывание рыночного ордера
               "notional": round(float(got) * ct * (1 if in_usd else fill_px), 2),
               "in_id": str(o.get("ordId") or ""), "margin_pct": round(num(e.get("margin_frac"), MARGIN_FRAC) * 100, 2),
-              "lev": int(num(e.get("lev"), LEVERAGE)) or LEVERAGE, "td": "isolated", "fee_in": num(o.get("fee")),
+              "lev": int(num(e.get("lev"), LEVERAGE)) or LEVERAGE, "td": "cross" if e.get("td") == "cross" else "isolated",
+              "fee_in": num(o.get("fee")),
               "slot": int(num(e.get("slot"), -1)) if num(e.get("slot"), -1) >= 0 else self.free_slot(),
               "slot_cap": num(e.get("slot_cap")) or self.equity / MAX_OPEN,
               **({"sig_ts": int(num(e["copy"].get("ts")))} if isinstance(e.get("copy"), dict) else {}),
