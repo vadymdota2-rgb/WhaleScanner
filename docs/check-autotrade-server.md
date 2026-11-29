@@ -104,16 +104,16 @@ cp -r ~/WalletTracker/tests "$T/wt/"
 (cd "$T/ws/tools" && python3 - <<'EOF'
 import autotrade_live as lv
 want = {"MATCH_TOL": 0.10, "FRESH_MS": 600_000, "COPY_WAIT_MS": 7_200_000, "MARGIN_FRAC": 0.05, "LEVERAGE": 10,
-        "MAX_OPEN": 1, "ENTRY_WAIT_MS": 60_000, "MAX_SLIP": 0.005, "COPY_CHASE": 0.002, "COPY_MAX_MARGIN": 0.2,
+        "MAX_OPEN": 10, "OPENS_KEEP": 12, "ENTRY_WAIT_MS": 60_000, "MAX_SLIP": 0.005, "COPY_CHASE": 0.002,
         "COPY_MIN_STEP": 0.05, "COPY_POLL_SEC": 30}
-gone = [k for k in ("COPY_MAX_HOLD_MS", "HOLD_WHY", "FILTERS", "LEADERS_ONLY", "WHALE_EXIT", "COPY", "TP", "CHASE", "MA_REQUIRED", "MIN_WHALE_USD",
+gone = [k for k in ("COPY_MAX_MARGIN", "COPY_MAX_HOLD_MS", "HOLD_WHY", "FILTERS", "LEADERS_ONLY", "WHALE_EXIT", "COPY", "TP", "CHASE", "MA_REQUIRED", "MIN_WHALE_USD",
                     "COIN_PAUSE_MS", "LOSS_STREAK", "SIGNAL_MS", "WINDOW_MS") if hasattr(lv, k)]
-gone += [k for k in ("STOP_PCT", "Rating", "Window", "ma_ok", "fixed_stop", "MA_BARS", "margin_share") if hasattr(lv.core, k)]
+gone += [k for k in ("COPY_RISK", "copy_notional", "his_leverage", "STOP_PCT", "Rating", "Window", "ma_ok", "fixed_stop", "MA_BARS", "margin_share") if hasattr(lv.core, k)]
 assert not gone, f"прежних стратегий в коде быть не должно: {gone}"
 bad = {k: (getattr(lv, k), v) for k, v in want.items() if getattr(lv, k) != v}
 c = lv.core
-if c.COPY_MMR != 0.005 or c.COPY_CLOSE_PCT != 90 or c.COPY_RISK != 0.2:
-    bad["размер копии — риск 20 % при его ликвидации, закрыл 90 % — всё"] = (c.COPY_MMR, c.COPY_CLOSE_PCT, c.COPY_RISK)
+if c.COPY_MMR != 0.005 or c.COPY_CLOSE_PCT != 90 or c.COPY_MAX_LEV != 10:
+    bad["копия — плечо не выше 10×, закрыл 90 % — всё"] = (c.COPY_MMR, c.COPY_CLOSE_PCT, c.COPY_MAX_LEV)
 lead = (c.LEADER_DAYS, c.TRADER_MIN_TRADES, c.TRADER_MAX_TRADES, c.TRADER_WINRATE, c.TRADER_MAX_HOLD_MS,
         c.TRADER_MIN_AGE_DAYS, c.TRADER_MIN_DAYS, c.TRADER_MIN_PF)
 if lead != (30, 5, 200, 80, 604_800_000, 14, 2, 2.0):
@@ -128,20 +128,19 @@ EOF
 начала суток (UTC), список раз в сутки: 5–200 закрытий (больше — бот),
 винрейт от 80 % (точно, без округления; 29.11 — было 100 %, потом 90 %), не забанен, не «залётный» (торгует от
 14 дней, закрытия в 2 разных днях, без ликвидаций, плюсы ≥ 2 × минусы), и каждую позицию
-закрывает полностью в течение 7 дней (сейчас нет открытой старше 7 дней); одна
-позиция бота за раз; трейдер открыл новую позицию — вход сразу в его
+закрывает полностью в течение 7 дней (сейчас нет открытой старше 7 дней); до 10
+позиций бота сразу, по одной на бумагу; трейдер открыл новую позицию — вход сразу в его
 сторону рыночным ордером, когда цена не хуже 0,2 % от его цены входа (цена
 дальше — ждём до 2 часов за всеми трейдерами сразу, входим в первую
-бумагу, где цена дошла), без фильтров; плечо
-10×, размер — при его ликвидации теряем не больше 20 % капитала (маржа не
-больше 20 %; 29.11.2026 — было «ликвидация как у него, маржа до 90 %»: в
-бэктесте одна ликвидация сняла 95 % капитала); выхода по времени нет —
-держим, сколько держит он (29.11.2026); его доливки — до того же риска, частичные закрытия — в той же доле
+бумагу, где цена дошла), без фильтров; маржа — изолированная (29.11.2026):
+та же доля доступной маржи, какую он вложил в позицию от своего капитала,
+плечо — его, выше 10× — 10×; выхода по времени нет — держим, сколько держит
+он; его доливки — в его пропорции (сколько хватит доступной маржи), частичные закрытия — в той же доле
 (разница от 5 %), закрыл 90 % и больше, закрыл всё или развернул —
 закрываем всё по рынку; зеркало — по времени: раз в 30
 секунд его позиция прямо с Hyperliquid (только по трейдеру открытой
 копии) — сработал его тейк или стоп, закрыл, долил — мы так же сразу;
-своих тейка и стопа нет; кросс. Прежних стратегий (сильная сторона китов,
+своих тейка и стопа нет. Прежних стратегий (сильная сторона китов,
 MA30, свой тейк и стоп, рейтинг, паузы) в коде нет.
 Трейдеры дня — в state.json («leaders»: сколько и первые 30, с самой долгой
 позицией).

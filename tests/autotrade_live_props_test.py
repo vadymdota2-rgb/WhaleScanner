@@ -50,8 +50,12 @@ def rnd_garbage(r: random.Random):
 
 class PropsTest(Base):
     def test_entry_size_and_bound_properties(self) -> None:
+        """Вход: изолированная маржа — его доля капитала от нашей доступной
+        (core.copy_size: с Hyperliquid — его маржа, плечо и капитал; нет — из
+        его сделки в базе; ничего — 5 % × 10×), плечо — его, не выше 10×;
+        объём — на шаге бумаги; маржа не больше доступной."""
         r = random.Random(20261128)
-        entered = shared = by_liq = 0
+        entered = shared = by_hl = capped = 0
         for case in range(PROPS):
             self.reset()
             self.ex = FakeOkx(r.choice(["net_mode", "long_short_mode"]))
@@ -71,52 +75,62 @@ class PropsTest(Base):
             self.ex.last = {inst: price}
             self.ex.eq = r.choice([0.0, 50.0, 1000.0, 20_000.0, 1e6 * r.random()])
             manual = r.choice([None] * 7 + ["other", "other", "same"])
+            used = 0.0
             if manual:
+                used = r.choice([0.0, self.ex.eq * r.random()])   # ручная изолированная — её маржа не наша
                 self.ex.pos = [{"instId": "ETH-USD_UM_XPERP-310815" if manual == "other" else inst,
-                                "instType": "FUTURES", "pos": "1", "posSide": "net", "avgPx": str(price)}]
+                                "instType": "FUTURES", "pos": "1", "posSide": "net", "avgPx": str(price),
+                                **({"margin": repr(used)} if used else {})}]
             on = r.random() < 0.85
             his_sz = 10 ** r.uniform(-2, 3)
             acct = r.choice([0.0, 1000.0, 50_000.0, 10 ** r.uniform(2, 7)])
-            # Hyperliquid: нет ответа / его позиция без ликвидации / с ликвидацией (дальше или ближе).
-            hl_kind = r.choice(["none", "noliq", "liq", "liq"])
-            liq = price * (1 - side * r.uniform(0.02, 0.9)) if hl_kind == "liq" else 0.0
+            lev_db = r.choice([0, 1, 3, 10, 20, 50])
+            # Hyperliquid: нет ответа / его позиция без плеча и маржи / с ними.
+            hl_kind = r.choice(["none", "pos", "full", "full"])
+            hl_lev, hl_margin, hl_acct = r.choice([1, 5, 10, 25, 40]), his_sz * ref / 10 * r.uniform(0.5, 2), 10 ** r.uniform(2, 7)
             self.hl_orders = [] if hl_kind == "none" else self.state_hl(
-                ("BTC", repr(side * his_sz), *([repr(liq)] if liq else [])))
+                ("BTC", repr(side * his_sz), "0", *([str(hl_lev), repr(hl_margin)] if hl_kind == "full" else [])),
+                acct=repr(hl_acct))
             make_db(self.db, [])
             tr = self.trader()
             self.picked()
-            self.his("0xt", "BTC", 0, his_sz, "B" if side > 0 else "A", ref, ago=MIN, acct=acct)
+            self.his("0xt", "BTC", 0, his_sz, "B" if side > 0 else "A", ref, ago=MIN, acct=acct, lev=lev_db)
             self.on(on)
             tr.step()
-            iocs = [o for o in self.ex.orders if str(o.get("clOrdId", "")).startswith("wtin")]   # входы — по рынку
-            n = lv.core.copy_notional(self.ex.eq, price, side, liq, lv.core.his_leverage(int(his_sz * 1e9), ref, int(acct * 1e9)),
-                                      lv.LEVERAGE * lv.COPY_MAX_MARGIN) if self.ex.eq > 0 else 0.0
-            notional = n or self.ex.eq * lv.MARGIN_FRAC * lv.LEVERAGE
+            ins_ = [o for o in self.ex.orders if str(o.get("clOrdId", "")).startswith("wtin")]   # входы — по рынку
+            avail = max(0.0, self.ex.eq - used)
+            if hl_kind == "full":
+                margin, lev = lv.core.copy_size(avail, int(his_sz * 1e9) / 1e9 * ref, hl_lev, hl_acct, hl_margin)
+            else:
+                margin, lev = lv.core.copy_size(avail, int(his_sz * 1e9) / 1e9 * ref, lev_db, acct)
+            if margin <= 0:
+                margin, lev = avail * lv.MARGIN_FRAC, lv.LEVERAGE
+            notional = margin * lev
             want_sz = lv.contract_size(ins, notional, price)
             lim = lv.round_step(ref * (1 + side * (lv.COPY_CHASE + lv.PX_EPS)), tick, ROUND_FLOOR if side > 0 else ROUND_CEILING)
-            should = (on and manual != "same" and self.ex.eq > 0 and abs(price / ref - 1) <= lv.MATCH_TOL
+            should = (on and manual != "same" and avail > 0 and abs(price / ref - 1) <= lv.MATCH_TOL
                       and side * (price / ref - 1) <= lv.COPY_CHASE + lv.PX_EPS and want_sz > 0 and lim > 0)
-            ctx = f"случай {case}: side {side} price {price} ref {ref} eq {self.ex.eq} ct {ct_val} usd {ct_usd} " \
-                  f"lot {lot} min {min_sz} on {on} ручная {manual} hl {hl_kind} liq {liq} his {his_sz} acct {acct}"
-            self.assertEqual(len(iocs), int(should), ctx)
-            if not iocs:
+            ctx = f"случай {case}: side {side} price {price} ref {ref} eq {self.ex.eq} used {used} ct {ct_val} usd {ct_usd} " \
+                  f"lot {lot} min {min_sz} on {on} ручная {manual} hl {hl_kind} {hl_lev} {hl_margin} {hl_acct} his {his_sz} " \
+                  f"acct {acct} lev {lev_db}"
+            self.assertEqual(len(ins_), int(should), ctx)
+            if not ins_:
                 continue
             entered += 1
             shared += manual == "other"
-            m = iocs[0]
-            self.assertEqual((Decimal(m["sz"]), m["ordType"], m.get("px")), (want_sz, "market", None), ctx)
-            self.assertLessEqual(notional, self.ex.eq * lv.LEVERAGE * lv.COPY_MAX_MARGIN * (1 + 1e-9), ctx)
-            self.assertTrue(any(c[1] == "/api/v5/account/set-leverage" and c[2]["lever"] == "10" for c in self.ex.calls), ctx)
+            by_hl += hl_kind == "full"
+            capped += (hl_lev if hl_kind == "full" else lev_db) > lv.core.COPY_MAX_LEV
+            m = ins_[0]
+            self.assertEqual((Decimal(m["sz"]), m["ordType"], m.get("px"), m["tdMode"]), (want_sz, "market", None, "isolated"), ctx)
+            self.assertLessEqual(margin, avail * (1 + 1e-9), ctx)
+            self.assertLessEqual(lev, lv.core.COPY_MAX_LEV, ctx)
+            self.assertTrue(any(c[1] == "/api/v5/account/set-leverage" and c[2]["lever"] == str(lev)
+                                and c[2]["mgnMode"] == "isolated" for c in self.ex.calls), ctx)
             self.assertEqual(len(self.state()["opens"]), 1, ctx)   # рыночный — исполнен
-            if liq and n and n < self.ex.eq * lv.LEVERAGE * lv.COPY_MAX_MARGIN:
-                by_liq += 1
-                coins = float(want_sz) * (float(ct_val) / price if ct_usd else float(ct_val))
-                ours = lv.core.liq_price(self.ex.eq, price, coins, side)
-                self.assertGreaterEqual(side * (price - ours), side * (price - liq) - 1e-8 * price,   # погрешность дробей (1e-9 — мало для цены 0,02)
-                                        f"{ctx}: наша ликвидация {ours} ближе его {liq}")
         self.assertGreater(entered, PROPS // 10)
         self.assertGreater(shared, 0, "ни одного входа при ручной позиции — генератор не проверяет правило")
-        self.assertGreater(by_liq, 0, "ни одного входа по его ликвидации — генератор не проверяет размер")
+        self.assertGreater(by_hl, 0, "ни одного входа по данным Hyperliquid — генератор не проверяет размер")
+        self.assertGreater(capped, 0, "ни одного входа при его плече выше 10 — генератор не проверяет предел")
 
 
 class FuzzTest(Base):
@@ -188,7 +202,8 @@ class FuzzTest(Base):
                     if cl.startswith("wtin"):
                         entries.append((o, known))
                     elif cl.startswith(("wtex", "wtrd")):
-                        entry = next((e for e, _k in entries if e["instId"] == o["instId"]), None)
+                        # Последний вход по бумаге: трейдер мог развернуться — новый вход в другую сторону.
+                        entry = next((e for e, _k in reversed(entries) if e["instId"] == o["instId"]), None)
                         self.assertIsNotNone(entry, f"случай {case}: выход без входа {o}")
                         if entry is not None:
                             self.assertNotEqual(o["side"], entry["side"], f"случай {case}: {o}")

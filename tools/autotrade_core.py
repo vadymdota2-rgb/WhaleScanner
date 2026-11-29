@@ -215,47 +215,38 @@ def copy_closed(his: int, peak: int) -> bool:
     return abs(his) * 100 <= abs(peak) * (100 - COPY_CLOSE_PCT)
 
 
-COPY_MMR = 0.005   # поддерживающая маржа OKX (оценка; у бумаг 0,4–1 %) — в расчёте нашей ликвидации
-# Риск копии (правило владельца после ликвидации в бэктесте, 29.11.2026): дошла
-# цена до ЕГО ликвидации — мы теряем не больше этой доли капитала (раньше —
-# весь капитал: наша ликвидация совпадала с его, маржа до 90 %).
-COPY_RISK = 0.2
+COPY_MMR = 0.005   # поддерживающая маржа OKX (оценка; у бумаг 0,4–1 %) — в расчёте ликвидации
+# Плечо копии — как у трейдера, но не выше этого (правило владельца 29.11.2026:
+# «всё, что выше 10 плеча, ставим 10»).
+COPY_MAX_LEV = 10
 
 
-def his_leverage(pos: int, px: float, acct_nanos: int) -> float | None:
-    """Фактическое плечо кошелька по позиции: |позиция| × цена / капитал.
-    Капитала или цены нет — None."""
-    if acct_nanos <= 0 or not (math.isfinite(px) and px > 0):
-        return None
-    return abs(pos) / NANOS * px / (acct_nanos / NANOS)
-
-
-def liq_price(equity: float, price: float, coins: float, side: int) -> float:
-    """Цена нашей ликвидации: кросс, весь капитал equity — за одну позицию
-    coins монет по цене price; ликвидация — капитал дошёл до поддерживающей
-    маржи (COPY_MMR). Позиции нет — 0."""
+def liq_price(margin: float, price: float, coins: float, side: int) -> float:
+    """Цена ликвидации позиции coins монет по цене price с маржой margin
+    (изолированная — маржа позиции; кросс — весь капитал): маржа дошла до
+    поддерживающей (COPY_MMR). Позиции нет — 0."""
     if not coins > 0:
         return 0.0
-    return (price - side * equity / coins) / (1 - side * COPY_MMR)
+    return (price - side * margin / coins) / (1 - side * COPY_MMR)
 
 
-def copy_notional(equity: float, price: float, side: int, liq: float, his_lev: float | None, cap_lev: float,
-                  risk: float | None = None) -> float:
-    """Размер копии в $: цена дошла до его ликвидации — мы теряем risk
-    капитала (risk = 1 — наша ликвидация совпала бы с его: кросс, весь
-    капитал на одну позицию). По его цене ликвидации liq; её нет или она не
-    с той стороны — по его фактическому плечу his_lev (капитал × плечо × risk);
-    не больше капитал × cap_lev (предел маржи × наше плечо 10×). Ничего не
-    известно — 0. risk не задан — COPY_RISK."""
-    risk = COPY_RISK if risk is None else risk
-    n = 0.0
-    if liq > 0 and math.isfinite(price) and price > 0:
-        d = side * (price - liq * (1 - side * COPY_MMR))
-        if d > 0:
-            n = equity * price / d
-    if n <= 0 and his_lev is not None and math.isfinite(his_lev) and his_lev > 0:
-        n = equity * his_lev
-    return min(n * risk, equity * cap_lev) if n > 0 else 0.0
+def copy_size(avail: float, notional: float, lev: float, acct: float, margin: float = 0.0) -> tuple[float, int]:
+    """Копия трейдера (правило владельца 29.11.2026): изолированная маржа —
+    та же доля нашей доступной маржи avail, какую он вложил в позицию от
+    своего капитала acct (его маржа margin; её нет — его позиция notional / его
+    плечо lev; плечо неизвестно — notional / COPY_MAX_LEV), не больше всей;
+    плечо — его, выше COPY_MAX_LEV — COPY_MAX_LEV (неизвестно — COPY_MAX_LEV).
+    При том же плече ликвидация — как у него (у изолированной позиции она
+    зависит только от плеча). → (наша маржа $, наше плечо); его капитала нет —
+    (0, плечо)."""
+    known = math.isfinite(lev) and lev >= 1
+    ours = min(COPY_MAX_LEV, int(lev)) if known else COPY_MAX_LEV
+    if not (math.isfinite(avail) and avail > 0 and math.isfinite(acct) and acct > 0):
+        return 0.0, ours
+    m = margin if math.isfinite(margin) and margin > 0 else notional / (lev if known else COPY_MAX_LEV)
+    if not (math.isfinite(m) and m > 0):
+        return 0.0, ours
+    return avail * min(1.0, m / acct), ours
 
 
 def safe_name(name: str) -> str:
