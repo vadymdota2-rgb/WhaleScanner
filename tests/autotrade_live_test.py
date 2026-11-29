@@ -59,6 +59,9 @@ class FakeOkx:
         self.reject: dict[str, str] = {}   # бумага → код отказа OKX на ордер
         self.hold = False                  # ордера входа висят (не исполняются сразу)
         self.lever: dict[str, int] = {}    # бумага → плечо (set-leverage) — маржа изолированной позиции
+        self.bid: dict[str, float] = {}    # стакан: лучшие цены покупателя и продавца (нет — цена сделки)
+        self.ask: dict[str, float] = {}
+        self.rest = False                  # лимиты мейкера висят (не исполняются сразу)
 
     def __call__(self, method: str, url: str, headers: dict, body: bytes | None):
         u = urllib.parse.urlparse(url)
@@ -71,7 +74,9 @@ class FakeOkx:
             kind = q.get("instType", "SWAP")
             return ok([r for r in self.instr.values() if r.get("instType", "SWAP") == kind])
         if p == "/api/v5/market/ticker":
-            return ok([{"instId": q["instId"], "last": str(self.last[q["instId"]])}])
+            last = self.last[q["instId"]]
+            return ok([{"instId": q["instId"], "last": str(last), "bidPx": str(self.bid.get(q["instId"], last)),
+                        "askPx": str(self.ask.get(q["instId"], last))}])
         if p == "/api/v5/account/config":
             return ok([{"posMode": self.pos_mode, "acctLv": "2"}])
         if p == "/api/v5/account/balance":
@@ -95,9 +100,11 @@ class FakeOkx:
             # без исполнения. hold — вход или долив висит, пока тест не исполнит
             # или не снимет.
             kind, fill = b["ordType"], self.last[b["instId"]]
-            if self.hold and (kind == "ioc" or (kind == "market" and not closing)):
+            if (self.hold and (kind == "ioc" or (kind == "market" and not closing))) or (self.rest and kind == "post_only"):
                 self.orders.append(o)
                 return ok([{"ordId": o["ordId"], "clOrdId": b.get("clOrdId", ""), "sCode": "0"}])
+            if kind == "post_only":   # лимит мейкера — исполнен по своей цене
+                kind, fill = "market", float(b["px"])
             if kind == "ioc":
                 if (fill > float(b["px"])) if b["side"] == "buy" else (fill < float(b["px"])):
                     o.update(state="canceled", accFillSz="0")
@@ -106,7 +113,7 @@ class FakeOkx:
                 kind = "market"
             if kind == "market" and closing:
                 # Закрытие: уменьшить свою позицию (не открыть встречную).
-                px = self.last[b["instId"]]
+                px = fill   # рыночный — по цене сделки, лимит — по своей
                 o.update(state="filled", avgPx=str(px), accFillSz=b["sz"], fillTime=str(T0))
                 for p in self.pos:
                     if p["instId"] == b["instId"] and p.get("posSide", "net") == b.get("posSide", "net"):
@@ -284,7 +291,7 @@ class Base(unittest.TestCase):
 
     def market_orders(self) -> list[dict]:
         """Вход и доливы (IOC с границей цены) и выходы по рынку."""
-        return [o for o in self.ex.orders if o["ordType"] in ("market", "ioc")]
+        return [o for o in self.ex.orders if o["ordType"] in ("market", "ioc", "post_only")]
 
     def entry(self) -> dict:
         return next(o for o in self.ex.orders if str(o.get("clOrdId", "")).startswith("wtin"))
@@ -1307,12 +1314,12 @@ class DefaultsTest(Base):
         import ast
         with open(lv.__file__, encoding="utf-8") as f:
             tree = ast.parse(f.read())
-        names = ("MAX_OPEN", "COPY_MAX_MARGIN", "COPY_CHASE", "COPY_MIN_STEP", "MAX_SLIP", "LEVERAGE", "MARGIN_FRAC",
+        names = ("MAX_OPEN", "COPY_MAX_MARGIN", "COPY_CHASE", "COPY_MIN_STEP", "MAKER_WAIT_MS", "LEVERAGE", "MARGIN_FRAC",
                  "COPY_POLL_SEC", "COPY_WAIT_MS", "FRESH_MS", "MATCH_TOL", "COPY_MAX_HOLD_MS", "HOLD_WHY", "OPENS_KEEP")
         got = {x.id: ast.literal_eval(n.value) if isinstance(n.value, ast.Constant) else ast.unparse(n.value)
                for n in tree.body if isinstance(n, ast.Assign) for x in n.targets if isinstance(x, ast.Name) and x.id in names}
         self.assertEqual(got, {"MAX_OPEN": 3, "OPENS_KEEP": 12, "COPY_CHASE": 0.002, "COPY_MIN_STEP": 0.05,
-                               "MAX_SLIP": 0.005, "LEVERAGE": "core.COPY_MAX_LEV", "MARGIN_FRAC": 0.05, "COPY_POLL_SEC": 30,
+                               "MAKER_WAIT_MS": 20000, "LEVERAGE": "core.COPY_MAX_LEV", "MARGIN_FRAC": 0.05, "COPY_POLL_SEC": 30,
                                "COPY_WAIT_MS": "2 * 3600000", "FRESH_MS": "10 * 60000", "MATCH_TOL": 0.1},
                          "копирование трейдеров: до 3 позиций, изолированная маржа (предела маржи нет), плечо — его, "
                          "не выше 10×, вход по рынку не хуже 0,2 %, ждём 2 часа; выхода по времени нет")
@@ -1510,7 +1517,8 @@ class CopyTest(Base):
         self.his("0xt", "BTC", 0.5, 0.25, "B", 101_000.0)
         self.step(tr)
         add = self.market_orders()[-1]
-        self.assertEqual((add["side"], add["ordType"], add["sz"], add["clOrdId"][:4], add["tdMode"]), ("buy", "ioc", "25", "wtad", "isolated"))
+        self.assertEqual((add["side"], add["ordType"], add["sz"], add["clOrdId"][:4], add["tdMode"]), ("buy", "post_only", "25", "wtad", "isolated"))
+        self.assertEqual(add["px"], "101000", "лимит мейкера — по лучшей цене покупателя")
         op = self.open()
         self.assertEqual(op["size"], 75.0)
         self.assertAlmostEqual(op["px"], (50 * 100_000 + 25 * 101_000) / 75)
@@ -1518,7 +1526,7 @@ class CopyTest(Base):
         self.his("0xt", "BTC", 0.75, 0.375, "A", 102_000.0)
         self.step(tr)
         cut = self.market_orders()[-1]
-        self.assertEqual((cut["side"], cut["ordType"], cut["sz"], cut.get("reduceOnly")), ("sell", "market", "37.5", True))
+        self.assertEqual((cut["side"], cut["ordType"], cut["sz"], cut.get("reduceOnly")), ("sell", "post_only", "37.5", True))
         self.assertEqual(self.open()["size"], 37.5)
         part = float(cut["pnl"])
         self.assertAlmostEqual(self.open()["copy"]["realized"], part)
@@ -1628,9 +1636,9 @@ class CopyTest(Base):
         self.assertEqual(self.market_orders()[-1]["sz"], "25", "× 1,5")
         self.ex.eq = 10_000.0   # занято 7 500 (75 контрактов при 10×), до 95 % — ещё 2 000 $ → 20 контрактов
         self.his("0xt", "BTC", 0.75, 0.75, "B", 100_000.0)
-        with mock.patch.object(tr.okx, "ticker", side_effect=lv.OkxError("50001", "занято")):
+        with mock.patch.object(tr.okx, "book", side_effect=lv.OkxError("50001", "занято")):
             self.step(tr)
-        self.assertEqual(len(self.market_orders()), 2, "цены нет — ждём")
+        self.assertEqual(len(self.market_orders()), 2, "стакана нет — ждём")
         self.step(tr, 2 * MIN)
         self.assertEqual((self.market_orders()[-1]["sz"], self.open()["size"]), ("20", 95.0), "× 2 — но до 95 % капитала")
         self.his("0xt", "BTC", 1.5, 1.5, "B", 100_000.0)   # занято 9 500 = 95 % — дальше не усредняем
@@ -1907,7 +1915,7 @@ class CopyTest(Base):
             self.step(tr)
         self.assertNotIn("exit", self.open())
 
-    def test_failed_resize_retried_after_a_minute(self) -> None:
+    def test_failed_resize_retried_after_20_seconds(self) -> None:
         tr = self.go()
         self.his("0xt", "BTC", 0, 0.5, "B", 100_000.0, ago=MIN)
         tr.step()
@@ -1917,12 +1925,59 @@ class CopyTest(Base):
             self.step(tr)
         self.assertEqual(self.open()["size"], 50.0)
         tr.okx.order = real  # type: ignore[method-assign]
-        self.now += 30_000
+        self.now += 10_000
         tr.last_sync = 0
         tr.step()
-        self.assertEqual(self.open()["size"], 50.0, "через 30 с — ещё нет")
+        self.assertEqual(self.open()["size"], 50.0, "через 10 с — ещё нет")
         self.step(tr)
         self.assertEqual(self.open()["size"], 100.0)
+
+    def test_resize_by_maker_limit_repriced_until_filled(self) -> None:
+        """Правило владельца 29.11.2026: долив и частичное закрытие — лимитным
+        ордером мейкера (post_only) по своей стороне стакана (комиссия меньше):
+        покупка — по лучшей цене покупателя, продажа — продавца. Висит —
+        ждём 20 с; не исполнился — снимаем, исполненное учитываем, остаток —
+        заново по новой цене. Трейдер вышел, пока лимит висит, — лимит снят,
+        выход по рынку."""
+        tr = self.go()
+        self.opened(tr)
+        self.ex.rest = True
+        self.ex.bid["BTC-USDT-SWAP"], self.ex.ask["BTC-USDT-SWAP"] = 99_990.0, 100_010.0
+        self.now += 1_000
+        self.his("0xt", "BTC", 0.5, 0.5, "B", 100_000.0)   # долил вдвое — нам +50
+        self.step(tr, 0)
+        first = self.market_orders()[-1]
+        self.assertEqual((first["ordType"], first["side"], first["px"], first["sz"]), ("post_only", "buy", "99990", "50"))
+        self.step(tr, 10_000)
+        self.assertEqual(len(self.market_orders()), 2, "висит меньше 20 с — ждём")
+        first.update(state="partially_filled", accFillSz="20", avgPx="99990")   # исполнилось 20 из 50
+        self.ex.pos[0]["pos"] = "70.0"
+        self.ex.bid["BTC-USDT-SWAP"] = 99_995.0
+        self.step(tr, 15_000)
+        self.assertEqual(first["state"], "canceled", "не исполнился за 20 с — снят")
+        second = self.market_orders()[-1]
+        self.assertEqual((second["px"], second["sz"]), ("99995", "30"), "остаток — по новой цене")
+        self.assertEqual(self.open()["size"], 70.0)
+        second.update(state="filled", accFillSz="30", avgPx="99995")
+        self.ex.pos[0]["pos"] = "100.0"
+        self.step(tr, 25_000)
+        op = self.open()
+        self.assertEqual((op["size"], op["copy"]["his_prev"], op["copy"]["our_prev"]), (100.0, 10**9, 100.0))
+        self.assertNotIn("pending", op["copy"])
+        n = len(self.market_orders())
+        self.step(tr, 25_000)
+        self.assertEqual(len(self.market_orders()), n, "цель достигнута — новых ордеров нет")
+        # Закрыл половину — продажа по лучшей цене продавца; висит, а он вышел совсем.
+        self.his("0xt", "BTC", 1.0, 0.5, "A", 100_000.0)
+        self.step(tr, 25_000)
+        cut = self.market_orders()[-1]
+        self.assertEqual((cut["ordType"], cut["side"], cut["px"], cut["sz"], cut.get("reduceOnly")),
+                         ("post_only", "sell", "100010", "50", True))
+        self.his("0xt", "BTC", 0.5, 0.5, "A", 100_000.0)
+        self.step(tr, 5_000)
+        self.assertEqual(cut["state"], "canceled", "выход — сначала снять лимит подстройки")
+        last = self.market_orders()[-1]
+        self.assertEqual((last["ordType"], last["sz"], last.get("reduceOnly")), ("market", "100", True))
 
     def test_lost_reply_on_add_never_adds_twice(self) -> None:
         """Долив ушёл и исполнился, а ответ не дошёл (ошибка шлюза): через

@@ -104,9 +104,9 @@ cp -r ~/WalletTracker/tests "$T/wt/"
 (cd "$T/ws/tools" && python3 - <<'EOF'
 import autotrade_live as lv
 want = {"MATCH_TOL": 0.10, "FRESH_MS": 600_000, "COPY_WAIT_MS": 7_200_000, "MARGIN_FRAC": 0.05, "LEVERAGE": 10,
-        "MAX_OPEN": 3, "OPENS_KEEP": 12, "ENTRY_WAIT_MS": 60_000, "MAX_SLIP": 0.005, "COPY_CHASE": 0.002,
+        "MAX_OPEN": 3, "OPENS_KEEP": 12, "ENTRY_WAIT_MS": 60_000, "MAKER_WAIT_MS": 20_000, "COPY_CHASE": 0.002,
         "COPY_MIN_STEP": 0.05, "COPY_POLL_SEC": 30}
-gone = [k for k in ("COPY_MAX_MARGIN", "COPY_MAX_HOLD_MS", "HOLD_WHY", "FILTERS", "LEADERS_ONLY", "WHALE_EXIT", "COPY", "TP", "CHASE", "MA_REQUIRED", "MIN_WHALE_USD",
+gone = [k for k in ("MAX_SLIP", "COPY_MAX_MARGIN", "COPY_MAX_HOLD_MS", "HOLD_WHY", "FILTERS", "LEADERS_ONLY", "WHALE_EXIT", "COPY", "TP", "CHASE", "MA_REQUIRED", "MIN_WHALE_USD",
                     "COIN_PAUSE_MS", "LOSS_STREAK", "SIGNAL_MS", "WINDOW_MS") if hasattr(lv, k)]
 gone += [k for k in ("COPY_RISK", "copy_notional", "his_leverage", "STOP_PCT", "Rating", "Window", "ma_ok", "fixed_stop", "MA_BARS", "margin_share") if hasattr(lv.core, k)]
 assert not gone, f"прежних стратегий в коде быть не должно: {gone}"
@@ -137,6 +137,8 @@ EOF
 та же доля доступной маржи, какую он вложил в позицию от своего капитала,
 плечо — его, выше 10× — 10×; выхода по времени нет — держим, сколько держит
 он; его доливки — в его пропорции, пока маржа всех позиций меньше 95 % капитала, частичные закрытия — в той же доле
+(доливы и частичные закрытия — лимитом мейкера post_only по своей стороне стакана,
+не исполнился за 20 с — заново по новой цене)
 (разница от 5 %), закрыл 90 % и больше, закрыл всё или развернул —
 закрываем всё по рынку; зеркало — по времени: раз в 30
 секунд его позиция прямо с Hyperliquid (только по трейдеру открытой

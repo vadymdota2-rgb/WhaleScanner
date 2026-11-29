@@ -16,7 +16,9 @@
   и капитал — из его сделки), плечо — его, выше 10× — 10× (core.copy_size);
   наша ликвидация — по марже позиции;
 - его следующие сделки по бумаге — на открытии свечи после каждой: долил —
-  доливаем в его пропорции, пока маржа всех позиций меньше 95 % капитала, закрыл часть — та же доля, закрыл 90 %
+  доливаем в его пропорции, пока маржа всех позиций меньше 95 % капитала, закрыл часть — та же доля
+  (доливы и частичные закрытия — лимитом мейкера: по цене открытия свечи, без
+  проскальзывания, комиссия мейкера), закрыл 90 %
   (core.COPY_CLOSE_PCT), всё или развернул — закрываем всё; его выход не
   попал в базу (следующая его сделка — уже с нуля) — выходим на ней; цена
   дошла до его ликвидации — выходим по рынку; до нашей — позиция потеряна
@@ -686,10 +688,11 @@ class Replay:
             return cur
         cur["his_prev"] = his
         add = diff > 0
-        slip = self.slip(cur["inst"], t, float(abs(diff)) * coin_per_contract(ins, c[1]) * c[1])
-        px = c[1] * (1 + side * slip if add else 1 - side * slip)
+        # Лимит мейкера по своей стороне стакана (как живой бот): по цене открытия
+        # свечи, без проскальзывания, комиссия мейкера (оценка: исполнился сразу).
+        px = c[1]
         q = float(abs(diff)) * coin_per_contract(ins, px)
-        cur["fees"] += q * px * self.a.fee_taker / 100
+        cur["fees"] += q * px * self.a.fee_maker / 100
         if add:
             cur["avg"] = (cur["coins"] * cur["avg"] + q * px) / (cur["coins"] + q)
             cur["coins"] += q
@@ -884,7 +887,7 @@ def summary(a: argparse.Namespace, rp: Replay, since: int, now: int) -> dict[str
         # Изолированная маржа: его доля капитала от доступной (до 100 %), плечо — его, не выше leverage.
         "sizing": {"deposit": a.deposit, "deposit_end": round(rp.equity, 2), "leverage": lv.LEVERAGE,
                    "max_margin_pct": core.COPY_ADD_MAX * 100, "max_open": lv.MAX_OPEN, "margin_mode": "isolated",
-                   "fee_taker_pct": a.fee_taker, "slippage_pct": a.slippage,
+                   "fee_taker_pct": a.fee_taker, "fee_maker_pct": a.fee_maker, "slippage_pct": a.slippage,
                    "impact_pct": a.impact},
         # Фандинг за все сделки, $: плюс — заплатили (уже в итогах).
         "funding": round(sum(t.funding for t in trades), 2),
@@ -944,7 +947,8 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--impact", type=float, default=0.5,
                     help="влияние размера: + столько %% × √(объём / оборот минуты), не больше столько %%")
     ap.add_argument("--live-dir", default="", help="каталог живого бота: бумаги счёта и сверка с его сделками")
-    ap.add_argument("--fee-taker", type=float, default=0.05, help="комиссия тейкера OKX, %%")
+    ap.add_argument("--fee-taker", type=float, default=0.05, help="комиссия тейкера OKX (вход и выход по рынку), %%")
+    ap.add_argument("--fee-maker", type=float, default=0.02, help="комиссия мейкера OKX (доливы и частичные закрытия лимитом), %%")
     return ap
 
 
@@ -1001,7 +1005,7 @@ def run(a: argparse.Namespace, fetch: Fetch | None = None, now_ms: int | None = 
         f"{core.TRADER_MIN_PF:g} × минусы): до {lv.MAX_OPEN} позиций "
         f"сразу, вход по рынку, когда цена не хуже {lv.COPY_CHASE * 100:g} % от его входа (ждём до {lv.COPY_WAIT_MS // core.HOUR_MS} ч за "
         f"всеми), изолированная маржа — его доля капитала от доступной, плечо — его, не выше {lv.LEVERAGE}×, "
-        f"повтор его доливок и закрытий, "
+        f"повтор его доливок и частичных закрытий лимитом мейкера, "
         f"закрыл {core.COPY_CLOSE_PCT} % — закрываем всё; он ликвидирован — выходим; держим, сколько держит он"
         + (f"; трейдеров в сутки — от {min(d[1] for d in rp.leader_days)} до {max(d[1] for d in rp.leader_days)}"
            if rp.leader_days else ""),

@@ -37,7 +37,11 @@
   владельца 29.11.2026: «полностью следуем за трейдером»);
 - дальше — всё как он: долил — доливаем в его пропорции, пока маржа всех
   позиций меньше 95 % капитала (core.COPY_ADD_MAX; дальше не усредняем), закрыл
-  часть — закрываем ту же долю, закрыл 90 % позиции и больше (от самой
+  часть — закрываем ту же долю; доливы и частичные закрытия — лимитным
+  ордером мейкера (post_only) по своей стороне стакана (покупка — по лучшей
+  цене покупателя, продажа — продавца): комиссия меньше; не исполнился за
+  MAKER_WAIT_MS — снимаем и ставим заново по новой цене, пока не исполнится
+  (правило владельца 29.11.2026); закрыл 90 % позиции и больше (от самой
   большой за копию, core.COPY_CLOSE_PCT), закрыл всё или развернул —
   закрываем всё по рынку (только на закрытие);
 - зеркало — по времени, а не по цене: раз в 30 секунд (COPY_POLL_SEC) его
@@ -102,7 +106,9 @@ NANOS = core.NANOS
 # Копирование трейдеров (правила владельца 28.11.2026, ночь — в начале файла).
 COPY_CHASE = 0.002       # вход по рынку, когда цена не хуже 0,2 % от его цены входа (владелец вернул 0,2 % с 0,5 %)
 COPY_MIN_STEP = 0.05     # подстройка объёма — от 5 % позиции (мелочь не гоняем ордерами)
-MAX_SLIP = 0.005         # долив вслед за трейдером — IOC не дальше 0,5 % от цены последней сделки
+# Доливы и частичные закрытия — лимитом мейкера по своей стороне стакана; не
+# исполнился за это время — снять и выставить заново по новой цене.
+MAKER_WAIT_MS = 20_000
 # Зеркало по времени («зеркалить будем по времени, а не по цене, опрашивать
 # раз в 30 секунд»): позиция трейдера — прямо с Hyperliquid, один запрос раз в
 # 30 секунд, только по трейдеру открытой копии; его тейки и стопы видны как
@@ -326,6 +332,12 @@ class Okx:
     # Обёртки — только то, что нужно трейдеру.
     def instruments(self, inst_type: str = "SWAP") -> list[dict[str, Any]]:
         return self.call("GET", "/api/v5/public/instruments", {"instType": inst_type}, private=False)
+
+    def book(self, inst: str) -> tuple[float, float]:
+        """Лучшие цены стакана: (покупателя, продавца); нет — 0."""
+        d = self.call("GET", "/api/v5/market/ticker", {"instId": inst}, private=False)
+        r = d[0] if d and isinstance(d[0], dict) else {}
+        return max(0.0, num(r.get("bidPx"))), max(0.0, num(r.get("askPx")))
 
     def ticker(self, inst: str) -> float:
         d = self.call("GET", "/api/v5/market/ticker", {"instId": inst}, private=False)
@@ -1044,6 +1056,9 @@ class Trader:
             return
         op["exit"]["tried"] = now
         self.save()
+        cp = op.get("copy")
+        if isinstance(cp, dict) and isinstance(cp.get("pending"), dict) and not self._resize_pending(op, force=True):
+            return   # лимит подстройки ещё не снят — выход после (иначе он исполнился бы потом)
         try:
             # Сначала — сколько уже закрыто прежними ордерами выхода (ответ мог
             # не дойти, исполнение — частичным): повтор закрывает только
@@ -1132,9 +1147,12 @@ class Trader:
             return (f"трейдер {cp['wallet'][:10]}… закрыл {core.COPY_CLOSE_PCT} % {op['coin']} и больше — "
                     "закрываем всё вместе с ним")
         if prev > 0 and his > 0 and his != prev:
-            target = float(size_of(op.get("size"))) * his / prev
-            if self._copy_resize(op, target, his) == "done":
-                cp["his_prev"] = his
+            # Цель — от нашего объёма, когда подстроились в последний раз (our_prev):
+            # лимит мог исполниться частями — цель от этого не сдвигается.
+            base = num(cp.get("our_prev")) or num(op.get("size"))
+            got = self._copy_resize(op, base * his / prev, his)
+            if got == "done" or (got == "small" and abs(num(op.get("size")) - base) > 1e-12):
+                cp["his_prev"], cp["our_prev"] = his, num(op.get("size"))
         return ""
 
     def _copy_hl(self, op: dict[str, Any]) -> str:
@@ -1190,14 +1208,17 @@ class Trader:
         return szi, liq, lev, margin, acct
 
     def _copy_resize(self, op: dict[str, Any], target: float, his: float = 0.0) -> str:
-        """Наш объём — к target контрактов (на шаге бумаги): долить — IOC не
-        дальше MAX_SLIP от цены, убавить — по рынку только на закрытие
-        ('done'). Разница меньше COPY_MIN_STEP позиции или шага бумаги —
-        ничего ('small'); не вышло — повтор не раньше чем через минуту
-        ('wait'). Метка ордера — в запись ДО отправки (copy.pending, с его
-        позицией his, к которой подстраивались): ответ не дошёл или служба
-        упала — следующая подстройка сначала узнаёт итог этого ордера, а не
-        доливает второй раз."""
+        """Наш объём — к target контрактов (на шаге бумаги) лимитным ордером
+        мейкера (post_only) по своей стороне стакана: покупка — по лучшей цене
+        покупателя, продажа — продавца (убавка — только на закрытие). Долив —
+        пока маржа всех позиций меньше core.COPY_ADD_MAX капитала (add_room).
+        Исполнился сразу — 'done'; висит — 'wait' (не исполнится за
+        MAKER_WAIT_MS — _resize_pending снимет его, учтёт исполненное, и
+        следующая подстройка поставит остаток по новой цене). Разница меньше
+        COPY_MIN_STEP позиции или шага бумаги (или маржи на долив нет) —
+        'small'. Метка ордера — в запись ДО отправки (copy.pending): ответ не
+        дошёл или служба упала — следующая подстройка сначала узнаёт итог этого
+        ордера, а не доливает второй раз."""
         cp, now = op["copy"], self.clock()
         if isinstance(cp.get("pending"), dict) and not self._resize_pending(op):
             return "wait"
@@ -1209,75 +1230,78 @@ class Trader:
         diff = round_step(target, lot, ROUND_DOWN) - cur
         if abs(diff) < max(lot, min_sz) or abs(diff) < cur * Decimal(repr(COPY_MIN_STEP)):
             return "small"
-        if now - num(cp.get("tried")) < 60_000:
+        if now - num(cp.get("tried")) < MAKER_WAIT_MS:
             return "wait"
         cp["tried"] = now
         add = diff > 0
+        buy = (op["side"] > 0) == add
+        try:
+            bid, ask = self.okx.book(op["inst"])
+        except OkxError as e:
+            self.event(f"{op['inst']}: стакан OKX недоступен — {e}; подстройка позже")
+            return "wait"
+        px = bid if buy else ask   # своя сторона стакана — лимит мейкера, комиссия меньше
+        if px <= 0:
+            return "wait"
         if add:
             # Долив — пока маржа всех позиций меньше 95 % капитала (add_room), при плече позиции.
-            try:
-                room = contract_size(ins, self.add_room() * num(op.get("lev"), LEVERAGE), self.okx.ticker(op["inst"]))
-            except OkxError:
-                return "wait"
-            diff = min(diff, room)
+            diff = min(diff, contract_size(ins, self.add_room() * num(op.get("lev"), LEVERAGE), px))
             if diff < max(lot, min_sz):
                 return "small"
         cl = f"{TAG}{'ad' if add else 'rd'}{now % 10**12}"
         body: dict[str, Any] = {"instId": op["inst"], "tdMode": td_of(op), "sz": fmt_dec(abs(diff)), "clOrdId": cl,
-                                "side": "buy" if (op["side"] > 0) == add else "sell", **self._ps(op["side"])}
+                                "side": "buy" if buy else "sell", "ordType": "post_only", "px": fmt_dec(Decimal(repr(px))),
+                                **self._ps(op["side"])}
+        if not add and self.pos_mode != "long_short_mode":
+            body["reduceOnly"] = True
+        cp["pending"] = {"cl": cl, "add": add, "at": now, "his": his}
+        self.save()
         try:
-            if add:
-                last = self.okx.ticker(op["inst"])
-                tick = ins.get("tickSz", "0.0001")
-                lim = round_step(last * (1 + op["side"] * MAX_SLIP), tick, ROUND_FLOOR if op["side"] > 0 else ROUND_CEILING)
-                if last <= 0 or lim <= 0:
-                    return "wait"
-                body.update(ordType="ioc", px=fmt_dec(lim))
-            else:
-                body["ordType"] = "market"
-                if self.pos_mode != "long_short_mode":
-                    body["reduceOnly"] = True
-            cp["pending"] = {"cl": cl, "add": add, "at": now, "his": his}
-            self.save()
             try:
                 self.okx.order(body)
             except OkxError as e:
                 if e.code.isdigit() and len(e.code) == 5:
-                    cp.pop("pending", None)   # биржа отказала — ордера нет; иначе (шлюз, обрыв) он мог уйти
+                    cp.pop("pending", None)   # биржа отказала (цена ушла — лимит взял бы с рынка) — ордера нет
                 raise
-            o: dict[str, Any] = {}
-            for _ in range(10):
-                o = self.okx.get_order(op["inst"], cl_id=cl)
-                if o.get("state") in ("filled", "canceled", "mmp_canceled"):
-                    break
-                time.sleep(0.5)
+            o = self.okx.get_order(op["inst"], cl_id=cl)
         except OkxError as e:
-            self.event(f"{op['inst']}: {'долить' if add else 'убавить'} вслед за трейдером не вышло — {e}; повтор через минуту")
+            self.event(f"{op['inst']}: {'долить' if add else 'убавить'} вслед за трейдером не вышло — {e}; повтор позже")
             self.save()
             return "wait"
-        if o.get("state") in ("live", "partially_filled"):
-            return "wait"   # ещё исполняется — итог узнает следующая подстройка (copy.pending)
+        if o.get("state") != "filled":
+            return "wait"   # висит — итог узнает следующая подстройка (copy.pending)
         cp.pop("pending", None)
         return "done" if self._resize_fill(op, o, add) else "wait"
 
-    def _resize_pending(self, op: dict[str, Any]) -> bool:
-        """Прошлый ордер подстройки ушёл без ответа: его итог — в позицию (и
-        его позиция, к которой подстраивались, — в his_prev). Ещё висит, не
-        проверен или не найден меньше 10 минут — False (ждём); решён — True
-        (запись снята)."""
+    def _resize_pending(self, op: dict[str, Any], force: bool = False) -> bool:
+        """Ордер подстройки (лимит мейкера) ещё не учтён: висит дольше
+        MAKER_WAIT_MS (или force — перед выходом) — снять; исполненное — в
+        позицию; запись снята — True. Висит меньше, снять не вышло, не
+        проверен или не найден меньше 10 минут — False (ждём)."""
         cp = op["copy"]
         p = cp["pending"]
+        cl, inst = str(p.get("cl")), op["inst"]
         try:
-            o = self.okx.get_order(op["inst"], cl_id=str(p.get("cl")))
+            o = self.okx.get_order(inst, cl_id=cl)
         except OkxError as e:
             if e.code != "51603":   # 51603 «ордера нет» — как не найден
                 return False
             o = {}
-        if o.get("state") in ("live", "partially_filled") or (not o.get("state") and self.clock() - num(p.get("at")) < 600_000):
+        if o.get("state") in ("live", "partially_filled"):
+            if not force and self.clock() - num(p.get("at")) < MAKER_WAIT_MS:
+                return False
+            with contextlib.suppress(OkxError):   # уже исполнен или снят — решит повторный запрос
+                self.okx.cancel(inst, str(o.get("ordId")))
+            try:
+                o = self.okx.get_order(inst, cl_id=cl)
+            except OkxError:
+                return False
+            if o.get("state") in ("live", "partially_filled"):
+                return False
+        elif not o.get("state") and self.clock() - num(p.get("at")) < 600_000:
             return False
         cp.pop("pending", None)
-        if self._resize_fill(op, o, bool(p.get("add"))) and num(p.get("his")) > 0:
-            cp["his_prev"] = num(p["his"])
+        self._resize_fill(op, o, bool(p.get("add")))
         self.save()
         return True
 
@@ -1585,7 +1609,7 @@ class Trader:
               "notional": round(float(got) * ct * (1 if in_usd else fill_px), 2), "ref_px": e.get("ref_px"),
               "in_id": str(o.get("ordId") or ""), "margin_pct": round(num(e.get("margin_frac"), MARGIN_FRAC) * 100, 2),
               "lev": int(num(e.get("lev"), LEVERAGE)) or LEVERAGE, "td": "isolated",
-              **({"copy": {**e["copy"], "our0": float(got)}} if isinstance(e.get("copy"), dict) else {}),
+              **({"copy": {**e["copy"], "our0": float(got), "our_prev": float(got)}} if isinstance(e.get("copy"), dict) else {}),
               **({"wallet": e["wallet"]} if isinstance(e.get("wallet"), str) and e["wallet"] else {})}
         self.st["opens"] = [*(x for x in self.st["opens"] if x["inst"] != inst), op]
         self.st.pop("entering", None)

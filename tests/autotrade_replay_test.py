@@ -246,7 +246,7 @@ class InfraTest(ReplayBase):
         self.assertEqual(set(s), {"generated_at", "verdict", "criteria", "period", "sizing", "data", "full", "first", "last",
                                   "halves", "equity", "by_coin", "by_exit", "by_wallet", "leaders", "skips", "per_day",
                                   "trades", "active", "funding", "venue"})
-        self.assertEqual(set(s["sizing"]), {"deposit", "deposit_end", "leverage", "max_margin_pct", "fee_taker_pct", "slippage_pct",
+        self.assertEqual(set(s["sizing"]), {"deposit", "deposit_end", "leverage", "max_margin_pct", "fee_taker_pct", "fee_maker_pct", "slippage_pct",
                                             "impact_pct", "max_open", "margin_mode"})
         self.assertEqual(s["venue"], {"name": "all", "coins": 4, "blocked": 0}, "без каталога бота — все USDT-SWAP")
         self.assertIn("Минутные свечи OKX; бумаги — все USDT-SWAP OKX (4, исключено OKX — 0)", r["text"])
@@ -255,6 +255,8 @@ class InfraTest(ReplayBase):
         self.assertEqual([w["key"] for w in s["by_wallet"]], ["0xt"])
         self.assertIn("копирование трейдеров", r["text"])
         self.assertIn("вход по рынку, когда цена не хуже 0.2 % от его входа (ждём до 2 ч за всеми)", r["text"])
+        self.assertIn("повтор его доливок и частичных закрытий лимитом мейкера", r["text"])
+        self.assertEqual((s["sizing"]["fee_taker_pct"], s["sizing"]["fee_maker_pct"]), (0.05, 0.02))
         with open(os.path.join(self.out, "progress.json"), encoding="utf-8") as f:
             self.assertEqual(json.load(f)["stage"], "готово")
         with open(os.path.join(self.out, "summary.json"), encoding="utf-8") as f:
@@ -289,7 +291,8 @@ class CopyReplayTest(ReplayBase):
         self.assertEqual((tr.why, tr.wallet, tr.entry_px, tr.exit_px), ("трейдер вышел", "0xt", 100_000.0, 103_000.0))
         self.assertEqual(tr.exit_t, -(-(T + 90 * MIN + 5_000) // rp.BAR_MS) * rp.BAR_MS)
         avg = (0.5 * 100_000 + 0.25 * 101_000) / 0.75
-        fees = (0.5 * 100_000 + 0.25 * 101_000 + 0.375 * 102_000 + 0.375 * 103_000) * 0.0005
+        # Вход и выход — по рынку (тейкер 0,05 %), долив и частичное закрытие — лимитом мейкера (0,02 %).
+        fees = (0.5 * 100_000 + 0.375 * 103_000) * 0.0005 + (0.25 * 101_000 + 0.375 * 102_000) * 0.0002
         want = 0.375 * (102_000 - avg) + 0.375 * (103_000 - avg) - fees
         self.assertAlmostEqual(tr.pnl, want, places=4)
         self.assertAlmostEqual(tr.fees, fees, places=4)
@@ -338,7 +341,7 @@ class CopyReplayTest(ReplayBase):
         [tr] = r["trades"]
         self.assertEqual((tr.coin, tr.side, tr.why), ("ETH", -1, "трейдер вышел"))
         coins = tr.notional / 3000.0
-        fees = coins * (3000 + 0.5 * 2970 + 0.5 * 2940) * 0.0005
+        fees = coins * (3000 + 0.5 * 2940) * 0.0005 + coins * 0.5 * 2970 * 0.0002   # частичное — мейкер
         self.assertAlmostEqual(tr.pnl, coins / 2 * 30 + coins / 2 * 60 - fees, places=4)
 
     def test_our_liquidation(self) -> None:
@@ -405,7 +408,7 @@ class CopyReplayTest(ReplayBase):
         r = self.go(rows, step_price(100_000, []))
         [tr] = r["trades"]
         self.assertEqual((tr.why, tr.exit_t), ("трейдер вышел", -(-(T + 90 * MIN + 5_000) // rp.BAR_MS) * rp.BAR_MS))
-        self.assertAlmostEqual(tr.fees, (0.5 + 0.5 + 0.85 + 0.15) * 100_000 * 0.0005, places=4)
+        self.assertAlmostEqual(tr.fees, (0.5 + 0.15) * 100_000 * 0.0005 + (0.5 + 0.85) * 100_000 * 0.0002, places=4)
 
     def test_entry_not_worse_than_his_by_0_2_pct(self) -> None:
         """Цена +0,25 % от его входа — ждём; через 2 минуты ровно +0,2 % —
