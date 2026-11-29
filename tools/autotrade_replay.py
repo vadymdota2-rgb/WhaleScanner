@@ -768,7 +768,9 @@ def stats(trades: Sequence[Trade]) -> dict[str, Any]:
 
 def live_trades(live_dir: str, since: int) -> list[dict[str, Any]]:
     """Закрытые сделки живого бота (live/trades.jsonl) со входом не раньше
-    since — для сверки; испорченные строки — без них."""
+    since — для сверки: только копии трейдера (в записи — его кошелёк);
+    сделки прежних стратегий (сигналы китов, тейк, стоп — без кошелька) с
+    копированием не сравнить. Испорченные строки — без них."""
     out: list[dict[str, Any]] = []
     try:
         with open(os.path.join(live_dir, "trades.jsonl"), encoding="utf-8") as f:
@@ -777,7 +779,8 @@ def live_trades(live_dir: str, since: int) -> list[dict[str, Any]]:
                     r = json.loads(line)
                 except ValueError:
                     continue
-                if not isinstance(r, dict) or not isinstance(r.get("inst"), str) or r.get("side") not in (1, -1):
+                if not isinstance(r, dict) or not isinstance(r.get("inst"), str) or r.get("side") not in (1, -1) \
+                        or not isinstance(r.get("wallet"), str) or not r["wallet"]:
                     continue
                 nums = [r.get(k) for k in ("opened", "closed", "px_in", "px_out", "pnl", "notional")]
                 if not all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in nums):

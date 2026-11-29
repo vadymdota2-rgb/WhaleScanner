@@ -266,6 +266,7 @@ RP_MUTS = [
     ('            if isinstance(L.get("wallet"), str) and L["wallet"] and R.wallet and L["wallet"] != R.wallet:\n                continue', '            if False:\n                continue', "сверка: тот же трейдер"),
     ('            if d <= lv.COPY_WAIT_MS and', '            if True and', "сверка: вход не дальше 2 часов"),
     ('                if not all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in nums):\n                    continue', '                if False:\n                    continue', "сверка: испорченная строка — нет"),
+    (' \\\n                        or not isinstance(r.get("wallet"), str) or not r["wallet"]:', ':', "сверка: только копии трейдера (не прежние стратегии)"),
     ('                if r["opened"] >= since and', '                if', "сверка: сделки бота — только за период"),
     ('min(until, sg["ts"] + lv.COPY_WAIT_MS + 1)', 'min(until, sg["ts"] + 3 * lv.COPY_WAIT_MS + 1)', "повтор копии: цену ждём 2 часа"),
     ('                if t > sg["ts"] + lv.COPY_WAIT_MS:\n                    del pending[key]', '                if False:\n                    del pending[key]', "повтор копии: 2 часа без цены — сигнал снят"),

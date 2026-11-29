@@ -597,7 +597,8 @@ class AccuracyTest(ReplayBase):
         self.assertEqual(rp.account(""), (None, set(), "all"))
 
     def test_reconcile_with_live_bot_trades(self) -> None:
-        """Сверка с настоящими сделками бота: пара — та же бумага, сторона и
+        """Сверка с настоящими сделками бота (только копии — с кошельком
+        трейдера; сделки прежних стратегий — нет): пара — та же бумага, сторона и
         трейдер, вход рядом; разницы цен — в % (плюс — бэктест лучше); сделка
         только у бота и только у бэктеста (после первого входа бота) —
         счётчиками; испорченные строки и сделки до периода — не в счёт."""
@@ -610,7 +611,9 @@ class AccuracyTest(ReplayBase):
                  json.dumps({**tr, "opened": T + 3 * 60 * MIN}),               # дальше 2 часов от его входов
                  json.dumps({**tr, "opened": T - 40 * DAY}), json.dumps({**tr, "wallet": "0xother", "opened": late + 30_000}),
                  json.dumps({**tr, "side": -1, "opened": late}),
-                 "{мусор", json.dumps({**tr, "pnl": "1"}), json.dumps({**tr, "side": 2})]
+                 "{мусор", json.dumps({**tr, "pnl": "1"}), json.dumps({**tr, "side": 2}),
+                 json.dumps({k: v for k, v in tr.items() if k != "wallet"}),   # прежняя стратегия — без трейдера
+                 json.dumps({**tr, "wallet": ""})]
         with open(os.path.join(live, "trades.jsonl"), "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
         rows = [*self.open_close(), self.his("0xt", "BTC", late, 0, 0.5, "B", 100_000.0),
