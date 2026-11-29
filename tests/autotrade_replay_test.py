@@ -89,11 +89,6 @@ def make_db(path: str, rows: list[tuple]) -> None:
     con.close()
 
 
-def opn(tid: int, wallet: str, coin: str, side: int, ts: int, usd: float, px: float) -> tuple:
-    """Открытие без позиции до сделки и стороны (как сделки прежних записей) — не сигнал копирования."""
-    return (tid, wallet, coin, 1 if side > 0 else 2, ts, int(usd * 1e9), str(usd / px), 0, "")
-
-
 def cls(tid: int, wallet: str, coin: str, side: int, ts: int, pnl: float) -> tuple:
     return (tid, wallet, coin, 3 if side > 0 else 4, ts, int(5000 * 1e9), "0.05", int(pnl * 1e9), "")
 

@@ -52,9 +52,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import autotrade_core as core
 import autotrade_live as lv
 
-BAR_MS = 60_000                   # минутные свечи OKX: шаг повтора — не позже минуты после сделки
+BAR_MS = 60_000                   # минутные свечи OKX: худший ход внутри сделки, проверка цены, конец данных
 BAR = "1m"
-BACK_DAYS = 7                     # визиты опроса по кругу — не дальше недели (бот выключен дольше — «off»)
 Fetch = Callable[[dict[str, Any]], object]
 
 

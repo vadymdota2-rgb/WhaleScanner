@@ -1,8 +1,7 @@
 # © 2026 Wallet Tracker. Все права защищены — см. LICENSE.
-"""Общее для торговли (autotrade_live.py) и бэктеста-повтора
-(autotrade_replay.py): база бота только на чтение, коды сделок, имя бумаги
-на OKX, отбор трейдеров, размер копии по ликвидации, публичный запрос к
-OKX, предел памяти.
+"""Общее для торговли (autotrade_live.py) и бэктеста (autotrade_replay.py):
+база бота только на чтение, коды сделок, имя бумаги на OKX, отбор
+трейдеров, размер копии, публичный запрос к OKX, предел памяти.
 """
 from __future__ import annotations
 
@@ -214,7 +213,6 @@ def copy_closed(his: int, peak: int) -> bool:
     return abs(his) * 100 <= abs(peak) * (100 - COPY_CLOSE_PCT)
 
 
-COPY_MMR = 0.005   # поддерживающая маржа OKX (оценка; у бумаг 0,4–1 %) — в расчёте ликвидации
 # Плечо копии — как у трейдера, но не выше этого (правило владельца 29.11.2026:
 # «всё, что выше 10 плеча, ставим 10»).
 COPY_MAX_LEV = 10
@@ -222,15 +220,6 @@ COPY_MAX_LEV = 10
 # (правило владельца 29.11.2026: «если 3 позиции использовали на усреднение
 # 95 % денег, дальше не усредняем»).
 COPY_ADD_MAX = 0.95
-
-
-def liq_price(margin: float, price: float, coins: float, side: int) -> float:
-    """Цена ликвидации позиции coins монет по цене price с маржой margin
-    (изолированная — маржа позиции; кросс — весь капитал): маржа дошла до
-    поддерживающей (COPY_MMR). Позиции нет — 0."""
-    if not coins > 0:
-        return 0.0
-    return (price - side * margin / coins) / (1 - side * COPY_MMR)
 
 
 def copy_size(avail: float, notional: float, lev: float, acct: float, margin: float = 0.0,

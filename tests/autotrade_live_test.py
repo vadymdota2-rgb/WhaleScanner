@@ -1402,7 +1402,7 @@ class DefaultsTest(Base):
         self.assertEqual(rules, {"LEADER_DAYS": "30", "TRADER_MIN_TRADES": "5", "TRADER_MAX_TRADES": "200",
                                  "TRADER_WINRATE": "99", "TRADER_MAX_HOLD_MS": "7 * 24 * 3600000", "TRADER_MIN_AGE_DAYS": "14",
                                  "TRADER_MIN_DAYS": "2", "TRADER_MIN_PF": "2.0",
-                                 "COPY_CLOSE_PCT": "90", "COPY_MMR": "0.005", "COPY_MAX_LEV": "10",
+                                 "COPY_CLOSE_PCT": "90", "COPY_MAX_LEV": "10",
                                  "COPY_ADD_MAX": "0.95"})
 
 
@@ -1539,12 +1539,6 @@ class CopyTest(Base):
         self.assertEqual(core.copy_size(20_000.0, 1e9, 50, 20_000.0, cross=True), (20_000.0, 10), "не больше 10 стойл")
         for notional, acct in ((0.0, 10_000.0), (math.nan, 10_000.0), (5_000.0, 0.0)):
             self.assertEqual(core.copy_size(1_000.0, notional, 5, acct, cross=True), (0.0, 10), (notional, acct))
-        # Изолированная позиция при плече 10: ликвидация ≈ −9,5 % (у него при том же плече — там же).
-        mmr = core.COPY_MMR
-        self.assertAlmostEqual(core.liq_price(10.0, 100.0, 1.0, 1), 90 / (1 - mmr))
-        self.assertAlmostEqual(core.liq_price(10.0, 100.0, 1.0, -1), 110 / (1 + mmr))
-        self.assertEqual(core.liq_price(1000.0, 100.0, 0.0, 1), 0.0)
-        self.assertAlmostEqual(core.liq_price(1000.0, 100.0, 20.0, 1), 50 / (1 - mmr))
 
     def test_selection_from_db(self) -> None:
         """Отбор из базы: позиция 7 дней и 1 ч — не трейдер дня; забаненный бот — нет;
@@ -2440,8 +2434,8 @@ class BacktestServiceTest(unittest.TestCase):
 
     def test_progress_shown_and_runs_replay_with_live_rules(self) -> None:
         """Ход пересчёта — строкой во вкладку (раньше — только «считается»
-        часами); бэктест — повтор по правилам живого бота, капитал — как у
-        счёта сейчас, последние 30 дней."""
+        часами); бэктест — копия всех сделок отобранных трейдеров, капитал —
+        как у счёта сейчас, последние 30 дней."""
         os.makedirs(os.path.join(self.dir, "live"))
         with open(os.path.join(self.dir, "live", "state.json"), "w") as f:
             json.dump({"equity": 124.83}, f)

@@ -15,9 +15,9 @@
 закрытая вкладка владельца.
 
 Части модуля:
-- `~/WhaleScanner/tools/autotrade_replay.py` — бэктест-повтор копирования по правилам
-  живого бота (его запускает служба ночью и по кнопке);
-- `~/WhaleScanner/tools/autotrade_core.py` — общее торговли и бэктеста (база только на чтение, отбор трейдеров, размер по ликвидации);
+- `~/WhaleScanner/tools/autotrade_replay.py` — бэктест: копия всех сделок отобранных
+  трейдеров по их ценам (его запускает служба ночью и по кнопке);
+- `~/WhaleScanner/tools/autotrade_core.py` — общее торговли и бэктеста (база только на чтение, отбор трейдеров, размер копии);
 - `~/WhaleScanner/tools/autotrade_live.py` — служба `whale-autotrade`:
   реальная торговля на OKX и пересчёт бэктеста (ночью и по кнопке) — со
   своим пределом памяти, не в API;
@@ -85,7 +85,7 @@ cp -r ~/WhaleScanner/deploy "$T/ws/"
 (cd "$T/ws" && python3 tests/autotrade_live_test.py)                  # «… проверок на поддельной OKX — без сети, ключей и денег»
 (cd "$T/ws" && python3 tests/autotrade_live_security_test.py)         # «11 атак и порч — закрыты»
 (cd "$T/ws" && nice -n 19 python3 tests/autotrade_live_props_test.py) # «1500 случаев свойств и 1500 — фаззинга»
-(cd "$T/ws" && python3 tests/autotrade_replay_test.py)                # «… проверок повтора по правилам живого бота — без сети»
+(cd "$T/ws" && python3 tests/autotrade_replay_test.py)                # «… проверок бэктеста «копия всех сделок» — без сети»
 (cd "$T/ws" && nice -n 19 python3 tests/autotrade_core_test.py)       # 300 000 сделок — меньше 2 минут, пик < 400 МБ
 ```
 
@@ -104,17 +104,17 @@ cp -r ~/WalletTracker/tests "$T/wt/"
 (cd "$T/ws/tools" && python3 - <<'EOF'
 import autotrade_live as lv
 want = {"MATCH_TOL": 0.10, "COPY_WAIT_MS": 7_200_000, "SCAN_DEXES": ("", "xyz"), "MARGIN_FRAC": 0.05, "LEVERAGE": 10,
-        "MAX_OPEN": 3, "SCAN_SEC": 60, "OPENS_KEEP": 12, "ON_LOG_KEEP": 200, "FEE_TTL": 86_400, "MAKER_WAIT_MS": 20_000, "COPY_CHASE": 0.002,
+        "MAX_OPEN": 3, "SCAN_SEC": 60, "OPENS_KEEP": 12, "FEE_TTL": 86_400, "MAKER_WAIT_MS": 20_000, "COPY_CHASE": 0.002,
         "COPY_MIN_STEP": 0.05, "COPY_POLL_SEC": 30}
-gone = [k for k in ("FRESH_MS", "ENTRY_WAIT_MS", "MAX_SLIP", "COPY_MAX_MARGIN", "COPY_MAX_HOLD_MS", "HOLD_WHY", "FILTERS", "LEADERS_ONLY", "WHALE_EXIT", "COPY", "TP", "CHASE", "MA_REQUIRED", "MIN_WHALE_USD",
+gone = [k for k in ("ON_LOG_KEEP", "DOWN_MS", "FRESH_MS", "ENTRY_WAIT_MS", "MAX_SLIP", "COPY_MAX_MARGIN", "COPY_MAX_HOLD_MS", "HOLD_WHY", "FILTERS", "LEADERS_ONLY", "WHALE_EXIT", "COPY", "TP", "CHASE", "MA_REQUIRED", "MIN_WHALE_USD",
                     "COIN_PAUSE_MS", "LOSS_STREAK", "SIGNAL_MS", "WINDOW_MS") if hasattr(lv, k)]
-gone += [k for k in ("COPY_RISK", "copy_notional", "his_leverage", "STOP_PCT", "Rating", "Window", "ma_ok", "fixed_stop", "MA_BARS", "margin_share", "FLIP", "CLOSE_SHORT", "LIQ_SHORT") if hasattr(lv.core, k)]
+gone += [k for k in ("COPY_RISK", "copy_notional", "his_leverage", "STOP_PCT", "Rating", "Window", "ma_ok", "fixed_stop", "MA_BARS", "margin_share", "FLIP", "CLOSE_SHORT", "LIQ_SHORT", "liq_price", "COPY_MMR") if hasattr(lv.core, k)]
 assert not gone, f"прежних стратегий в коде быть не должно: {gone}"
 bad = {k: (getattr(lv, k), v) for k, v in want.items() if getattr(lv, k) != v}
 c = lv.core
-if c.COPY_MMR != 0.005 or c.COPY_CLOSE_PCT != 90 or c.COPY_MAX_LEV != 10 or c.COPY_ADD_MAX != 0.95:
+if c.COPY_CLOSE_PCT != 90 or c.COPY_MAX_LEV != 10 or c.COPY_ADD_MAX != 0.95:
     bad["копия — плечо не выше 10×, доливы до 95 % капитала, закрыл 90 % — всё"] = (
-        c.COPY_MMR, c.COPY_CLOSE_PCT, c.COPY_MAX_LEV, c.COPY_ADD_MAX)
+        c.COPY_CLOSE_PCT, c.COPY_MAX_LEV, c.COPY_ADD_MAX)
 lead = (c.LEADER_DAYS, c.TRADER_MIN_TRADES, c.TRADER_MAX_TRADES, c.TRADER_WINRATE, c.TRADER_MAX_HOLD_MS,
         c.TRADER_MIN_AGE_DAYS, c.TRADER_MIN_DAYS, c.TRADER_MIN_PF)
 if lead != (30, 5, 200, 99, 604_800_000, 14, 2, 2.0):

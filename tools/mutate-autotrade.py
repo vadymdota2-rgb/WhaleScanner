@@ -323,7 +323,6 @@ CORE_MUTS = [
     ('opened = since   # позиция была до окна', 'opened = None   # позиция была до окна', "итоги кошелька: позиция до окна — держится с его начала"),
     ('        r[4] = min(r[4], int(ts))\n', '', "итоги кошелька: первая сделка — по всем бумагам"),
     ('    return int(start) + (n if side == "B" else -n)', '    return int(start) + (n if side == "A" else -n)', "позиция после сделки — по стороне"),
-    ('    return (price - side * margin / coins) / (1 - side * COPY_MMR)', '    return (price - side * margin / coins) / (1 - COPY_MMR)', "наша ликвидация — шорт"),
     ('    ours = min(COPY_MAX_LEV, int(lev)) if known else COPY_MAX_LEV', '    ours = int(lev) if known else COPY_MAX_LEV', "размер копии — плечо не выше 10"),
     ('    if cross:\n        e = notional / acct', '    if False:\n        e = notional / acct', "размер копии — кросс: его капитал — наше стойло"),
     ('(avail * min(1.0, e / COPY_MAX_LEV), COPY_MAX_LEV)', '(avail * min(1.0, e / 5), COPY_MAX_LEV)', "размер копии — кросс: не больше 10 стойл"),
@@ -332,7 +331,6 @@ CORE_MUTS = [
     ('    known = math.isfinite(lev) and lev >= 1', '    known = lev > 0', "размер копии — плечо от 1"),
     ('COPY_MAX_LEV = 10\n', 'COPY_MAX_LEV = 20\n', "плечо — не выше 10× (в коде)"),
     ('COPY_ADD_MAX = 0.95', 'COPY_ADD_MAX = 1.0', "доливы — до 95 % капитала (в коде)"),
-    ('    if not coins > 0:\n        return 0.0', '    if False:\n        return 0.0', "наша ликвидация — позиции нет"),
     ('    return avail * min(1.0, m / acct), ours', '    return avail * m / acct, ours', "размер копии — не больше всей доступной"),
 ]
 
