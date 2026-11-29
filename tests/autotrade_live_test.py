@@ -814,6 +814,18 @@ class EeaTest(Base):
         [t] = self.trades()
         self.assertEqual((t["inst"], t["pnl"], t["why"]), (self.X, 77.0, "закрыта"))
         self.assertEqual((lv.inst_type(self.X), lv.inst_type("BTC-USDT-SWAP")), ("FUTURES", "SWAP"))
+        # OKX ликвидировал (история позиций: type 3 или 4) — в сделке «ликвидация».
+        for kind in ("3", "4"):
+            self.reset()
+            self.xperp()
+            tr = self.go()
+            self.opened(tr)
+            self.ex.pos = []
+            self.now += 10 * MIN
+            self.ex.history = [{"instId": self.X, "uTime": str(self.now), "realizedPnl": "-30", "closeAvgPx": "90000",
+                                "type": kind}]
+            self.step(tr)
+            self.assertEqual(self.trades()[-1]["why"], "ликвидация", kind)
 
     def test_catalog_written_even_when_module_is_off(self) -> None:
         """Каталог бумаг счёта (для бэктеста) — при сверке счёта, и когда модуль
@@ -993,6 +1005,15 @@ class RecoverTest(Base):
         op = self.open()
         self.assertEqual((op["inst"], op["adopted"], "copy" in op), ("BTC-USDT-SWAP", True, False))
         self.assertTrue(any("трейдер неизвестен" in e for e in self.state()["events"]))
+        # Вести её не за кем — но и не дольше суток: потом бот закрывает сам.
+        self.now += 23 * 3_600_000
+        self.step(tr)
+        self.assertFalse(any(o.get("reduceOnly") for o in self.market_orders()), "23 часа — держим")
+        self.now += 2 * 3_600_000
+        self.step(tr)
+        last = self.market_orders()[-1]
+        self.assertEqual((last["side"], last.get("reduceOnly")), ("sell", True), "сутки прошли — закрываем по рынку")
+        self.assertEqual(self.trades()[-1]["why"], "дольше суток")
 
     def test_price_far_from_market_not_adopted_and_blocks_entries(self) -> None:
         """Своя по метке, но цена входа не сходится с рынком (дальше 50 %) —
@@ -1368,17 +1389,24 @@ class CopyTest(Base):
                 ("0xc", "BTC", 0, 1, 0, 0, None, "1", "B"),               # открыта и не закрыта
                 ("0xh", "ETH", 5 * h, 1, 0, 0, 0, "1", "B"),              # открыл
                 ("0xh", "ETH", 50 * h, 6, 0, -9 * n, n, "1", "A"),        # ликвидирован: −9, на другой день
-                ("0xh", "XRP", h, 1, 0, 0, 0, "1", "B")]                  # другая бумага раньше — первая сделка
+                ("0xh", "XRP", h, 1, 0, 0, 0, "1", "B"),                  # другая бумага раньше — первая сделка
+                ("0xi", "BTC", 2 * h, 3, 0, n, n, "1", "A"),              # закрыл позицию, открытую до окна
+                ("0xj", "SOL", 3 * h, 6, 0, 2 * n, None, "1", "A")]          # ADL в плюс — не ликвидация
         got = lv.core.trader_results(rows, 30 * h)
         self.assertEqual({w: r[:4] for w, r in got.items()},
                          {"0xa": [3, 2, 6.0, 25 * h], "0xb": [1, 1, 1.0, 0], "0xc": [0, 0, 0.0, 30 * h],
                           "0xd": [1, 0, 0.0, 0], "0xe": [1, 0, 0.0, 0], "0xf": [1, 1, 1.0, 2 * h], "0xg": [1, 1, 1.0, 29 * h],
-                          "0xh": [1, 0, -9.0, 45 * h]},
+                          "0xh": [1, 0, -9.0, 45 * h], "0xi": [1, 1, 1.0, 2 * h - (30 * h - 30 * 24 * h)],
+                          "0xj": [1, 1, 2.0, 0]},
                          "долгая — шорт 25 ч до разворота; лонг после разворота держится 5 ч; 0xc открыт 30 ч")
         # [первая сделка, дней с закрытиями, ликвидаций, сумма плюсов, сумма минусов]
         self.assertEqual(got["0xa"][4:], [0, 2, 0, 7.0, 1.0], "закрытия в 2 ч, 3 ч и 25 ч — двое суток")
         self.assertEqual(got["0xh"][4:], [h, 1, 1, 0.0, 9.0], "ликвидация — сделка, минус и ликвидация; первая — по всем бумагам")
         self.assertEqual(got["0xc"][4:], [0, 0, 0, 0.0, 0.0])
+        since = 30 * h - 30 * 24 * h
+        self.assertEqual(got["0xi"][3], 2 * h - since, "позиция до окна — держится как минимум с начала окна")
+        self.assertEqual(lv.core.trader_results(rows, 30 * h, since=-h)["0xi"][3], 3 * h, "своё начало окна")
+        self.assertEqual(got["0xj"][6], 0, "ADL в плюс — не ликвидация")
         day = 24 * h
 
         def t(n: int, w: int, hold: int = 0, first: int = -20 * day, days: int = 10, liq: int = 0,
@@ -2051,20 +2079,27 @@ class BacktestServiceTest(unittest.TestCase):
         self.finish(b)
         self.assertTrue(os.path.isfile(os.path.join(self.dir, "prev", "summary.json")))
 
-    def test_stop_interrupts_and_off_ignores_request(self) -> None:
+    def test_recalc_works_when_stopped_and_stop_does_not_interrupt(self) -> None:
+        """«Пересчитать сейчас» — и при «Стопе» (оценить правила до «Старта»);
+        «Стоп» идущий пересчёт не прерывает (он не торгует); ночной при
+        «Стопе» — пропущен, а не отложен до «Старта»."""
         b = self.bts("sleep")
         self.request()
-        b.tick(True)
-        proc = b.proc
-        b.tick(False)  # «Стоп»
-        self.assertIsNone(b.proc)
-        self.assertIsNotNone(proc.poll())
-        self.assertIn("Стоп", self.status()["error"])
-        self.assertFalse(os.path.exists(os.path.join(self.dir, "latest")))
-        self.request()
         b.tick(False)
-        self.assertIsNone(b.proc)
+        proc = b.proc
+        self.assertIsNotNone(proc, "заказан при «Стопе» — идёт")
         self.assertFalse(os.path.exists(os.path.join(self.dir, "run.request")))
+        b.tick(False)
+        self.assertIs(b.proc, proc)
+        self.assertIsNone(proc.poll(), "«Стоп» не прерывает пересчёт")
+        b._stop(proc, terminate=True)
+        b._done(None, "тест")
+        b.st["next"] = 1000
+        b.tick(False, now=2000.0)
+        self.assertIsNone(b.proc, "ночной при «Стопе» — нет")
+        self.assertGreater(b.st["next"], 2000, "ночной пропущен — следующий завтра")
+        b.tick(True, now=2001.0)
+        self.assertIsNone(b.proc, "после «Старта» — не сразу, а в свою ночь")
 
     def test_nightly_and_memory_guard(self) -> None:
         b = self.bts("0", limit=1792)
@@ -2138,8 +2173,9 @@ class BacktestServiceTest(unittest.TestCase):
         b._progress()
         self.assertEqual(self.status()["progress"],
                          "повтор: 25 % (250 из 1 000 сделок), осталось ≈ 6 мин, сделок 3, запросов к OKX 17")
-        b.tick(False)
-        self.assertEqual(self.status()["progress"], "")
+        b._stop(b.proc, terminate=True)
+        b._done(None, "тест")
+        self.assertEqual(self.status()["progress"], "", "пересчёт окончен — хода нет")
         self.assertTrue(lv.Backtests(self.dir, "/db").script.endswith("autotrade_replay.py"))
         self.assertTrue(os.path.isfile(lv.Backtests(self.dir, "/db").script))
 
@@ -2159,7 +2195,7 @@ class BacktestServiceTest(unittest.TestCase):
         b2 = self.bts("sleep")
         b2.tick(True)
         self.assertIsNotNone(b2.proc, "новая служба начинает заново")
-        b2.tick(False)
+        b2.restart_for_update()
         b.restart_for_update()   # пересчёта нет — ничего
 
     def test_code_updated_restarts_service_and_backtest(self) -> None:

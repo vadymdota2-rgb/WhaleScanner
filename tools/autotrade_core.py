@@ -103,19 +103,24 @@ def position_after(start: Any, sz: Any, side: Any) -> int | None:
     return int(start) + (n if side == "B" else -n)
 
 
-def trader_results(rows: Iterable[Any], until: int) -> dict[str, list[float]]:
+def trader_results(rows: Iterable[Any], until: int, since: int | None = None) -> dict[str, list[float]]:
     """Сделки кошельков (кошелёк, бумага, время, код, flat, closed_pnl,
     start_pos, размер, сторона) по кошельку, бумаге и времени → {кошелёк:
     [сделок, плюсовых, итог $, самая долгая позиция мс, первая сделка мс,
     дней с закрытиями, ликвидаций, сумма плюсов $, сумма минусов $]}. Длительность — от
     сделки, открывшей позицию (было 0), до сделки, после которой 0 или
-    разворот; открытая к until — до until. Откуда позиция — не видно (кошелёк
-    в наблюдении позже) — её длительность не считается."""
+    разворот; открытая к until — до until; была уже в начале окна since
+    (первая сделка по бумаге — с ненулевой позиции до неё) — держится как
+    минимум с since (по умолчанию — until − LEADER_DAYS). Позиции до сделки
+    нет в базе (старые записи) — её длительность не считается. Ликвидация —
+    закрытие с кодом 6–8 в минус (ADL в плюс — не его ошибка, не ликвидация)."""
+    since = until - LEADER_DAYS * DAY_MS if since is None else since
     out: dict[str, list[float]] = {}
     days: dict[str, set[int]] = {}
     key: tuple[str, str] | None = None
     pos: int | None = None
     opened: int | None = None
+    fresh = False   # первая сделка кошелька по бумаге в окне
 
     def hold(r: list[float], till: int) -> None:
         if opened is not None and pos:
@@ -127,7 +132,7 @@ def trader_results(rows: Iterable[Any], until: int) -> dict[str, list[float]]:
         if (str(wallet), str(coin)) != key:
             if key is not None:
                 hold(out[key[0]], until)
-            key, pos, opened = (str(wallet), str(coin)), None, None
+            key, pos, opened, fresh = (str(wallet), str(coin)), None, None, True
         pnl = int(nanos or 0)
         if pnl != 0 or flat == 1 or int(code or 0) >= CLOSE_LONG:
             r[0] += 1
@@ -135,13 +140,16 @@ def trader_results(rows: Iterable[Any], until: int) -> dict[str, list[float]]:
             r[2] += pnl / NANOS
             r[7 if pnl > 0 else 8] += abs(pnl) / NANOS
             days.setdefault(str(wallet), set()).add(int(ts) // DAY_MS)
-        if int(code or 0) >= LIQ_LONG:
-            r[6] += 1   # ликвидация (6, 7) или иная (8)
+        if int(code or 0) >= LIQ_LONG and pnl < 0:
+            r[6] += 1   # ликвидация (6, 7) или иная (8); ADL в плюс — нет
         was = int(start) if start is not None else pos if pos is not None else 0 if code in (OPEN_LONG, OPEN_SHORT) else None
         after = position_after(was, sz, side)
         if was is None or after is None:
-            pos, opened = None, None
+            pos, opened, fresh = None, None, False
             continue
+        if fresh and start is not None and int(start) != 0:
+            opened = since   # позиция была до окна — держится как минимум с его начала
+        fresh = False
         if was != 0 and (after == 0 or (after > 0) != (was > 0)):
             if opened is not None:
                 r[3] = max(r[3], int(ts) - opened)        # закрыта или развёрнута

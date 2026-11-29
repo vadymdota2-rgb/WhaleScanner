@@ -296,8 +296,7 @@ class Okx:
 
     def call_raw(self, method: str, path: str, params: dict[str, Any] | None = None,
                  body: dict[str, Any] | list[Any] | None = None, private: bool = True) -> list[Any]:
-        """Ответ OKX — список data как есть (у свечей записи — списки, а не
-        объекты); отказ — OkxError."""
+        """Ответ OKX — список data как есть; отказ — OkxError."""
         if params:
             path += "?" + urllib.parse.urlencode(params)
         raw = json.dumps(body, separators=(",", ":")) if body is not None else ""
@@ -460,7 +459,7 @@ class Signals:
         try:
             banned = con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'hl_banned'").fetchone()
             sql = LEADER_SQL_BAN if banned else LEADER_SQL
-            return core.trader_results(con.execute(sql, (since, until)), until)
+            return core.trader_results(con.execute(sql, (since, until)), until, since)
         finally:
             if not self.keep:
                 con.close()
@@ -539,10 +538,11 @@ def cgroup_limit_mb() -> float:
 
 
 class Backtests:
-    """Бэктест отдельным процессом с низким приоритетом: ночью в 03:17 UTC и
-    по запросу из вкладки (run.request от API), пока модуль включён. Удачный
-    итог — latest/ (прежний — prev/), неудачный прежний не портит. «Стоп» —
-    прерывает. Ход — в backtest_status.json (его показывает вкладка).
+    """Бэктест отдельным процессом с низким приоритетом: по запросу из
+    вкладки (run.request от API) — всегда, и при «Стопе» (оценить правила до
+    «Старта»); ночью в 03:17 UTC — пока модуль включён. «Стоп» пересчёт не
+    прерывает: он не торгует. Удачный итог — latest/ (прежний — prev/),
+    неудачный прежний не портит. Ход — в backtest_status.json (его показывает вкладка).
     Раньше бэктест шёл внутри API и ронял её по памяти: здесь у службы свой
     предел, и если он меньше BT_NEED_MB — не запускаем, а говорим почему."""
 
@@ -582,25 +582,21 @@ class Backtests:
         if self.proc is not None:
             rc = self.proc.poll()
             self._progress()
-            if not on and rc is None:
-                self._stop(self.proc, terminate=True)
-                self._done(None, "остановлено кнопкой «Стоп»")
-            elif not on:
-                self._done(rc, "")
-            elif rc is None and now - num(self.st.get("started"), now) > BT_TIMEOUT_SEC:
+            if rc is None and now - num(self.st.get("started"), now) > BT_TIMEOUT_SEC:
                 self._stop(self.proc, terminate=False)
                 self._done(None, "бэктест шёл дольше 6 часов — остановлен")
             elif rc is not None:
                 self._done(rc, "")
             return
-        wanted = os.path.exists(req) or now >= self.st["next"]
-        if not (on and wanted):
-            if not on and os.path.exists(req):
-                os.remove(req)
+        nightly = now >= self.st["next"]
+        if nightly:
+            self.st["next"] = next_run(now)   # при «Стопе» ночной пропускается, а не откладывается до «Старта»
+        if not (os.path.exists(req) or (on and nightly)):
+            if nightly:
+                self._write()
             return
         if os.path.exists(req):
             os.remove(req)
-        self.st["next"] = next_run(now)
         if self.limit_mb() < BT_NEED_MB:
             self.st.update(error=f"службе whale-autotrade разрешено {self.limit_mb():.0f} МБ, бэктесту нужно "
                                  f"{BT_NEED_MB} — переустановите: sudo bash /home/vadymdota2/WhaleScanner/tools/autotrade-install.sh",
@@ -817,7 +813,7 @@ class Trader:
         # каждого своя точка входа; цена проверяется на каждом шаге.
         self.watch: dict[tuple[str, int, str], dict[str, Any]] = {}
         self.miss_wait: dict[tuple[str, int, str], int] = {}   # IOC не исполнился — до этого времени не повторять
-        self.leaders: dict[str, list[float]] = {}   # трейдеры на сутки: кошелёк → [сделок, плюсовых, итог $, позиция мс]
+        self.leaders: dict[str, list[float]] = {}   # трейдеры на сутки: кошелёк → итоги core.trader_results
         self.leaders_day = -1                       # сутки (UTC), на которые отобраны
 
     # состояние
@@ -996,9 +992,11 @@ class Trader:
                  "closed": int(num(h.get("uTime"), self.clock())) or self.clock(), "px_in": op["px"],
                  "px_out": num(h.get("closeAvgPx")), "size": op["size"], "pnl": round(pnl, 4), "fee": num(h.get("fee")),
                  "funding": num(h.get("fundingFee")), "notional": op["notional"],
-                 # Вышли вслед за трейдером — «трейдер вышел»; позиция пропала сама
-                 # (закрыта руками, ликвидация) — «закрыта».
-                 "why": ("дольше суток" if op["exit"].get("why") == HOLD_WHY else "трейдер вышел")
+                 # OKX ликвидировал (история позиций: type 3 — ликвидация, 4 — частичная)
+                 # — «ликвидация»; вышли вслед за трейдером — «трейдер вышел» или
+                 # «дольше суток»; позиция пропала сама (закрыта руками) — «закрыта».
+                 "why": "ликвидация" if str(h.get("type")) in ("3", "4")
+                 else ("дольше суток" if op["exit"].get("why") == HOLD_WHY else "трейдер вышел")
                  if isinstance(op.get("exit"), dict) else "закрыта",
                  **({"wallet": op["wallet"]} if isinstance(op.get("wallet"), str) and op["wallet"] else {})}
         with open(os.path.join(self.dir, "trades.jsonl"), "a", encoding="utf-8") as f:
@@ -1022,7 +1020,10 @@ class Trader:
     def _follow_one(self, op: dict[str, Any]) -> None:
         now = self.clock()
         if not op.get("exit"):
-            why = self._copy_follow(op) if isinstance(op.get("copy"), dict) else ""
+            if isinstance(op.get("copy"), dict):
+                why = self._copy_follow(op)
+            else:   # подхвачена без трейдера — вести некого: не дольше суток
+                why = HOLD_WHY if now - num(op.get("opened")) > COPY_MAX_HOLD_MS else ""
             if not why:
                 return
             op["exit"] = {"at": now, "tried": 0, "why": why}
@@ -1090,10 +1091,11 @@ class Trader:
 
     def _copy_follow(self, op: dict[str, Any]) -> str:
         """Повтор за трейдером: его позиция сейчас — с Hyperliquid (раз в
-        COPY_POLL_SEC) и из базы; закрыл, развернул или закрыл COPY_CLOSE_PCT %
-        — причина выхода (закроем всё); иначе — наш объём вслед за ним: долил —
-        до совпадения ликвидации (по Hyperliquid; из базы — в его пропорции),
-        закрыл часть — та же доля нашего (_copy_resize)."""
+        COPY_POLL_SEC) и из базы; закрыл, развернул или закрыл COPY_CLOSE_PCT %,
+        или держим дольше COPY_MAX_HOLD_MS — причина выхода (закроем всё);
+        иначе — наш объём вслед за ним: долил — до того же риска при его новой
+        ликвидации (по Hyperliquid; из базы — в его пропорции), закрыл часть —
+        та же доля нашего (_copy_resize)."""
         cp = op["copy"]
         if self.clock() - num(op.get("opened")) > COPY_MAX_HOLD_MS:
             return HOLD_WHY
@@ -1135,8 +1137,8 @@ class Trader:
         return ""
 
     def _copy_liq_size(self, op: dict[str, Any]) -> float:
-        """Наш объём (контракты), при котором ликвидация совпадёт с его
-        нынешней (с Hyperliquid): весь капитал — за эту позицию, цена —
+        """Наш объём (контракты) после его долива: при его нынешней ликвидации
+        (с Hyperliquid) теряем не больше core.COPY_RISK капитала, цена —
         последняя сделка OKX. Его ликвидации или цены нет — 0 (тогда — в его
         пропорции)."""
         liq = num(op["copy"].get("his_liq"))
@@ -1441,9 +1443,9 @@ class Trader:
                                        "ждём (до 2 часов от его сделки)")
         if self.equity <= 0:
             return self._skip("no_equity", "капитал счёта 0")
-        # Размер — чтобы наша ликвидация совпала с его (его позиция и ликвидация —
-        # с Hyperliquid сейчас); по Hyperliquid он уже вышел (или закрыл 90 %) —
-        # не входим; его данных нет — 5 % × 10×.
+        # Размер — при его ликвидации теряем не больше core.COPY_RISK капитала
+        # (его позиция и ликвидация — с Hyperliquid сейчас); по Hyperliquid он уже
+        # вышел (или закрыл 90 %) — не входим; его данных нет — 5 % × 10×.
         hl = self._hl_pos(str(cp["wallet"]), s["coin"])
         his_hl = int(abs(hl[0]) * NANOS) if hl is not None else 0
         if hl is not None and (core.copy_closed(his_hl, max(his_hl, int(cp["his0"]))) or (hl[0] > 0) != (s["side"] > 0)):
