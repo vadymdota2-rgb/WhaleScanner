@@ -57,14 +57,14 @@ def okx_candidate(coin: str) -> tuple[str, float]:
     return (OKX_ALIASES.get(base, base) if ":" in coin else base), 1.0
 
 
-# Трейдеры для копирования (правило владельца 29.11.2026: винрейт от 90 % —
+# Трейдеры для копирования (правило владельца 29.11.2026: винрейт от 80 % (до этого — 90 %) —
 # торговля и бэктест; со 100 % за ночь — ни одного сигнала; 28.11 — только
 # 100 %, до этого — от 80 %; закрывают сделку полностью в течение дня). Отбор — как рейтинг Hyperliquid во вкладке
 # (Wallet-Tracker whale_api.load_perp_rank): сделка — каждая строка закрытия
 # (closed_pnl не 0, flat или код 3–7), плюсовая — closed_pnl > 0;
 # от TRADER_MIN_TRADES до TRADER_MAX_TRADES сделок (больше — бот), винрейт
-# от TRADER_WINRATE % — точно, без округления (89,5 % — нет, хоть во вкладке
-# и «90 %»), забаненные боты — нет.
+# от TRADER_WINRATE % — точно, без округления (79,5 % — нет, хоть во вкладке
+# и «80 %»), забаненные боты — нет.
 # Плюс стиль: ни одна его позиция не держалась дольше TRADER_MAX_HOLD_MS, и
 # сейчас нет открытой старше. Окно — LEADER_DAYS до начала суток (UTC), без
 # будущего; список — раз в сутки.
@@ -77,7 +77,7 @@ def okx_candidate(coin: str) -> tuple[str, float]:
 LEADER_DAYS = 30
 TRADER_MIN_TRADES = 5
 TRADER_MAX_TRADES = 200
-TRADER_WINRATE = 90
+TRADER_WINRATE = 80
 TRADER_MAX_HOLD_MS = 24 * 3_600_000
 TRADER_MIN_AGE_DAYS = 14
 TRADER_MIN_DAYS = 5
