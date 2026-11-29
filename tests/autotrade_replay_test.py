@@ -690,14 +690,15 @@ class LiveAccuracyTest(ReplayBase):
     def test_costs_and_delay_calibrated_from_live_bot(self) -> None:
         """Не заданы явно — комиссии счёта OKX (state.fee_rate), проскальзывание
         входа — медиана его входа против открытия минуты (+0,1 %, от 3 сделок;
-        влияние размера тогда 0); задержка ведения копии — медиана его
+        влияние размера тогда 0; против его цены на решении — px_dec, у прежних
+        записей — против открытия минуты); задержка ведения копии — медиана его
         выходов за трейдером: закрытие сделки бота минус сделка трейдера, после
         которой позиции не стало, он развернул или закрыл 90 % (из базы; от 3
         выходов; не «трейдер вышел» или не в 0…10 мин — без неё)."""
         dec = [{"at": T + i * MIN + 12_000, "ts": T + i * MIN, "wallet": "0xt", "coin": "BTC", "side": 1,
                 "code": "chase"} for i in range(5)]
         lags = (20_000, 26_000, 31_000)
-        trades = [self.trade("BTC", T - (i + 1) * DAY, 100_100.0, wallet="0xw") for i in range(3)]
+        trades = [self.trade("BTC", T - (i + 1) * DAY, 100_100.0, wallet="0xw", px_dec=100_050.0) for i in range(3)]
         fills = [f for i, L in enumerate(trades) for f in (
             self.his("0xw", "BTC", L["opened"] - MIN, 0, 1.0, "B", 100_000.0),
             self.his("0xw", "BTC", L["closed"] - 30 * MIN, 1.0, 0.5, "A", 100_000.0),            # закрыл половину — не выход
@@ -708,12 +709,13 @@ class LiveAccuracyTest(ReplayBase):
         r = self.go([*self.copy(), *fills], step_price(100_000, []), live_dir=live, slippage=None, impact=None)
         cal = r["summary"]["calibration"]
         self.assertEqual((cal["fee_taker_pct"], cal["fee_maker_pct"], cal["delay_s"], cal["slippage_pct"], cal["impact_pct"]),
-                         (0.04, -0.005, 26.0, 0.1, 0.0))
+                         (0.04, -0.005, 26.0, 0.05, 0.0))
         self.assertEqual(cal["source"], {"fee_taker": "живой бот", "fee_maker": "живой бот", "delay": "живой бот",
                                          "slippage": "живой бот", "impact": "живой бот"})
         self.assertEqual(cal["samples"], {"delay": 3, "slippage": 5})
         [tr] = r["trades"]
-        self.assertAlmostEqual(tr.entry_px, 100_100.0)
+        self.assertAlmostEqual(tr.entry_px, 100_050.0, msg="проскальзывание — против его цены на решении (px_dec), "
+                               "у прежних записей — против открытия минуты: медиана 0,05, 0,05, 0,05, 0,1, 0,1")
         self.assertEqual(tr.exit_t, T + 60 * MIN + 26_000, "выход — с задержкой живого бота")
         self.assertIn("комиссии 0.04 / -0.005 %, задержка ведения копии 26.0 с (fee_taker — живой бот", r["text"])
         cal = rp.calibrate(rp.parser().parse_args(["--fee-taker", "0.07"]), None, self.market_prices())
@@ -896,6 +898,31 @@ class RiskReplayTest(ReplayBase):
                 self.his("0xt", "BTC", T + 60 * MIN, 0.5, 0.5, "A", 100_000.0)]
         r = self.go(rows, step_price(100_000, []))
         self.assertAlmostEqual(r["trades"][0].notional, 25_000.0)
+
+    def test_liquidation_frees_slot_in_its_minute(self) -> None:
+        """Все 3 стойла заняты, сигнал ждёт: нашу позицию ликвидировала биржа
+        (BTC −15 % при 10×) — стойло свободно с её минуты, а не со следующей
+        сделки трейдера по BTC (её нет): ждущий DOGE входит в минуту
+        ликвидации, как живой бот после сверки счёта."""
+        rows = [*self.picked(), *(self.his("0xt", c, T, 0, 0.5, "B", 100_000.0) for c in ("BTC", "ETH", "SOL")),
+                self.his("0xt", "DOGE", T + 20 * MIN, 0, 50_000.0, "B", 1.0),
+                self.his("0xz", "BTC", T + 45 * MIN, 0, 1.0, "B", 100_000.0)]   # чужая сделка — шаг повтора
+        r = self.go(rows, lambda c, t: 1.0 if c == "DOGE" else 85_000.0 if c == "BTC" and t >= T + 30 * MIN else 100_000.0)
+        liq = next(t for t in r["trades"] if t.coin == "BTC")
+        doge = next(t for t in r["trades"] if t.coin == "DOGE")
+        self.assertEqual((liq.why, liq.exit_t), ("ликвидация", T + 30 * MIN))
+        self.assertEqual(doge.entry_t, T + 30 * MIN)
+
+    def test_only_coins_the_scan_sees(self) -> None:
+        """Опрос по кругу видит бессрочные основной площадки и xyz: сделки
+        по споту и другим HIP-3 — не сигналы (бэктест их и не считает)."""
+        self.assertEqual([rp.lv.scanned(c) for c in ("BTC", "xyz:TSLA", "flx:TSLA", "@107", "PURR/USDC", "")],
+                         [True, True, False, False, False, False])
+        rows = [*self.picked(), self.his("0xt", "flx:TSLA", T, 0, 0.5, "B", 100_000.0),
+                self.his("0xt", "@107", T, 0, 0.5, "B", 100_000.0)]
+        r = self.go(rows, step_price(100_000, []))
+        self.assertEqual((r["trades"], r["summary"]["data"]["signals"]), ([], 0))
+
 
     def test_trader_liquidated_we_exit(self) -> None:
         """Его плечо 20 при кросс-марже (1 BTC, капитал 6 000): его ликвидация

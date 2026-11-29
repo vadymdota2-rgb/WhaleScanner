@@ -712,6 +712,7 @@ class ExitTest(Base):
         [t] = self.trades()
         self.assertEqual((t["pnl"], t["fee"], t["funding"], t["why"]), (-7.5, -2.0, -0.5, "трейдер вышел"))
         self.assertEqual((t["margin_pct"], t["lev"], t["sig_ts"]), (8.33, 10, T0), "когда бот увидел его позицию")
+        self.assertEqual(t["px_dec"], 100_000.0, "цена OKX на решении — для проскальзывания в бэктесте")
         self.assertNotIn("sig_tid", t)
         self.assertGreater(t["sig_ts"], 0)
 

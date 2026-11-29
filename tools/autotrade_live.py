@@ -60,7 +60,10 @@
 нет; открытые позиции бот ведёт вслед за трейдерами до выхода.
 
 Состояние — в каталоге модуля (WT_AUTOTRADE_DIR/live): state.json (для
-вкладки), trades.jsonl (закрытые сделки), live.log. Ключи туда не пишутся.
+вкладки; там же позиции отобранных с прошлого опроса и «Старт»/«Стоп» по
+времени), trades.jsonl (закрытые сделки), decisions.jsonl (решение по
+каждому сигналу — для сверки бэктеста), catalog.json (бумаги счёта),
+live.log. Ключи туда не пишутся.
 
     python3 tools/autotrade_live.py --db ~/WhaleScanner/hyperliquid.db
 """
@@ -158,6 +161,12 @@ MARKET_CODES = {"50124"}
 MARKET_PAUSE_MS = 30 * 60_000
 BLOCK_MS = 7 * 86_400_000
 FAIL_PAUSE_MS = 15 * 60_000  # другой отказ ордера — эту бумагу не трогать 15 минут
+
+
+def scanned(coin: str) -> bool:
+    """Бумага, позицию по которой видит опрос по кругу: бессрочный контракт
+    основной площадки или HIP-3 из SCAN_DEXES (спот и другие HIP-3 — нет)."""
+    return core.is_perp(coin) and (coin.split(":", 1)[0] if ":" in coin else "") in SCAN_DEXES
 
 
 def now_ms() -> int:
@@ -1080,8 +1089,8 @@ class Trader:
                  "why": "ликвидация" if str(h.get("type")) in ("3", "4")
                  else "трейдер вышел" if isinstance(op.get("exit"), dict) else "закрыта",
                  **({"wallet": op["wallet"]} if isinstance(op.get("wallet"), str) and op["wallet"] else {}),
-                 # для сверки с бэктестом: когда бот увидел его позицию, наша маржа и плечо
-                 **{k: op[k] for k in ("sig_ts", "margin_pct", "lev") if k in op}}
+                 # для сверки с бэктестом: когда бот увидел его позицию, наша маржа и плечо, цена на решении
+                 **{k: op[k] for k in ("sig_ts", "margin_pct", "lev", "px_dec") if k in op}}
         with open(os.path.join(self.dir, "trades.jsonl"), "a", encoding="utf-8") as f:
             f.write(json.dumps(trade, ensure_ascii=False) + "\n")
         self.st["opens"] = [o for o in self.st["opens"] if (o["inst"], o["side"]) != (op["inst"], op["side"])]
@@ -1287,7 +1296,7 @@ class Trader:
         out: list[dict[str, Any]] = []
         for coin, (szi, px, lev, _margin, acct) in pos.items() if prev is not None else ():
             was = prev.get(coin, Decimal(0)) if prev is not None else Decimal(0)
-            if szi == 0 or not px > 0 or not core.is_perp(coin) or (was != 0 and (was > 0) == (szi > 0)):
+            if szi == 0 or not px > 0 or not scanned(coin) or (was != 0 and (was > 0) == (szi > 0)):
                 continue
             his = int(abs(szi) * NANOS)
             out.append({"coin": coin, "side": 1 if szi > 0 else -1, "ts": now, "wallet": w, "ref_px": px,
@@ -1696,6 +1705,7 @@ class Trader:
         ct = num(ins.get("ctVal")) * num(ins.get("ctMult"), 1.0)
         op = {"coin": e.get("coin") or inst.split("-", 1)[0], "inst": inst, "side": side,
               "opened": int(num(o.get("fillTime")) or num(o.get("uTime")) or self.clock()), "px": fill_px, "size": float(got),
+              "px_dec": ref,   # цена OKX на решении — для бэктеста: проскальзывание рыночного ордера
               "notional": round(float(got) * ct * (1 if in_usd else fill_px), 2),
               "in_id": str(o.get("ordId") or ""), "margin_pct": round(num(e.get("margin_frac"), MARGIN_FRAC) * 100, 2),
               "lev": int(num(e.get("lev"), LEVERAGE)) or LEVERAGE, "td": "isolated", "fee_in": num(o.get("fee")),

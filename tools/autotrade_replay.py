@@ -5,41 +5,45 @@
 
 - трейдеры — на каждые сутки (UTC) по их сделкам за 30 дней ДО начала суток
   (без взгляда в будущее, как живой бот): core.pick_traders;
-- новая позиция отобранного трейдера — ждущий сигнал с его точкой входа;
-  за всеми ждущими сразу, каждый до lv.COPY_WAIT_MS от его сделки (+ задержка
-  опроса): первая свеча, где цена открытия одного из них не хуже
-  lv.COPY_CHASE от входа его трейдера, — вход рыночным ордером (цена +
-  проскальзывание, может выйти и за границу); стойл — lv.MAX_OPEN по трети
-  капитала, в каждом одна позиция, по одной на бумагу;
-- маржа изолированная: та же доля стойла (трети капитала на входе), какую
-  он вложил в позицию от своего капитала (его плечо и капитал — из его
-  сделки), плечо — его, выше 10× — 10× (core.copy_size), не больше
-  доступной маржи; наша ликвидация — по марже позиции;
-- его следующие сделки по бумаге — на открытии свечи после каждой: долил —
-  доливаем в его пропорции, пока маржа позиции меньше 95 % её стойла, закрыл часть — та же доля
-  (доливы и частичные закрытия — лимитом мейкера: по цене открытия свечи, без
-  проскальзывания, комиссия мейкера), закрыл 90 %
-  (core.COPY_CLOSE_PCT), всё или развернул — закрываем всё; его выход не
-  попал в базу (следующая его сделка — уже с нуля) — выходим на ней; цена
-  дошла до его ликвидации — выходим по рынку; до нашей — позиция потеряна
-  (как на бирже); своего выхода по времени нет — держим, сколько держит он.
+- новую позицию отобранного трейдера бот видит на своём визите опроса по
+  кругу (visit_at: в минуту m — номер m mod N из списка суток, «Стоп» и
+  простой службы — визитов нет); открыта до первого визита к нему —
+  только запомнить («baseline»), открыта и закрыта между визитами — бот её
+  не видел («unseen»); бессрочные основной площадки и xyz (lv.scanned);
+- увиденная позиция — ждущий сигнал с его точкой входа (средняя цена, как
+  на Hyperliquid); за всеми ждущими сразу, каждый до lv.COPY_WAIT_MS от
+  визита: первая свеча, где цена не хуже lv.COPY_CHASE от его входа (по
+  открытию или по границе внутри свечи — touch), — вход рыночным ордером с
+  проскальзыванием; стойл — lv.MAX_OPEN по трети капитала, в каждом одна
+  позиция, по одной на бумагу;
+- маржа изолированная: та же доля стойла, какую он вложил в позицию от
+  своего капитала, плечо — его, выше 10× — 10× (core.copy_size), не больше
+  доступной маржи; наша ликвидация — по марже позиции и маркировочной цене;
+- его следующие сделки по бумаге бот видит через задержку ведения копии
+  (--delay: позиция трейдера с Hyperliquid раз в 30 с) и исполняет по цене
+  внутри минуты (px_at): долил — доливаем в его пропорции, пока маржа
+  позиции меньше 95 % её стойла, закрыл часть — та же доля (лимитом
+  мейкера: без проскальзывания, комиссия мейкера); закрыл 90 %
+  (core.COPY_CLOSE_PCT), всё или развернул — закрываем всё по рынку; его
+  выход не попал в базу (следующая его сделка — уже с нуля) — выходим на
+  ней; цена дошла до его ликвидации — выходим; до нашей — позиция потеряна;
+  своего выхода по времени нет — держим, сколько держит он.
 
 Цены — минутные свечи OKX (публичное API, без ключа; по 100 свечей за
-запрос), с кешем блоками: вход — на свече после его сделки, по открытию или
-по границе, если цена дошла до неё внутри свечи (бот смотрит цену каждые 5 с и входит по рынку); наша
-ликвидация — по маркировочной цене (по ней ликвидирует биржа); фандинг — по
-истории ставок OKX; проскальзывание — постоянное плюс влияние размера на
-оборот свечи. Бумаги — как у счёта живого бота (--live-dir: его каталог и
-исключённые OKX бумаги), и там же сверка с его настоящими сделками за
-период. Ход — в progress.json. Итог — summary.json и report.txt.
+запрос) с кешем блоками; маркировочная цена (ликвидация) и история ставок
+фандинга OKX; проскальзывание — постоянное плюс влияние размера на оборот
+свечи. Бумаги — как у счёта живого бота (--live-dir: его каталог и
+исключённые OKX бумаги). Ход — в progress.json. Итог — summary.json и
+report.txt.
 
 Точность — по журналам живого бота (--live-dir, calibrate и LiveLog):
-комиссии — как у счёта OKX, задержка решения и проскальзывание входа —
-измеренные на его сигналах и сделках; чего бэктест знать не может, — как
-было у бота: «Стоп» (on_log), пропуски по внешним причинам (ручная позиция,
-отказ OKX, закрытый ключу рынок…) и маржа с плечом его входа (данные
-Hyperliquid на тот момент). Сверка — по сигналу трейдера (tid): совпадение
-решений, сделок и итога в % (reconcile, accuracy).
+комиссии — как у счёта OKX; проскальзывание входа — против его цены на
+решении; задержка ведения копии — по его выходам за трейдером; чего
+бэктест знать не может, — как было у бота: «Стоп» и простой (on_log),
+пропуски по внешним причинам (ручная позиция, отказ OKX, закрытый ключу
+рынок…) и маржа с плечом его входа (данные Hyperliquid на тот момент).
+Сверка — по сигналу (трейдер, бумага, сторона, когда бот увидел позицию):
+совпадение решений, сделок и итога в % (reconcile, accuracy).
 
     python3 tools/autotrade_replay.py --db ~/WhaleScanner/hyperliquid.db --since-days 30
 """
@@ -473,8 +477,8 @@ def exit_lag(con: sqlite3.Connection, L: dict[str, Any]) -> float | None:
 def calibrate(a: argparse.Namespace, lg: LiveLog | None, prices: Prices) -> dict[str, Any]:
     """Затраты и задержка — как у живого бота, если не заданы явно:
     комиссии — его счёта OKX; проскальзывание входа — медиана его цены входа
-    против открытия минутной свечи (от 3 сделок; влияние размера тогда уже в
-    нём — --impact 0); задержка ведения копии (--delay) — медиана его
+    против цены OKX на решении (px_dec; у прежних записей — против открытия
+    минутной свечи; от 3 сделок; влияние размера тогда уже в нём — --impact 0); задержка ведения копии (--delay) — медиана его
     задержки выхода за трейдером (exit_lag, от 3 выходов). Нет данных —
     оценки: задержка — половина опроса позиции трейдера (раз в 30 с) и
     половина шага службы. Когда бот увидит новую позицию, считает модель
@@ -504,9 +508,11 @@ def calibrate(a: argparse.Namespace, lg: LiveLog | None, prices: Prices) -> dict
     pick("delay", round(median(lags), 1) if len(lags) >= 3 else None, (lv.COPY_POLL_SEC + lv.POLL_SEC) / 2)
     slips: list[float] = []
     for L in lg.trades if lg is not None else []:
-        c = prices.candle(f"{str(L['inst']).split('-', 1)[0]}-USDT-SWAP", int(L["opened"]))
-        if c is not None:
-            slips.append(L["side"] * (float(L["px_in"]) / c[1] - 1) * 100)
+        dec_px = lv.num(L.get("px_dec"))
+        c = prices.candle(f"{str(L['inst']).split('-', 1)[0]}-USDT-SWAP", int(L["opened"])) if dec_px <= 0 else None
+        ref = dec_px if dec_px > 0 else c[1] if c is not None else 0.0
+        if ref > 0:
+            slips.append(L["side"] * (float(L["px_in"]) / ref - 1) * 100)
     pick("slippage", round(min(1.0, max(0.0, median(slips))), 4) if len(slips) >= 3 else None, 0.05)
     pick("impact", 0.0 if src["slippage"] == "живой бот" else None, 0.5)
     return {"fee_taker_pct": a.fee_taker, "fee_maker_pct": a.fee_maker, "delay_s": a.delay, "slippage_pct": a.slippage,
@@ -578,6 +584,7 @@ class Replay:
         self.trades: list[Trade] = []
         self.opens: list[dict[str, Any]] = []   # открытые копии (до lv.MAX_OPEN)
         self.free_at = 0   # выход последней позиции — с него ждущие сигналы снова могут войти
+        self.liq_at = 0    # стойла заняты, сигналы ждут — ликвидации открытых проверены до этой минуты
         self.skips: defaultdict[str, int] = defaultdict(int)
         self.leaders: dict[str, list[float]] = {}   # трейдеры на текущие сутки (как живой бот)
         self.leaders_day = -1
@@ -719,9 +726,11 @@ class Replay:
                     done += 1
                     was = start if start is not None else 0 if code in (core.OPEN_LONG, core.OPEN_SHORT) else None
                     after = core.position_after(was, sz, side)
-                    if after is None or was is None:
-                        continue
+                    if after is None or was is None or not lv.scanned(str(coin)):
+                        continue   # спот и HIP-3 не из опроса по кругу бот не видит
                     te = int(ts) + int(self.a.delay * 1000)   # бот видит его сделку (позиция с Hyperliquid раз в 30 с)
+                    if pending and len(self.opens) >= lv.MAX_OPEN and te // BAR_MS * BAR_MS > self.liq_at:
+                        self.free_liquidated(te // BAR_MS * BAR_MS)
                     if pending and len(self.opens) < lv.MAX_OPEN:
                         self.copy_wait(pending, te // BAR_MS * BAR_MS)   # цена дошла раньше этой сделки — вход
                     key = (str(wallet), str(coin))
@@ -770,6 +779,16 @@ class Replay:
         self.progress({"stage": "готово", "done": total, "total": total, "trades": len(self.trades),
                        "requests": self.requests()})
 
+    def free_liquidated(self, t: int) -> None:
+        """Стойла заняты, сигналы ждут: позиция, которую ликвидировала биржа
+        (или трейдера — выходим), закрыта в свою минуту, а не на следующей
+        сделке её трейдера, — стойло свободно с неё (раз в минуту t)."""
+        self.liq_at = t
+        for cur in list(self.opens):
+            self.copy_mark(cur, t)
+            if cur.get("liq"):
+                self.copy_close(cur, t, "ликвидация")
+
     def copy_signal(self, wallet: str, coin: str, after: int, px: float, acct: int, ts: int,
                     lev: float = 0.0) -> dict[str, Any] | None:
         """Новая позиция трейдера (его сделка в ts; бот видит её на своём
@@ -791,9 +810,6 @@ class Replay:
         def skip(code: str) -> None:
             self.skip(code, {"lkey": lkey})
 
-        if wallet not in self.leaders_at(t):
-            skip("not_leader")
-            return None
         env = self.live.decided.get(lkey) if self.live is not None and lkey is not None else None
         if env in ENV_CODES:
             skip(str(env))   # чего бэктест знать не может (ручная позиция, отказ OKX…) — как у бота
@@ -887,7 +903,7 @@ class Replay:
         entry = o * (1 + side * self.slip(sg["inst"], t, n))
         sz = lv.contract_size(ins, n, entry)
         if avail <= 0 or sz <= 0:
-            self.skip("min_size", sg)
+            self.skip("no_equity" if avail <= 0 else "min_size", sg)
             return None
         coins = float(sz) * coin_per_contract(ins, entry)
         self.skip("entered", sg)
@@ -1292,6 +1308,7 @@ def parser() -> argparse.ArgumentParser:
                     help="влияние размера: + столько %% × √(объём / оборот минуты) (нет — 0 при проскальзывании "
                          "живого бота, иначе 0,5)")
     ap.add_argument("--live-dir", default="", help="каталог живого бота: бумаги счёта и сверка с его сделками")
+    ap.add_argument("--now", type=int, default=None, help="повтор на этот момент, мс UTC (нет — сейчас): воспроизводимый прогон")
     ap.add_argument("--fee-taker", type=float, default=None,
                     help="комиссия тейкера OKX (вход и выход по рынку), %% (нет — как у счёта живого бота, иначе 0,05)")
     ap.add_argument("--fee-maker", type=float, default=None,
@@ -1392,7 +1409,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         a.out = tempfile.mkdtemp(prefix="autotrade-replay-")
     core.limit_memory(a.max_mem_mb)
     try:
-        r = run(a)
+        r = run(a, now_ms=a.now)
     except (MemoryError, SystemError, sqlite3.Error) as e:
         if not core.out_of_memory(e, a.max_mem_mb > 0):
             raise

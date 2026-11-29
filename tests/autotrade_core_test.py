@@ -87,7 +87,9 @@ class ScaleTest(unittest.TestCase):
         r = random.Random(11)
         coins = ["BTC", "ETH", *(f"C{i}" for i in range(58))]
         n = int(os.environ.get("AUTOTRADE_SCALE_ROWS", "300000"))
-        now = int(time.time() * 1000)  # процесс повтора берёт «сейчас» сам
+        # «Сейчас» — один и тот же момент (--now): сутки отбора и визиты опроса
+        # по часам не зависят от времени запуска теста (иначе итог плавал).
+        now = t.NOW - 5 * t.DAY + 13 * 3_600_000
         start = now - 30 * t.DAY + 60_000
         # Пары «открыл — закрыл в течение часа» у 2000 кошельков; у первых W —
         # все закрытия в плюс и каждая пятая пара — их (≈ 50 закрытий за 30
@@ -119,7 +121,7 @@ class ScaleTest(unittest.TestCase):
         rp.run(rp.parser().parse_args(["--db", db, "--out", out, "--cache", cache, "--pause", "0", "--max-mem-mb", "0",
                                        "--since-days", "1"]), fetch=mk, now_ms=now)
         cmd = [sys.executable, "-I", os.path.join(ROOT, "tools", "autotrade_replay.py"), "--db", db, "--out", out,
-               "--cache", cache, "--offline", "--max-mem-mb", "600"]
+               "--cache", cache, "--offline", "--max-mem-mb", "600", "--now", str(now)]
         t0 = time.time()
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=600, check=False)
         took = time.time() - t0
