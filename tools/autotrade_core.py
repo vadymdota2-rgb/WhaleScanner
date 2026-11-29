@@ -64,8 +64,8 @@ def okx_candidate(coin: str) -> tuple[str, float]:
 # (Wallet-Tracker whale_api.load_perp_rank): сделка — каждая строка закрытия
 # (closed_pnl не 0, flat или код 3–7), плюсовая — closed_pnl > 0;
 # от TRADER_MIN_TRADES до TRADER_MAX_TRADES сделок (больше — бот), винрейт
-# от TRADER_WINRATE % — точно, без округления (89,5 % — нет, хоть во вкладке
-# и «90 %»), забаненные боты — нет.
+# от TRADER_WINRATE % — точно, без округления (98,9 % — нет, хоть во вкладке
+# и «99 %»; до 99 закрытий это значит — ни одного убытка), забаненные боты — нет.
 # Плюс стиль: ни одна его позиция не держалась дольше TRADER_MAX_HOLD_MS, и
 # сейчас нет открытой старше. Окно — LEADER_DAYS до начала суток (UTC), без
 # будущего; список — раз в сутки.
@@ -77,7 +77,7 @@ def okx_candidate(coin: str) -> tuple[str, float]:
 LEADER_DAYS = 30
 TRADER_MIN_TRADES = 5
 TRADER_MAX_TRADES = 200
-TRADER_WINRATE = 90
+TRADER_WINRATE = 99
 TRADER_MAX_HOLD_MS = 7 * 24 * 3_600_000
 TRADER_MIN_AGE_DAYS = 14
 TRADER_MIN_DAYS = 2
