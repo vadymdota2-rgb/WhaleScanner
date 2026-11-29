@@ -23,6 +23,7 @@ OKX_API = "https://www.okx.com"
 # на OKX — токен Stacks; поэтому вход всё равно сверяет цену (±10 %, MATCH_TOL).
 OKX_ALIASES = {"GOLD": "XAU", "SILVER": "XAG", "COPPER": "XCU", "PLATINUM": "XPT", "PALLADIUM": "XPD",
                "NATGAS": "NG", "BRENTOIL": "BZ", "SP500": "US500", "XYZ100": "US100", "ANTH": "ANTHROPIC",
+               "ANT": "ANTHROPIC",   # xyz переименовала ANTH → ANT (29.11.2026: «ANT-USDT-SWAP нет на OKX»)
                "OAI": "OPENAI", "SMSN": "SAMSUNG", "SKHX": "SKHYNIX", "TCNT": "TENCENT"}
 NANOS = 1_000_000_000
 DAY_MS = 86_400_000

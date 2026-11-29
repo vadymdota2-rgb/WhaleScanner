@@ -310,6 +310,7 @@ CORE_MUTS = [
     ('r[7] >= TRADER_MIN_PF * r[8]}', 'True}', "залётные: плюсов вдвое больше минусов"),
     ('TRADER_MIN_AGE_DAYS = 14', 'TRADER_MIN_AGE_DAYS = 7', "залётные: стаж — 14 дней (в коде)"),
     ('TRADER_MIN_DAYS = 5', 'TRADER_MIN_DAYS = 3', "залётные: дней — 5 (в коде)"),
+    ('               "ANT": "ANTHROPIC",   # xyz', '               # xyz', "имена OKX: xyz:ANT — ANTHROPIC"),
     ('TRADER_MIN_PF = 2.0', 'TRADER_MIN_PF = 1.0', "залётные: плюсы ≥ 2 × минусы (в коде)"),
     ('            r[7 if pnl > 0 else 8] += abs(pnl) / NANOS\n', '', "итоги кошелька: суммы плюсов и минусов"),
     ('            days.setdefault(str(wallet), set()).add(int(ts) // DAY_MS)\n', '', "итоги кошелька: дни с закрытиями"),

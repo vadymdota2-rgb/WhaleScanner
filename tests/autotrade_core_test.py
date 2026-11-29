@@ -47,6 +47,9 @@ class CoreTest(unittest.TestCase):
     def test_okx_names(self) -> None:
         self.assertEqual(core.okx_candidate("kPEPE"), ("PEPE", 1000.0))
         self.assertEqual(core.okx_candidate("xyz:GOLD"), ("XAU", 1.0))
+        # Anthropic на xyz — «ANT» (раньше «ANTH»), на OKX — ANTHROPIC-USDT-SWAP / ANTHROPIC-USD_UM_XPERP.
+        self.assertEqual((core.okx_candidate("xyz:ANT"), core.okx_candidate("xyz:ANTH")), (("ANTHROPIC", 1.0), ("ANTHROPIC", 1.0)))
+        self.assertEqual(core.okx_candidate("ANT"), ("ANT", 1.0), "без площадки — криптовалюта, имя как есть")
         self.assertEqual(core.okx_candidate("xyz:TSLA"), ("TSLA", 1.0))
         self.assertEqual(core.okx_candidate("BTC"), ("BTC", 1.0))
         self.assertEqual(core.okx_candidate("xyz:kAPPA"), ("kAPPA", 1.0))  # у акций «k» — часть имени
