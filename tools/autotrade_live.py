@@ -64,10 +64,9 @@
 нет; открытые позиции бот ведёт вслед за трейдерами до выхода.
 
 Состояние — в каталоге модуля (WT_AUTOTRADE_DIR/live): state.json (для
-вкладки; там же позиции отобранных с прошлого опроса и «Старт»/«Стоп» по
-времени), trades.jsonl (закрытые сделки), decisions.jsonl (решение по
-каждому сигналу — для сверки бэктеста), catalog.json (бумаги счёта),
-live.log. Ключи туда не пишутся.
+вкладки; там же позиции отобранных с прошлого опроса), trades.jsonl
+(закрытые сделки), catalog.json (бумаги счёта — для бэктеста), live.log.
+Ключи туда не пишутся.
 
     python3 tools/autotrade_live.py --db ~/WhaleScanner/hyperliquid.db
 """
@@ -142,8 +141,6 @@ MAX_OPEN = 3     # стойл — 3 по трети капитала (прави
 SCAN_SEC = 60    # отобранные трейдеры — с Hyperliquid по кругу, один кошелёк в минуту
 SCAN_DEXES = ("", "xyz")   # площадки кошелька за один опрос: основная и HIP-3 xyz (акции, золото…)
 OPENS_KEEP = 12  # записей своих позиций при загрузке — не больше (порча файла — не больше)
-ON_LOG_KEEP = 1000           # «Старт»/«Стоп» по времени — последние 1000 переключений
-DOWN_MS = 60_000             # служба не работала дольше минуты (сигнала жизни нет) — в on_log как «Стоп»
 FEE_TTL = 86_400             # комиссии счёта OKX — раз в сутки
 FILL_TOL = 0.05            # цена исполнения входа — не дальше 5 % от цены на решении
 ADOPT_TOL = 0.5            # подхват позиции: средняя цена — не дальше 50 % от рынка
@@ -733,7 +730,6 @@ class Janitor:
         tr.st["market_block"] = {k: v for k, v in mb.items() if isinstance(v, dict) and ms - num(v.get("at")) < MARKET_PAUSE_MS} \
             if isinstance(mb, dict) else {}
         self.rotate(os.path.join(tr.dir, "live.log"))
-        self.rotate(os.path.join(tr.dir, "decisions.jsonl"))
         busy = bts is not None and bts.proc is not None   # идёт пересчёт — его лог и кеш не трогаем
         if not busy:
             self.rotate(os.path.join(self.dir, "last_run.log"))
@@ -797,11 +793,6 @@ class Trader:
         os.makedirs(self.dir, exist_ok=True)
         self._log = log or (lambda s: print(s, flush=True))
         self.st = self._load()
-        # Служба не работала дольше DOWN_MS (сбой, сервер) — для бэктеста это
-        # «Стоп» с последнего сигнала жизни: опроса по кругу тогда не было.
-        hb, ol = int(num(self.st.get("heartbeat"))), self.st["on_log"]
-        if ol and ol[-1][1] and hb > ol[-1][0] and self.clock() - hb > DOWN_MS:
-            self.st["on_log"] = [*ol[-(ON_LOG_KEEP - 1):], [hb, False]]
         self.instr: dict[str, dict[str, Any]] = {}
         self.instr_at = 0.0
         self.xperp: dict[str, str] = {}   # бумага → европейский бессрочный (XPERP), где он есть
@@ -818,7 +809,6 @@ class Trader:
         # каждого своя точка входа; цена проверяется на каждом шаге.
         self.watch: dict[tuple[str, int, str], dict[str, Any]] = {}
         self.miss_wait: dict[tuple[str, int, str], int] = {}   # ордер входа не исполнился — до этого времени не повторять
-        self._decided: dict[tuple[int, str, int, str], str] = {}   # сигнал → последнее решение в decisions.jsonl
         self.scan_m = -1                     # опрос по кругу: минута последнего (по часам)
         # Кошелёк → его позиции с прошлого опроса (в state.json: перезапуск не
         # теряет позиции, открытые между опросами).
@@ -877,10 +867,6 @@ class Trader:
                 used.add(op["slot"])
         if not isinstance(st.get("entering"), dict):
             st.pop("entering", None)
-        # «Старт»/«Стоп» по времени — для бэктеста: [мс, включён]; порча — без неё.
-        st["on_log"] = [x for x in st.get("on_log") or [] if isinstance(x, list) and len(x) == 2
-                        and num(x[0]) > 0 and isinstance(x[1], bool)][-ON_LOG_KEEP:] \
-            if isinstance(st.get("on_log"), list) else []
         if not isinstance(st.get("fee_rate"), dict):
             st.pop("fee_rate", None)
         st["scan_pos"] = scan_base(st.get("scan_pos"))
@@ -1094,9 +1080,7 @@ class Trader:
                  # позиция пропала сама (закрыта руками) — «закрыта».
                  "why": "ликвидация" if str(h.get("type")) in ("3", "4")
                  else "трейдер вышел" if isinstance(op.get("exit"), dict) else "закрыта",
-                 **({"wallet": op["wallet"]} if isinstance(op.get("wallet"), str) and op["wallet"] else {}),
-                 # для сверки с бэктестом: когда бот увидел его позицию, наша маржа и плечо, цена на решении
-                 **{k: op[k] for k in ("sig_ts", "margin_pct", "lev", "px_dec", "td") if k in op}}
+                 **({"wallet": op["wallet"]} if isinstance(op.get("wallet"), str) and op["wallet"] else {})}
         with open(os.path.join(self.dir, "trades.jsonl"), "a", encoding="utf-8") as f:
             f.write(json.dumps(trade, ensure_ascii=False) + "\n")
         self.st["opens"] = [o for o in self.st["opens"] if (o["inst"], o["side"]) != (op["inst"], op["side"])]
@@ -1525,25 +1509,6 @@ class Trader:
         bucket[code] = int(num(bucket.get(code))) + 1
         self.st["skips"] = skips
 
-    def decide(self, s: dict[str, Any], code: str) -> None:
-        """Журнал решений по сигналам (decisions.jsonl) — для сверки с
-        бэктестом: сигнал (трейдер, бумага, сторона, когда бот увидел его
-        позицию — ts), когда решал и что решил; то же решение по тому же
-        сигналу — один раз."""
-        key = (int(s["ts"]), str(s["coin"]), int(s["side"]), str(s.get("wallet", "")))
-        if self._decided.get(key) == code:
-            return
-        if len(self._decided) >= 20_000:
-            self._decided.clear()
-        self._decided[key] = code
-        line = {"at": self.clock(), "ts": int(s["ts"]), "wallet": str(s.get("wallet", "")),
-                "coin": s["coin"], "side": s["side"], "code": code}
-        try:
-            with open(os.path.join(self.dir, "decisions.jsonl"), "a", encoding="utf-8") as f:
-                f.write(json.dumps(line, ensure_ascii=False) + "\n")
-        except OSError:
-            pass
-
     def try_enter(self, s: dict[str, Any]) -> str:
         """Вход по сигналу копирования; возвращает причину пропуска ('' — вошли)."""
         now = self.clock()
@@ -1718,14 +1683,12 @@ class Trader:
         ct = num(ins.get("ctVal")) * num(ins.get("ctMult"), 1.0)
         op = {"coin": e.get("coin") or inst.split("-", 1)[0], "inst": inst, "side": side,
               "opened": int(num(o.get("fillTime")) or num(o.get("uTime")) or self.clock()), "px": fill_px, "size": float(got),
-              "px_dec": ref,   # цена OKX на решении — для бэктеста: проскальзывание рыночного ордера
               "notional": round(float(got) * ct * (1 if in_usd else fill_px), 2),
               "in_id": str(o.get("ordId") or ""), "margin_pct": round(num(e.get("margin_frac"), MARGIN_FRAC) * 100, 2),
               "lev": int(num(e.get("lev"), LEVERAGE)) or LEVERAGE, "td": "cross" if e.get("td") == "cross" else "isolated",
               "fee_in": num(o.get("fee")),
               "slot": int(num(e.get("slot"), -1)) if num(e.get("slot"), -1) >= 0 else self.free_slot(),
               "slot_cap": num(e.get("slot_cap")) or self.equity / MAX_OPEN,
-              **({"sig_ts": int(num(e["copy"].get("ts")))} if isinstance(e.get("copy"), dict) else {}),
               **({"copy": {**e["copy"], "our_prev": float(got)}} if isinstance(e.get("copy"), dict) else {}),
               **({"wallet": e["wallet"]} if isinstance(e.get("wallet"), str) and e["wallet"] else {})}
         self.st["opens"] = [*(x for x in self.st["opens"] if x["inst"] != inst), op]
@@ -1822,10 +1785,7 @@ class Trader:
         now = self.clock()
         self.watch = {k: s for k, s in self.watch.items() if now - s["ts"] <= COPY_WAIT_MS}
         self.miss_wait = {k: t for k, t in self.miss_wait.items() if t > now}
-        on = self.is_on()
-        if not self.st["on_log"] or self.st["on_log"][-1][1] is not on:
-            self.st["on_log"] = [*self.st["on_log"][-(ON_LOG_KEEP - 1):], [now, on]]   # для бэктеста
-        if not on:
+        if not self.is_on():
             self.save()
             return
         self.refresh_leaders()
@@ -1836,7 +1796,6 @@ class Trader:
                 self.st["last_skip"] = {"coin": gone["coin"], "side": gone["side"], "at": now, "code": "whale_out",
                                         "why": f"трейдер {gone['wallet'][:10]}… закрыл {gone['coin']}, пока ждали цену, — сигнал снят"}
                 self.count_skip(gone, "whale_out")
-                self.decide(gone, "whale_out")
         self.scan_out = []
         for s in new:
             # Ждущие сигналы — до COPY_WAIT_MS с тех пор, как бот увидел позицию;
@@ -1850,7 +1809,6 @@ class Trader:
                 continue   # ордер входа только что не исполнился — не долбить ордерами каждые 5 с
             self.skip_code = "other"
             why = self.try_enter(s)
-            self.decide(s, "entered" if not why else self.skip_code)
             if not why:
                 # Вошли — этот сигнал снят, остальные ждут свободного стойла (их MAX_OPEN);
                 # следующий вход — после сверки счёта (доступная маржа уже меньше).

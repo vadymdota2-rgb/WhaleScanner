@@ -250,18 +250,11 @@ print("весь период: сделок", f["trades"], "| винрейт", f[
 print("последняя четверть:", s["last"])
 print("выходы:", [(g["key"], g["trades"], g["net"]) for g in s["by_exit"]])
 print("трейдеры:", [(g["key"][:10], g["trades"], g["net"]) for g in s["by_wallet"][:10]])
-print("открытая позиция модели:", s["active"] or "нет")
-print("бумаги:", s.get("venue"), "| фандинг:", s.get("funding"), "$ | проскальзывание:", z["slippage_pct"], "% + до",
-      z.get("impact_pct"), "% по размеру")
-c = s.get("check")
-if c:
-    print("сверка с ботом: его сделок", c["live"], "| совпали", c["matched"], "| только у бота", c["live_only"],
-          "| только у бэктеста", c["model_only"], "| вход позже на", c["entry_delay_min"], "мин | цена входа",
-          c["entry_diff_pct"], "% | выхода", c["exit_diff_pct"], "% | итог сделки", c["pct_diff"], "п. п.")
-    for r in c["rows"][-10:]:
-        print("  ", r)
-else:
-    print("сверки нет — бэктест прежней версии (нужен «Пересчитать сейчас»)")
+print("открытые позиции модели:", s["active"] or "нет")
+print("бумаги:", s.get("venue"), "| фандинг:", s.get("funding"), "$ | комиссии:", z["fee_taker_pct"], "/",
+      z["fee_maker_pct"], "% | режим маржи:", z.get("margin_mode"))
+if "slippage_pct" in z:
+    print("итог прежней версии (с ожиданием цены и сверкой) — нужен «Пересчитать сейчас»")
 EOF
 ```
 

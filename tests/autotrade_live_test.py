@@ -465,34 +465,13 @@ class TradeTest(Base):
         self.assertEqual((last["side"], last["ordType"], last.get("reduceOnly")), ("sell", "market", True))
         self.assertEqual(self.trades()[-1]["why"], "трейдер вышел")
 
-    def test_journal_for_backtest_decisions_switch_and_fees(self) -> None:
-        """Для сверки бэктеста: решение по каждому сигналу — в decisions.jsonl
-        (то же решение по тому же сигналу — один раз); «Старт»/«Стоп» по
-        времени — в state.on_log (только переключения, порча — без неё);
-        комиссии счёта OKX — в state.fee_rate, % (плюс — платим)."""
-        tr = self.go(on=False)
-        t_off = self.now
+    def test_account_fees_for_backtest(self) -> None:
+        """Комиссии счёта OKX — в state.fee_rate, % (плюс — платим): бэктест
+        считает затраты как у счёта."""
+        tr = self.go()
         self.opened(tr)
-        self.on()
-        self.step(tr, 1000)
-        self.step(tr, 1000)
         st = self.state()
-        self.assertEqual(st["on_log"], [[t_off, False], [t_off + 1000, True]])
         self.assertEqual((st["fee_rate"]["taker"], st["fee_rate"]["maker"], st["fee_rate"]["inst_type"]), (0.05, 0.02, "SWAP"))
-        self.his("0xt", "STX", 0, 1000.0, "B", 0.5, ago=MIN)
-        self.ex.pos.append({"instId": "STX-USDT-SWAP", "pos": "5", "posSide": "net", "avgPx": "0.5"})   # ручная
-        for _ in range(3):
-            self.step(tr, 1000)
-        with open(os.path.join(self.dir, "live", "decisions.jsonl"), encoding="utf-8") as f:
-            got = [json.loads(x) for x in f]
-        self.assertEqual([(d["coin"], d["code"]) for d in got], [("BTC", "entered"), ("STX", "manual_same")])
-        self.assertEqual({k for d in got for k in d}, {"at", "ts", "wallet", "coin", "side", "code"})
-        self.assertEqual(got[0]["ts"], self.open()["sig_ts"], "сигнал — когда бот увидел его позицию")
-        self.assertGreaterEqual(got[0]["at"], got[0]["ts"])
-        st["on_log"] = [[1, True], "x", [2, "да"], [float("nan"), False]]
-        with open(os.path.join(self.dir, "live", "state.json"), "w", encoding="utf-8") as f:
-            json.dump(st, f)
-        self.assertEqual(self.trader().st["on_log"], [[1, True]])
 
     def test_same_instrument_as_manual_is_skipped(self) -> None:
         """Ручная позиция на той же бумаге: сделка бота смешалась бы с ней
@@ -713,10 +692,7 @@ class ExitTest(Base):
         self.step(tr)
         [t] = self.trades()
         self.assertEqual((t["pnl"], t["fee"], t["funding"], t["why"]), (-7.5, -2.0, -0.5, "трейдер вышел"))
-        self.assertEqual((t["margin_pct"], t["lev"], t["sig_ts"]), (8.33, 10, T0), "когда бот увидел его позицию")
-        self.assertEqual(t["px_dec"], 100_000.0, "цена OKX на решении — для проскальзывания в бэктесте")
-        self.assertNotIn("sig_tid", t)
-        self.assertGreater(t["sig_ts"], 0)
+        self.assertEqual(t["wallet"], "0xt")
 
     def test_crash_before_record_keeps_copy(self) -> None:
         """Служба упала между ордером входа и его проверкой: после перезапуска
@@ -1772,10 +1748,6 @@ class CopyTest(Base):
                 self.step(tr, 20_000)
             self.assertNotIn(("SOL", -1, "0xv"), tr.watch, "вышел — сигнал снят на его следующем опросе")
             self.assertEqual(self.state()["last_skip"]["code"], "whale_out")
-        with open(os.path.join(self.dir, "live", "decisions.jsonl"), encoding="utf-8") as f:
-            codes = [(d["wallet"], d["coin"], d["code"]) for d in map(json.loads, f)]
-        self.assertIn(("0xu", "BTC", "entered"), codes)
-        self.assertEqual(codes[-1], ("0xv", "SOL", "whale_out"))
         self.hl_orders = ["мусор"]
         with mock.patch.object(lv, "SCAN_SEC", 60):
             for _ in range(3):
@@ -1784,11 +1756,9 @@ class CopyTest(Base):
 
     def test_scan_by_clock_survives_restart(self) -> None:
         """Круг — по часам: в минуту m — отобранный номер m mod N, перезапуск
-        его не сдвигает (бэктест считает визиты так же). Позиции с прошлого
+        его не сдвигает. Позиции с прошлого
         опроса — в state.json: открытая между опросами позиция после
-        перезапуска — сигнал, а не «первый опрос»; порча записи — без неё.
-        Служба не работала дольше минуты — в on_log «Стоп» с её последнего
-        сигнала жизни (бэктест: визитов тогда не было)."""
+        перезапуска — сигнал, а не «первый опрос»; порча записи — без неё."""
         lap = lv.Trader.scan
         tr = self.go()
         tr.scan = lap.__get__(tr)  # type: ignore[method-assign]
@@ -1816,16 +1786,9 @@ class CopyTest(Base):
             self.assertIn(("BTC", 1, "0xt"), tr2.watch, "позиция, открытая до перезапуска, — сигнал")
         st = self.state()
         st["scan_pos"] = {"0xt": {"BTC": "nan", "ETH": "-1.5", "X": 2}, "0xu": "мусор", "7": {}}
-        st["on_log"] = [[st["heartbeat"] - 5 * MIN, True]]
         with open(os.path.join(self.dir, "live", "state.json"), "w", encoding="utf-8") as f:
             json.dump(st, f)
-        hb = st["heartbeat"]
-        self.now = hb + 2 * MIN
-        tr3 = self.trader()
-        self.assertEqual(tr3.st["scan_pos"], {"0xt": {"ETH": "-1.5"}, "7": {}})
-        self.assertEqual(tr3.st["on_log"][-2:], [[hb - 5 * MIN, True], [hb, False]], "простой 2 мин — «Стоп» с сигнала жизни")
-        self.now = hb + 30_000
-        self.assertEqual(self.trader().st["on_log"], [[hb - 5 * MIN, True]], "перезапуск за 30 с — не простой")
+        self.assertEqual(self.trader().st["scan_pos"], {"0xt": {"ETH": "-1.5"}, "7": {}})
 
     def test_add_from_db_by_proportion_and_margin_limit(self) -> None:
         """Доливка из базы — в его пропорции; маржа позиции — не больше 95 %
@@ -2103,7 +2066,7 @@ class CopyTest(Base):
         одного стойла»): 1 BTC при капитале 20 000 — его позиция 5 капиталов,
         у нас 5 стойл (20 000 × 5 = 100 000 $ = 100 контрактов), плечо на OKX
         — 10 в режиме cross (без стороны), начальная маржа — 10 000 $ (половина
-        стойла); в записи позиции и сделки — cross."""
+        стойла); в записи позиции — cross."""
         tr = self.go()
         self.cross.add("0xt")
         self.his("0xt", "BTC", 0, 1.0, "B", 100_000.0, ago=MIN, lev=20)
@@ -2119,7 +2082,7 @@ class CopyTest(Base):
         self.assertAlmostEqual(tr.available(), 50_000.0, msg="у кросса занята начальная маржа (imr)")
         self.his("0xt", "BTC", 1.0, 1.0, "A", 100_000.0)
         self.step(tr)
-        self.assertEqual((self.market_orders()[-1]["tdMode"], self.trades()[-1]["td"]), ("cross", "cross"))
+        self.assertEqual(self.market_orders()[-1]["tdMode"], "cross", "выход — в режиме позиции")
 
     def test_signal_of_dropped_trader_is_not_entered(self) -> None:
         """Ждущий сигнал трейдера, которого больше нет в отобранных (новые
