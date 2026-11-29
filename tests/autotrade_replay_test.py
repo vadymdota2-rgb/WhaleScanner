@@ -327,7 +327,7 @@ class CopyReplayTest(ReplayBase):
 
     def test_selection_only_last_30_days(self) -> None:
         """Его закрытия старше 30 дней до суток — не в счёт: не отобран."""
-        old = [cls(700 + i, "0xt", "ETH", 1, self.day - 40 * DAY - i * MIN, 5.0) for i in range(10)]
+        old = [cls(700 + i, "0xt", "ETH", 1, self.day - (31 + i) * DAY, 5.0) for i in range(10)]   # в разные дни — иначе отсеял бы и стаж
         r = self.go([*old, self.his("0xt", "BTC", T, 0, 0.5, "B", 100_000.0)], step_price(100_000, []))
         self.assertEqual((r["trades"], r["skips"]["not_leader"]), ([], 1))
 
@@ -708,6 +708,13 @@ class RiskReplayTest(ReplayBase):
         rows[-2] = self.his("0xt", "BTC", T + 3 * 60 * MIN, -0.2, 0.7, "B", 100_000.0)   # был в шорте — тоже вышел
         r = self.go(rows, step_price(100_000, []))
         self.assertEqual(r["trades"][0].exit_t, T + 3 * 60 * MIN + MIN)
+        os.remove(self.db)
+        rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 0.5, "A", 100_000.0),   # шорт; снова шорт с позиции 0
+                self.his("0xt", "BTC", T + 3 * 60 * MIN, 0, 0.5, "A", 100_000.0),
+                self.his("0xt", "BTC", T + 4 * 60 * MIN, -0.5, 0.5, "B", 100_000.0)]
+        r = self.go(rows, step_price(100_000, []))
+        self.assertEqual([(x.side, x.exit_t) for x in r["trades"]],
+                         [(-1, T + 3 * 60 * MIN + MIN), (-1, T + 4 * 60 * MIN + MIN)], "шорт: он был без позиции — тоже вышел")
 
 
 if __name__ == "__main__":

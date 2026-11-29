@@ -1391,13 +1391,14 @@ class CopyTest(Base):
                 ("0xh", "ETH", 50 * h, 6, 0, -9 * n, n, "1", "A"),        # ликвидирован: −9, на другой день
                 ("0xh", "XRP", h, 1, 0, 0, 0, "1", "B"),                  # другая бумага раньше — первая сделка
                 ("0xi", "BTC", 2 * h, 3, 0, n, n, "1", "A"),              # закрыл позицию, открытую до окна
-                ("0xj", "SOL", 3 * h, 6, 0, 2 * n, None, "1", "A")]          # ADL в плюс — не ликвидация
+                ("0xj", "SOL", 3 * h, 6, 0, 2 * n, None, "1", "A"),         # ADL в плюс — не ликвидация
+                ("0xk", "ETH", 4 * h, 1, 0, 0, 0, "1", "B")]                # последняя — открыта к концу окна: 26 ч
         got = lv.core.trader_results(rows, 30 * h)
         self.assertEqual({w: r[:4] for w, r in got.items()},
                          {"0xa": [3, 2, 6.0, 25 * h], "0xb": [1, 1, 1.0, 0], "0xc": [0, 0, 0.0, 30 * h],
                           "0xd": [1, 0, 0.0, 0], "0xe": [1, 0, 0.0, 0], "0xf": [1, 1, 1.0, 2 * h], "0xg": [1, 1, 1.0, 29 * h],
                           "0xh": [1, 0, -9.0, 45 * h], "0xi": [1, 1, 1.0, 2 * h - (30 * h - 30 * 24 * h)],
-                          "0xj": [1, 1, 2.0, 0]},
+                          "0xj": [1, 1, 2.0, 0], "0xk": [0, 0, 0.0, 26 * h]},
                          "долгая — шорт 25 ч до разворота; лонг после разворота держится 5 ч; 0xc открыт 30 ч")
         # [первая сделка, дней с закрытиями, ликвидаций, сумма плюсов, сумма минусов]
         self.assertEqual(got["0xa"][4:], [0, 2, 0, 7.0, 1.0], "закрытия в 2 ч, 3 ч и 25 ч — двое суток")
@@ -1950,18 +1951,22 @@ class CopyTest(Base):
         self.assertEqual(self.open()["size"], 50.0, "и подстройка заново — закрыли ту же долю")
 
     def test_only_past_30_days_count(self) -> None:
-        """Сделки до 30 дней до начала суток и сегодняшние — не в отборе."""
+        """Сделки до 30 дней до начала суток и сегодняшние — не в отборе: в
+        окне закрытия в 4 днях (нужно 5), ещё 2 дня — старше окна, 1 —
+        сегодня (до «сейчас»). Наступили новые сутки — сегодняшние в окне."""
         make_db(self.db, [])
         tr = self.trader()
-        for i in range(10):
-            close_fill(self.db, 100 + i, "0xb", "ETH", 3, self.day - 30 * lv.core.DAY_MS - (i + 1) * MIN, 5.0)  # старше 30 дней
-            close_fill(self.db, 200 + i, "0xb", "SOL", 3, self.now + i, 5.0)                               # сегодня — будущее
+        day = lv.core.DAY_MS
+        for i in range(8):
+            close_fill(self.db, 300 + i, "0xb", "DOGE", 3, self.day - (19 + i // 2) * day + i * MIN, 5.0)   # в окне, в 4 днях
+        for i in range(2):
+            close_fill(self.db, 100 + i, "0xb", "ETH", 3, self.day - (31 + i) * day, 5.0)   # старше 30 дней
+            close_fill(self.db, 200 + i, "0xb", "SOL", 3, self.day + (i + 1) * MIN, 5.0)    # сегодня — будущее для отбора
+        self.assertLess(self.day + 2 * MIN, self.now)
         self.on()
         tr.step()
         self.assertEqual(self.state()["leaders"]["count"], 0)
-        for i in range(10):
-            close_fill(self.db, 300 + i, "0xb", "DOGE", 3, self.day - (19 + i) * lv.core.DAY_MS, 5.0)   # в окне, в разные дни
-        self.now += lv.core.DAY_MS   # новые сутки — новый список
+        self.now += day   # новые сутки — новый список: вчерашние закрытия — пятый день
         tr.step()
         self.assertEqual(self.state()["leaders"]["count"], 1)
         self.assertTrue(any("трейдеры на сутки: 1 из 1 кошельков" in e and "винрейт 80 %" in e for e in self.state()["events"]))
