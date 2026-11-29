@@ -1329,7 +1329,7 @@ class DefaultsTest(Base):
         rules = {x.id: ast.unparse(n.value) for n in core_tree.body if isinstance(n, ast.Assign) for x in n.targets
                  if isinstance(x, ast.Name) and (x.id.startswith(("LEADER_", "TRADER_", "COPY_")))}
         self.assertEqual(rules, {"LEADER_DAYS": "30", "TRADER_MIN_TRADES": "5", "TRADER_MAX_TRADES": "200",
-                                 "TRADER_WINRATE": "80", "TRADER_MAX_HOLD_MS": "7 * 24 * 3600000", "TRADER_MIN_AGE_DAYS": "14",
+                                 "TRADER_WINRATE": "90", "TRADER_MAX_HOLD_MS": "7 * 24 * 3600000", "TRADER_MIN_AGE_DAYS": "14",
                                  "TRADER_MIN_DAYS": "2", "TRADER_MIN_PF": "2.0",
                                  "COPY_CLOSE_PCT": "90", "COPY_MMR": "0.005", "COPY_MAX_LEV": "10",
                                  "COPY_ADD_MAX": "0.95"})
@@ -1366,7 +1366,7 @@ class RiskTest(Base):
 
 class CopyTest(Base):
     """Копирование трейдеров: трейдеры — как рейтинг во вкладке (5–200
-    закрытий за 30 дней, винрейт от 80 %), позиции не дольше 7 дней; до 10
+    закрытий за 30 дней, винрейт от 90 %), позиции не дольше 7 дней; до 10
     позиций, изолированная маржа — его доля капитала от нашей доступной,
     плечо — его, не выше 10×; доливки и частичные закрытия — в его
     пропорции; закрыл или развернул — выходим."""
@@ -1416,21 +1416,21 @@ class CopyTest(Base):
             return [n, w, plus - minus, hold, first, days, liq, plus, minus]
         pick = lv.core.pick_traders({
             "ok": t(10, 10, hold=7 * day), "max": t(200, 200), "few": t(4, 4), "five": t(5, 5), "bot": t(201, 201),
-            "r80": t(10, 8, minus=1.0), "r795": t(200, 159, minus=1.0), "long": t(10, 10, hold=7 * day + 1),
+            "r90": t(10, 9, minus=1.0), "r895": t(200, 179, minus=1.0), "long": t(10, 10, hold=7 * day + 1),
             "new": t(10, 10, first=-13 * day), "age14": t(10, 10, first=-14 * day),
             "burst": t(10, 10, days=1), "days2": t(10, 10, days=2), "liq": t(10, 10, liq=1),
             "pf": t(10, 9, plus=9.0, minus=5.0), "pf2": t(10, 9, plus=10.0, minus=5.0), "none": t(0, 0, plus=0.0)}, 0)
-        self.assertEqual(sorted(pick), ["age14", "days2", "five", "max", "ok", "pf2", "r80"],
-                         "5–200 закрытий, винрейт от 80 % точно (79,5 % — нет), позиции закрыты за сутки; не «залётный»: "
+        self.assertEqual(sorted(pick), ["age14", "days2", "five", "max", "ok", "pf2", "r90"],
+                         "5–200 закрытий, винрейт от 90 % точно (89,5 % — нет), позиции закрыты за сутки; не «залётный»: "
                          "торгует от 14 дней, закрытия в 2 разных днях, ни одной ликвидации, плюсов вдвое больше минусов")
         funnel = lv.core.trader_funnel({
             "ok": t(10, 10, hold=7 * day), "max": t(200, 200), "few": t(4, 4), "five": t(5, 5), "bot": t(201, 201),
-            "r80": t(10, 8, minus=1.0), "r795": t(200, 159, minus=1.0), "long": t(10, 10, hold=7 * day + 1),
+            "r90": t(10, 9, minus=1.0), "r895": t(200, 179, minus=1.0), "long": t(10, 10, hold=7 * day + 1),
             "new": t(10, 10, first=-13 * day), "age14": t(10, 10, first=-14 * day),
             "burst": t(10, 10, days=1), "days2": t(10, 10, days=2), "liq": t(10, 10, liq=1),
             "pf": t(10, 9, plus=9.0, minus=5.0), "pf2": t(10, 9, plus=10.0, minus=5.0), "none": t(0, 0, plus=0.0),
             "pfliq": t(10, 9, plus=9.0, minus=5.0, liq=1)}, 0)
-        self.assertEqual(funnel["steps"], [["все кошельки с закрытиями", 17], ["5–200 закрытий", 14], ["винрейт от 80 %", 13],
+        self.assertEqual(funnel["steps"], [["все кошельки с закрытиями", 17], ["5–200 закрытий", 14], ["винрейт от 90 %", 13],
                                            ["позиции не дольше 7 дней", 12], ["торгует от 14 дней", 11],
                                            ["закрытия в 2 разных днях", 10], ["без ликвидаций", 8],
                                            ["плюсов не меньше 2 × минусов", 7]],
@@ -1438,7 +1438,7 @@ class CopyTest(Base):
         self.assertEqual(funnel["without"], [["торгует от 14 дней", 8], ["закрытия в 2 разных днях", 8],
                                              ["без ликвидаций", 8], ["плюсов не меньше 2 × минусов", 8]],
                          "без одного правила «залётных» — сколько было бы (pfliq не прошёл бы и так: два правила)")
-        with mock.patch.object(lv.core, "TRADER_WINRATE", 80):   # и вручную — тот же порог
+        with mock.patch.object(lv.core, "TRADER_WINRATE", 80):   # другой порог — так же точно
             self.assertEqual(sorted(lv.core.pick_traders({"a": t(10, 8, minus=1.0), "b": t(200, 159, minus=1.0)}, 0)), ["a"],
                              "порог — точно: 80 % проходит, 79,5 % — нет")
         self.assertEqual(lv.core.position_after(None, "1", "B"), None)
@@ -1474,14 +1474,14 @@ class CopyTest(Base):
 
     def test_selection_from_db(self) -> None:
         """Отбор из базы: позиция 7 дней и 1 ч — не трейдер дня; забаненный бот — нет;
-        винрейт 80 % — да, 70 % — нет."""
+        винрейт 90 % — да, 80 % — нет."""
         make_db(self.db, [])
         tr = self.trader()
         self.picked("0xt")
         self.picked("0xbot")
         self.picked("0xlong")
-        self.picked("0x80", wins=8)   # 80 % — отбирается
-        self.picked("0x70", wins=7)   # 70 % — нет
+        self.picked("0x90", wins=9)   # 90 % — отбирается
+        self.picked("0x80", wins=8)   # 80 % — нет
         h = lv.core.HOUR_MS
         con = sqlite3.connect(self.db)
         con.execute("CREATE TABLE hl_banned (wallet TEXT PRIMARY KEY, banned_at INTEGER, trades INTEGER)")
@@ -1495,7 +1495,7 @@ class CopyTest(Base):
         self.on()
         tr.step()
         st = self.state()["leaders"]
-        self.assertEqual((st["count"], [w["wallet"] for w in st["top"]]), (2, ["0xt", "0x80"]), "лучшие — первыми")
+        self.assertEqual((st["count"], [w["wallet"] for w in st["top"]]), (2, ["0xt", "0x90"]), "лучшие — первыми")
         self.assertEqual((st["top"][0]["trades"], st["top"][0]["wins"], st["top"][0]["hold_h"]), (10, 10, 0.0))
 
     def test_copy_size_lev_and_follow(self) -> None:
@@ -2056,7 +2056,7 @@ class CopyTest(Base):
         tr.step()
         self.assertEqual(self.state()["leaders"]["count"], 1)
         self.assertEqual(self.state()["leaders"]["funnel"]["steps"][-1], ["плюсов не меньше 2 × минусов", 1])
-        self.assertTrue(any("трейдеры на сутки: 1 из 1 кошельков" in e and "винрейт 80 %" in e for e in self.state()["events"]))
+        self.assertTrue(any("трейдеры на сутки: 1 из 1 кошельков" in e and "винрейт 90 %" in e for e in self.state()["events"]))
 
     def test_list_once_a_day_and_db_failure_keeps_list(self) -> None:
         tr = self.go()

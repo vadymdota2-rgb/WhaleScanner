@@ -302,7 +302,7 @@ CORE_MUTS = [
     ('LEADER_DAYS = 30', 'LEADER_DAYS = 31', "трейдеры — за 30 дней (в коде)"),
     ('TRADER_MIN_TRADES = 5', 'TRADER_MIN_TRADES = 6', "трейдеры — от 5 закрытий (в коде)"),
     ('TRADER_MAX_TRADES = 200', 'TRADER_MAX_TRADES = 300', "трейдеры — до 200 закрытий (в коде)"),
-    ('TRADER_WINRATE = 80', 'TRADER_WINRATE = 90', "трейдеры — винрейт от 80 % (в коде)"),
+    ('TRADER_WINRATE = 90', 'TRADER_WINRATE = 80', "трейдеры — винрейт от 90 % (в коде)"),
     ('TRADER_MAX_HOLD_MS = 7 * 24 * 3_600_000', 'TRADER_MAX_HOLD_MS = 8 * 24 * 3_600_000', "трейдеры — позиции до суток (в коде)"),
     ('        if pnl != 0 or flat == 1 or int(code or 0) >= CLOSE_LONG:', '        if pnl != 0 or flat == 1:', "сделка трейдера — и строка закрытия без итога"),
     ('        if pnl != 0 or flat == 1 or int(code or 0) >= CLOSE_LONG:', '        if pnl != 0 or int(code or 0) >= CLOSE_LONG:', "сделка трейдера — и flat"),
