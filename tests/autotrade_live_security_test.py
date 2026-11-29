@@ -89,7 +89,7 @@ class GarbageTradeTest(Base):
         return len([c for c in self.ex.calls if c[1] == "/api/v5/trade/order" and c[0] == "POST"])
 
     def test_bad_catalog_or_price_no_order(self) -> None:
-        for field, value in (("lotSz", "0"), ("ctVal", "NaN"), ("minSz", "abc"), ("tickSz", "-1"), ("ctVal", None)):
+        for field, value in (("lotSz", "0"), ("ctVal", "NaN"), ("minSz", "abc"), ("ctMult", "-1"), ("ctVal", None)):
             self.reset()
             self.ex.instr["BTC-USDT-SWAP"][field] = value
             tr = self.go()

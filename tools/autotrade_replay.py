@@ -106,7 +106,7 @@ class Prices:
 
     def __init__(self, cache: str, fetch: Fetch, pause: float, offline: bool, now_ms: int,
                  pool: ThreadPoolExecutor | None = None, limiter: Limiter | None = None, mark: bool = False) -> None:
-        self.cache, self.fetch, self.pause, self.offline, self.now_ms = cache, fetch, pause, offline, now_ms
+        self.cache, self.fetch, self.offline, self.now_ms = cache, fetch, offline, now_ms
         self.mark = mark
         self.pool, self.limiter = pool, limiter or Limiter(pause)
         self.pending: dict[tuple[str, int], Future[list[Any] | None]] = {}
@@ -363,8 +363,8 @@ def account(live_dir: str) -> tuple[dict[str, dict[str, Any]] | None, set[str], 
 
 
 def his_liq(pos: int, px: float, acct: int, side: int) -> float:
-    """Его цена ликвидации (оценка, как у нас: кросс, весь его капитал за
-    позицию) — по позиции, цене и капиталу из его сделки; капитала нет — 0."""
+    """Его цена ликвидации (оценка: кросс-маржа Hyperliquid, весь его капитал
+    за позицию) — по позиции, цене и капиталу из его сделки; капитала нет — 0."""
     if acct <= 0 or not pos or not px > 0:
         return 0.0
     return max(0.0, core.liq_price(acct / core.NANOS, px, abs(pos) / core.NANOS, side))
@@ -799,7 +799,7 @@ def live_trades(live_dir: str, since: int) -> list[dict[str, Any]]:
 
 def reconcile(live: Sequence[dict[str, Any]], model: Sequence[Trade], now: int) -> dict[str, Any]:
     """Сверка бэктеста с настоящими сделками бота за тот же период: пара — та
-    же бумага и сторона (и трейдер, если записан у обоих), вход бэктеста не
+    же бумага, сторона и трейдер, вход бэктеста не
     дальше lv.COPY_WAIT_MS от входа бота — ближайший. Разницы — в % (размер
     у бэктеста свой): вход и выход (плюс — бэктест получил цену лучше бота),
     итог сделки (п. п. от номинала: бэктест минус бот). Сделки только у
@@ -811,9 +811,7 @@ def reconcile(live: Sequence[dict[str, Any]], model: Sequence[Trade], now: int) 
         base = str(L["inst"]).split("-", 1)[0]
         best: tuple[int, int] | None = None
         for i, R in enumerate(closed):
-            if i in used or R.side != L["side"] or core.okx_candidate(R.coin)[0] != base:
-                continue
-            if isinstance(L.get("wallet"), str) and L["wallet"] and R.wallet and L["wallet"] != R.wallet:
+            if i in used or R.side != L["side"] or R.wallet != L["wallet"] or core.okx_candidate(R.coin)[0] != base:
                 continue
             d = abs(R.entry_t - int(L["opened"]))
             if d <= lv.COPY_WAIT_MS and (best is None or d < best[0]):

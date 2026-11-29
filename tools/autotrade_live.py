@@ -21,8 +21,7 @@
   только чтение); позиций бота — до 3 сразу (MAX_OPEN), по одной на бумагу;
 - вход — в его сторону рыночным ордером, когда цена OKX не хуже 0,2 % от
   его цены входа (COPY_CHASE: лонг — не выше его входа × 1,002, шорт — не
-  ниже × 0,998; правило владельца 29.11.2026: рыночный ордер вместо IOC,
-  допуск 0,5 % — и снова 0,2 %); цена хуже — ждём до 2 часов от его сделки
+  ниже × 0,998); цена хуже — ждём до 2 часов от его сделки
   (COPY_WAIT_MS) за всеми отобранными сразу: первая бумага, где цена дошла, —
   вход, остальные сигналы снимаются; трейдер вышел (или закрыл 90 %), пока
   ждали, — его сигнал снят;
@@ -80,7 +79,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from datetime import datetime, timezone
-from decimal import ROUND_CEILING, ROUND_DOWN, ROUND_FLOOR, Decimal
+from decimal import ROUND_DOWN, Decimal
 from typing import Any, TextIO
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -121,8 +120,7 @@ HL_INFO = "https://api.hyperliquid.xyz/info"
 COPY_WAIT_MS = 2 * 3_600_000
 FRESH_MS = 10 * 60_000
 # Цена — дробь с погрешностью (100 000 × 1,002 = 100 200,00000000001): цена
-# ровно на границе должна проходить, а граница IOC — не уходить на шаг цены
-# внутрь. Допуск — 1e-9.
+# ровно на границе «его вход ± COPY_CHASE» должна проходить. Допуск — 1e-9.
 PX_EPS = 1e-9
 # Цена OKX дальше этого от цены трейдера — другой актив с тем же именем (пропуск).
 MATCH_TOL = 0.10
@@ -132,7 +130,6 @@ LEVERAGE = core.COPY_MAX_LEV   # плечо — его, но не выше 10×
 MAX_OPEN = 3     # позиций бота сразу — до 3 (правило владельца 29.11.2026: маржа нужна и на доливы), по одной на бумагу
 OPENS_KEEP = 12  # записей своих позиций при загрузке — не больше (порча файла — не больше)
 FILL_TOL = 0.05            # цена исполнения входа — не дальше 5 % от цены на решении
-ENTRY_WAIT_MS = 60_000      # ордер входа (рыночный) не исполнен за минуту — снять остаток и решить по исполненному
 ADOPT_TOL = 0.5            # подхват позиции: средняя цена — не дальше 50 % от рынка
 MISS_WAIT_MS = 60_000      # ордер входа не исполнился — этот сигнал снова не раньше чем через минуту
 POLL_SEC = 5               # опрос базы
@@ -145,11 +142,9 @@ TAG = "wt"                 # приставка clOrdId наших ордеро�
 # 51010 — режим счёта не позволяет эту бумагу.
 BLOCK_CODES = {"51001", "51155", "51156", "51010"}
 # Отказы по КЛЮЧУ, а не по бумаге: 50124 — «ключу не разрешена торговля на
-# этом рынке». На сервере владельца так OKX отклонил подряд AAPL, BTC, MSFT,
-# NVDA, HYPE, ETH, PUMP — исключать бумаги на неделю было неверно (после
-# исправления ключа BTC и ETH ещё неделю пропускались бы). Теперь — пауза
+# этом рынке» (отказ по любой бумаге рынка). Бумаги не исключаются — пауза
 # всего рынка (SWAP или FUTURES) на 30 минут: одна проверка ордером раз в
-# полчаса, бумаги не исключаются; ключ исправлен — следующий сигнал входит.
+# полчаса; ключ исправлен — следующий сигнал входит.
 MARKET_CODES = {"50124"}
 MARKET_PAUSE_MS = 30 * 60_000
 BLOCK_MS = 7 * 86_400_000
@@ -179,7 +174,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
     """Перенаправление — отказ: иначе подписанные заголовки (ключ и
     Passphrase) ушли бы на адрес, который назвал чужой ответ."""
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+    def redirect_request(self, req, _fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
         raise OkxError(str(code), f"перенаправление на {urllib.parse.urlsplit(newurl).netloc} — отказ")
 
 
@@ -354,7 +349,7 @@ class Okx:
     def positions(self) -> list[dict[str, Any]]:
         """ВСЕ позиции счёта — бессрочные, срочные фьючерсы, маржа, опционы:
         ручная сделка владельца любого вида видна боту (на её бумагу бот не входит;
-        своя ли позиция — по метке ордера); раньше бот видел только бессрочные."""
+        своя ли позиция — по метке ордера)."""
         return [p for p in self.call("GET", "/api/v5/account/positions")
                 if isinstance(p, dict) and num(p.get("pos")) != 0]
 
@@ -415,7 +410,7 @@ def fmt_dec(x: Decimal) -> str:
 def round_step(value: float | Decimal, step: Any, mode: str) -> Decimal:
     """Округлить до шага бумаги. Шаг или значение — мусор (не конечное
     положительное) — 0: вызывающий такое не отправляет. Decimal (размер
-    позиции) — без потери точности; float (цена) — до 12 значащих цифр."""
+    позиции) — без потери точности; float — до 12 значащих цифр."""
     st = step if isinstance(step, Decimal) and step.is_finite() and step > 0 else dec(step)
     if isinstance(value, Decimal):
         if st is None or not value.is_finite() or value <= 0:
@@ -423,8 +418,8 @@ def round_step(value: float | Decimal, step: Any, mode: str) -> Decimal:
         return (value / st).to_integral_value(rounding=mode) * st
     if st is None or not math.isfinite(value) or value <= 0:
         return Decimal(0)
-    # 12 значащих цифр: хвост двоичной дроби (100200.00000000001) не должен
-    # сдвигать границу цены на шаг.
+    # 12 значащих цифр: хвост двоичной дроби (49.99999999999 вместо 50) не
+    # должен срезать шаг объёма.
     return (Decimal(f"{value:.12g}") / st).to_integral_value(rounding=mode) * st
 
 
@@ -560,8 +555,7 @@ class Backtests:
     «Старта»); ночью в 03:17 UTC — пока модуль включён. «Стоп» пересчёт не
     прерывает: он не торгует. Удачный итог — latest/ (прежний — prev/),
     неудачный прежний не портит. Ход — в backtest_status.json (его показывает вкладка).
-    Раньше бэктест шёл внутри API и ронял её по памяти: здесь у службы свой
-    предел, и если он меньше BT_NEED_MB — не запускаем, а говорим почему."""
+    Предел памяти службы меньше BT_NEED_MB — не запускаем, а говорим почему."""
 
     def __init__(self, data_dir: str, db: str, script: str | None = None,
                  limit_mb: Callable[[], float] = cgroup_limit_mb) -> None:
@@ -829,7 +823,7 @@ class Trader:
         # Ждущие сигналы (до COPY_WAIT_MS) — по бумаге, стороне и трейдеру: у
         # каждого своя точка входа; цена проверяется на каждом шаге.
         self.watch: dict[tuple[str, int, str], dict[str, Any]] = {}
-        self.miss_wait: dict[tuple[str, int, str], int] = {}   # IOC не исполнился — до этого времени не повторять
+        self.miss_wait: dict[tuple[str, int, str], int] = {}   # ордер входа не исполнился — до этого времени не повторять
         self.leaders: dict[str, list[float]] = {}   # трейдеры на сутки: кошелёк → итоги core.trader_results
         self.leaders_day = -1                       # сутки (UTC), на которые отобраны
 
@@ -849,8 +843,6 @@ class Trader:
             if not isinstance(st.get(k), kind):
                 st[k] = kind()
         st["events"] = [e for e in st["events"] if isinstance(e, str)]
-        for k in ("rules", "entered", "pause_until", "stops_row", "open"):
-            st.pop(k, None)   # поля прежних версий (правила, паузы, одна позиция open) — код их не читает
         raw: list[Any] = st["opens"] if isinstance(st.get("opens"), list) else []
         opens: list[dict[str, Any]] = []
         for op in raw:
@@ -932,7 +924,7 @@ class Trader:
         """Бумаги счёта — для бэктеста (autotrade_replay.account): на
         европейском OKX — его бессрочные XPERP с параметрами контракта;
         пусто — глобальный счёт (все USDT-SWAP). Не записать — не беда."""
-        keys = ("instId", "ctVal", "ctMult", "ctValCcy", "lotSz", "minSz", "tickSz")
+        keys = ("instId", "ctVal", "ctMult", "ctValCcy", "lotSz", "minSz")
         cat = {"at": self.clock(), "base": self.okx.base,
                "xperp": {b: {k: self.instr[i].get(k) for k in keys} for b, i in self.xperp.items()}}
         tmp = os.path.join(self.dir, "catalog.json.tmp")
@@ -971,10 +963,10 @@ class Trader:
         """Вход начат (ордер, возможно, ушёл), но не записан: сбой между
         ордером и записью сделки. Пока не ясно, исполнился ли он, — новых
         входов нет (иначе второй ордер); решает _resolve_entry по метке
-        ордера. Запись без границы цены (порча) — снять: свою позицию find_own
-        узнает по метке ордера."""
+        ордера. Запись без метки или цены (порча) — снять: свою позицию
+        find_own узнает по метке ордера."""
         e = self.st.get("entering")
-        if not isinstance(e, dict) or not e.get("limit") or any(o["inst"] == e.get("inst") for o in self.st["opens"]):
+        if not isinstance(e, dict) or not e.get("cl") or not num(e.get("last")) > 0 or any(o["inst"] == e.get("inst") for o in self.st["opens"]):
             self.st.pop("entering", None)
             return
         self._resolve_entry(e)
@@ -1150,7 +1142,7 @@ class Trader:
             # Цель — от нашего объёма, когда подстроились в последний раз (our_prev):
             # лимит мог исполниться частями — цель от этого не сдвигается.
             base = num(cp.get("our_prev")) or num(op.get("size"))
-            got = self._copy_resize(op, base * his / prev, his)
+            got = self._copy_resize(op, base * his / prev)
             if got == "done" or (got == "small" and abs(num(op.get("size")) - base) > 1e-12):
                 cp["his_prev"], cp["our_prev"] = his, num(op.get("size"))
         return ""
@@ -1205,7 +1197,7 @@ class Trader:
                 margin = max(0.0, num(pos.get("marginUsed")))
         return szi, lev, margin, acct
 
-    def _copy_resize(self, op: dict[str, Any], target: float, his: float = 0.0) -> str:
+    def _copy_resize(self, op: dict[str, Any], target: float) -> str:
         """Наш объём — к target контрактов (на шаге бумаги) лимитным ордером
         мейкера (post_only) по своей стороне стакана: покупка — по лучшей цене
         покупателя, продажа — продавца (убавка — только на закрытие). Долив —
@@ -1252,7 +1244,7 @@ class Trader:
                                 **self._ps(op["side"])}
         if not add and self.pos_mode != "long_short_mode":
             body["reduceOnly"] = True
-        cp["pending"] = {"cl": cl, "add": add, "at": now, "his": his}
+        cp["pending"] = {"cl": cl, "add": add, "at": now}
         self.save()
         try:
             try:
@@ -1494,16 +1486,10 @@ class Trader:
         notional = margin * lev
         # Параметры бумаги из каталога — только конечные положительные: мусор
         # в каталоге не должен дать ордер неверного размера.
-        tick = dec(ins.get("tickSz"))
         if dec(ins.get("ctVal")) is None or dec(ins.get("ctMult") or "1") is None or dec(ins.get("lotSz")) is None \
-                or dec(ins.get("minSz")) is None or tick is None:
+                or dec(ins.get("minSz")) is None:
             return self._skip("bad_params", f"{inst}: неверные параметры бумаги в каталоге OKX")
         sz = contract_size(ins, notional, last)
-        # Рыночный ордер (правило владельца): цена OKX сейчас — не хуже границы
-        # «его вход ± COPY_CHASE»; граница — в записи «входим» (для сверки).
-        lim = round_step(ref * (1 + s["side"] * (COPY_CHASE + PX_EPS)), tick, ROUND_FLOOR if s["side"] > 0 else ROUND_CEILING)
-        if lim <= 0:
-            return self._skip("tick", f"{inst}: граница цены {ref:.6g} на шаге {fmt_dec(tick)} — 0")
         if sz <= 0:
             return self._skip("min_size", f"позиция {notional:.0f} $ меньше минимальной на OKX")
         cl = f"{TAG}in{now % 10**12}"
@@ -1515,8 +1501,7 @@ class Trader:
             # Сначала — запись «входим» (если служба упадёт посреди, при старте
             # ордер найдётся по clOrdId, а не будет повторён).
             self.st["entering"] = {"inst": inst, "cl": cl, "at": now, "coin": s["coin"], "side": s["side"],
-                                   "ref_px": ref, "limit": fmt_dec(lim), "last": last, "until": now + ENTRY_WAIT_MS,
-                                   "ordered": fmt_dec(sz), "wallet": s["wallet"], "margin_frac": frac, "lev": lev,
+                                   "ref_px": ref, "last": last, "ordered": fmt_dec(sz), "wallet": s["wallet"], "margin_frac": frac, "lev": lev,
                                    "copy": cp}
             self.save()
             self.okx.order({"instId": inst, "tdMode": "isolated", "side": "buy" if s["side"] > 0 else "sell",
@@ -1558,22 +1543,13 @@ class Trader:
         return ""
 
     def _resolve_entry(self, e: dict[str, Any]) -> str:
-        """Ордер входа (рыночный): исполнен (или снят с частью) —
-        позиция ('open'); висит и время
-        не вышло — 'wait'; вышло — снять и решить по исполненному; снят без
-        исполнения (цена ушла за границу) — входа нет ('miss'). Ордера не
-        найти дольше 10 минут — запись снята ('miss')."""
+        """Ордер входа (рыночный): исполнен (или снят биржей с частью) —
+        позиция ('open'); ещё исполняется — 'wait'; снят без исполнения —
+        входа нет ('miss'). Ордера не найти дольше 10 минут — запись снята
+        ('miss')."""
         inst, cl = str(e.get("inst")), str(e.get("cl"))
         try:
             o = self.okx.get_order(inst, cl_id=cl)
-            # Висит, а время вышло — снять остаток и решить по исполненному.
-            if o.get("state") in ("live", "partially_filled") and self.clock() >= num(e.get("until")):
-                with contextlib.suppress(OkxError):   # уже исполнен или снят — решит повторный запрос
-                    self.okx.cancel(inst, str(o.get("ordId")))
-                o = self.okx.get_order(inst, cl_id=cl)
-                if o.get("state") in ("live", "partially_filled") and size_of(o.get("accFillSz")) > 0:
-                    self._open_from_fill(e, o)   # снять не вышло — исполненное и есть вход
-                    return "open"
         except OkxError as err:
             if err.code != "51603":   # 51603 «ордера нет» — как не найден
                 self.event(f"{inst}: ордер входа не проверен — {err}; повтор на сверке")
@@ -1595,7 +1571,7 @@ class Trader:
         цена сделки)."""
         inst, side = str(e["inst"]), 1 if num(e.get("side")) > 0 else -1
         ins = self.instruments().get(inst, {})
-        ref = num(e.get("last")) or num(e.get("limit"))
+        ref = num(e.get("last"))
         avg = num(o.get("avgPx"))
         fill_px = avg if avg > 0 and abs(avg / ref - 1) <= FILL_TOL else ref
         ordered = size_of(e.get("ordered"))
@@ -1604,10 +1580,10 @@ class Trader:
         ct = num(ins.get("ctVal")) * num(ins.get("ctMult"), 1.0)
         op = {"coin": e.get("coin") or inst.split("-", 1)[0], "inst": inst, "side": side,
               "opened": int(num(o.get("fillTime")) or num(o.get("uTime")) or self.clock()), "px": fill_px, "size": float(got),
-              "notional": round(float(got) * ct * (1 if in_usd else fill_px), 2), "ref_px": e.get("ref_px"),
+              "notional": round(float(got) * ct * (1 if in_usd else fill_px), 2),
               "in_id": str(o.get("ordId") or ""), "margin_pct": round(num(e.get("margin_frac"), MARGIN_FRAC) * 100, 2),
               "lev": int(num(e.get("lev"), LEVERAGE)) or LEVERAGE, "td": "isolated",
-              **({"copy": {**e["copy"], "our0": float(got), "our_prev": float(got)}} if isinstance(e.get("copy"), dict) else {}),
+              **({"copy": {**e["copy"], "our_prev": float(got)}} if isinstance(e.get("copy"), dict) else {}),
               **({"wallet": e["wallet"]} if isinstance(e.get("wallet"), str) and e["wallet"] else {})}
         self.st["opens"] = [*(x for x in self.st["opens"] if x["inst"] != inst), op]
         self.st.pop("entering", None)
@@ -1716,7 +1692,7 @@ class Trader:
         for s in self.candidates(list(self.watch.values())):
             key = self.wkey(s)
             if key in self.miss_wait:
-                continue   # IOC только что не исполнился — не долбить ордерами каждые 5 с
+                continue   # ордер входа только что не исполнился — не долбить ордерами каждые 5 с
             self.skip_code = "other"
             why = self.try_enter(s)
             if not why:
@@ -1742,8 +1718,7 @@ def mtimes(paths: list[str]) -> list[float]:
 def code_updated(me: list[str], stamp: list[float], bts: Backtests, tr: Trader) -> bool:
     """Код обновился (автодеплой) — True: выйти, systemd поднимет с новым.
     Идущий пересчёт — остановить и заказать заново (новая служба начнёт его
-    новым кодом); раньше служба ждала его до 6 часов — торговля и бэктест
-    шли старым кодом."""
+    новым кодом)."""
     if mtimes(me) == stamp:
         return False
     if bts.proc is not None:
@@ -1761,7 +1736,7 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     os.umask(0o077)  # состояние и журнал — только владельцу службы (позиции, капитал)
     live_dir = os.path.join(a.dir, "live")
-    with contextlib.suppress(OSError):  # файлы прежних версий — тоже только владельцу
+    with contextlib.suppress(OSError):  # созданные до umask — тоже только владельцу
         for e in os.scandir(live_dir):
             if e.is_file(follow_symlinks=False):
                 os.chmod(e.path, 0o600)

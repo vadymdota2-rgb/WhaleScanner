@@ -29,8 +29,10 @@ NANOS = 1_000_000_000
 DAY_MS = 86_400_000
 HOUR_MS = 3_600_000
 
-# dir_code в hl_fills (hyperliquid_core.cpp, dirCode).
-OPEN_LONG, OPEN_SHORT, CLOSE_LONG, CLOSE_SHORT, FLIP, LIQ_LONG, LIQ_SHORT = 1, 2, 3, 4, 5, 6, 7
+# dir_code в hl_fills (hyperliquid_core.cpp, dirCode): 1, 2 — открытие лонга и
+# шорта; 3–5 — закрытие лонга, шорта, разворот; 6, 7 — ликвидация лонга и
+# шорта; 8 — иная. Закрытия — код от CLOSE_LONG, ликвидации — от LIQ_LONG.
+OPEN_LONG, OPEN_SHORT, CLOSE_LONG, LIQ_LONG = 1, 2, 3, 6
 
 
 def open_ro(path: str) -> sqlite3.Connection:
@@ -57,9 +59,8 @@ def okx_candidate(coin: str) -> tuple[str, float]:
     return (OKX_ALIASES.get(base, base) if ":" in coin else base), 1.0
 
 
-# Трейдеры для копирования (правило владельца 29.11.2026, вечер: винрейт от 90 %; днём — 80 %, до этого — 90 %) —
-# торговля и бэктест; со 100 % за ночь — ни одного сигнала; 28.11 — только
-# 100 %, до этого — от 80 %; закрывают сделку полностью в течение дня). Отбор — как рейтинг Hyperliquid во вкладке
+# Трейдеры для копирования (правила владельца 29.11.2026) — торговля и
+# бэктест. Отбор — как рейтинг Hyperliquid во вкладке
 # (Wallet-Tracker whale_api.load_perp_rank): сделка — каждая строка закрытия
 # (closed_pnl не 0, flat или код 3–7), плюсовая — closed_pnl > 0;
 # от TRADER_MIN_TRADES до TRADER_MAX_TRADES сделок (больше — бот), винрейт
@@ -67,13 +68,11 @@ def okx_candidate(coin: str) -> tuple[str, float]:
 # и «90 %»), забаненные боты — нет.
 # Плюс стиль: ни одна его позиция не держалась дольше TRADER_MAX_HOLD_MS, и
 # сейчас нет открытой старше. Окно — LEADER_DAYS до начала суток (UTC), без
-# будущего; список — раз в сутки. Предел — 7 дней (правило владельца 29.11.2026:
-# сутки отсеивали 217 из 234 трейдеров с винрейтом от 80 %).
+# будущего; список — раз в сутки.
 # Против «залётных» (правило владельца 29.11.2026: «недавно торганул 6 раз в
 # плюс, а потом его ликвидировало»): торгует давно — первая сделка не позже
 # TRADER_MIN_AGE_DAYS до суток отбора; не одним заходом — закрытия в
-# TRADER_MIN_DAYS разных днях; закрытий — от TRADER_MIN_TRADES (5; 10 — снято владельцем); ни
-# одной ликвидации за окно; прибыль закрытий — не меньше TRADER_MIN_PF ×
+# TRADER_MIN_DAYS разных днях; ни одной ликвидации за окно; прибыль закрытий — не меньше TRADER_MIN_PF ×
 # убытков (9 мелких плюсов не прячут один огромный минус).
 LEADER_DAYS = 30
 TRADER_MIN_TRADES = 5
@@ -81,7 +80,7 @@ TRADER_MAX_TRADES = 200
 TRADER_WINRATE = 90
 TRADER_MAX_HOLD_MS = 7 * 24 * 3_600_000
 TRADER_MIN_AGE_DAYS = 14
-TRADER_MIN_DAYS = 2   # правило владельца 29.11.2026 (было 5: оставляло 2 из 15)
+TRADER_MIN_DAYS = 2
 TRADER_MIN_PF = 2.0
 
 

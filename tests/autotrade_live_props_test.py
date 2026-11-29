@@ -5,14 +5,14 @@
 
 Свойства (рынок честный, параметры случайные; PROPS случаев):
   1. Вход — тогда и только тогда, когда: модуль включён, ручной позиции
-     владельца на этой же бумаге нет, капитал есть, цена OKX сходится с его
-     ценой (±10 %) и не хуже его входа больше чем на COPY_CHASE, размер не
-     меньше минимума бумаги, граница цены на шаге — не 0.
-  2. Размер — ровно contract_size(капитал × плечо копии) по его ликвидации
-     (с Hyperliquid) или по его фактическому плечу, не больше капитал × 10 ×
-     COPY_MAX_MARGIN; его данных нет — 5 % × 10×; плечо на OKX — 10.
-  3. Ордер — IOC с границей «его вход ± COPY_CHASE» на шаге цены внутрь;
-     наша ликвидация не ближе к цене, чем его (объём — вниз по шагу).
+     владельца на этой же бумаге нет, доступная маржа есть, цена OKX
+     сходится с его ценой (±10 %) и не хуже его входа больше чем на
+     COPY_CHASE, размер не меньше минимума бумаги.
+  2. Размер — ровно contract_size(маржа × плечо) по core.copy_size: его
+     доля капитала от нашей доступной маржи (с Hyperliquid или из его сделки
+     в базе), плечо — его, не выше 10×; его данных нет — 5 % × 10×; маржа не
+     больше доступной; плечо выставлено на OKX для изолированной маржи.
+  3. Ордер — рыночный (без цены), изолированная маржа; объём — вниз по шагу.
 
 Фаззинг (биржа и Hyperliquid отвечают мусором; FUZZ случаев по нескольку
 шагов, трейдер то доливает, то закрывает):
@@ -29,7 +29,7 @@ import random
 import re
 import sys
 import unittest
-from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
+from decimal import Decimal
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -64,10 +64,9 @@ class PropsTest(Base):
             ct_val = Decimal(r.choice(["0.0001", "0.001", "0.01", "0.1", "1", "10", "100"]))
             lot = Decimal(r.choice(["1", "0.1", "0.01"]))
             min_sz = lot * r.choice([1, 1, 5, 100])
-            tick = Decimal(r.choice(["0.1", "0.01", "0.0001", "0.00000001", "1"]))
             inst = "BTC-USDT-SWAP"
             ins = {"instId": inst, "state": "live", "ctVal": str(ct_val), "ctMult": "1",
-                   "ctValCcy": "USD" if ct_usd else "BTC", "lotSz": str(lot), "minSz": str(min_sz), "tickSz": str(tick)}
+                   "ctValCcy": "USD" if ct_usd else "BTC", "lotSz": str(lot), "minSz": str(min_sz)}
             self.ex.instr = {inst: ins}
             side = r.choice([1, -1])
             # Его вход: чаще рядом (вход возможен), иногда далеко (ждём, другой актив).
@@ -107,9 +106,8 @@ class PropsTest(Base):
                 margin, lev = avail * lv.MARGIN_FRAC, lv.LEVERAGE
             notional = margin * lev
             want_sz = lv.contract_size(ins, notional, price)
-            lim = lv.round_step(ref * (1 + side * (lv.COPY_CHASE + lv.PX_EPS)), tick, ROUND_FLOOR if side > 0 else ROUND_CEILING)
             should = (on and manual != "same" and avail > 0 and abs(price / ref - 1) <= lv.MATCH_TOL
-                      and side * (price / ref - 1) <= lv.COPY_CHASE + lv.PX_EPS and want_sz > 0 and lim > 0)
+                      and side * (price / ref - 1) <= lv.COPY_CHASE + lv.PX_EPS and want_sz > 0)
             ctx = f"случай {case}: side {side} price {price} ref {ref} eq {self.ex.eq} used {used} ct {ct_val} usd {ct_usd} " \
                   f"lot {lot} min {min_sz} on {on} ручная {manual} hl {hl_kind} {hl_lev} {hl_margin} {hl_acct} his {his_sz} " \
                   f"acct {acct} lev {lev_db}"
@@ -214,7 +212,7 @@ class FuzzTest(Base):
                 ctx = f"случай {case}: {o}"
                 self.assertRegex(str(o.get("sz")), NUM_RE, ctx)
                 self.assertGreater(Decimal(o["sz"]), 0, ctx)
-                if o["ordType"] == "ioc":
+                if "px" in o:   # лимит мейкера (доливы и убавки)
                     self.assertRegex(str(o.get("px")), NUM_RE, ctx)
                     self.assertGreater(Decimal(o["px"]), 0, ctx)
             for _o, known in entries:

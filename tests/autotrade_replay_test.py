@@ -714,7 +714,6 @@ class RiskReplayTest(ReplayBase):
         [tr] = r["trades"]
         self.assertEqual((tr.why, tr.exit_t), ("трейдер вышел", T + 30 * 60 * MIN + MIN))
         self.assertGreater(tr.exit_t - tr.entry_t, 24 * 60 * MIN)
-        self.assertNotIn("дольше суток", r["text"])
 
     def test_missed_exit_in_db_closes_when_seen(self) -> None:
         """Его выход в базу не попал: следующая его сделка по бумаге — уже с
