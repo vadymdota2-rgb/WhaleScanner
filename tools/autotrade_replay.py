@@ -19,7 +19,7 @@
   (core.COPY_CLOSE_PCT), всё или развернул — закрываем всё; его выход не
   попал в базу (следующая его сделка — уже с нуля) — выходим на ней; цена
   дошла до его ликвидации — выходим по рынку; до нашей — позиция потеряна
-  (как на бирже); держим дольше lv.COPY_MAX_HOLD_MS — выходим.
+  (как на бирже); своего выхода по времени нет — держим, сколько держит он.
 
 Цены — минутные свечи OKX (публичное API, без ключа; по 100 свечей за
 запрос), с кешем блоками: вход — на свече после его сделки, по открытию или
@@ -394,7 +394,7 @@ class Trade:
     exit_px: float      # цена выхода; открытая — цена на конец данных
     notional: float     # $ — самая большая позиция за сделку
     pnl: float          # $ с комиссиями
-    why: str            # трейдер вышел / дольше суток / трейдер ликвидирован / ликвидация (наша) / открыта
+    why: str            # трейдер вышел / трейдер ликвидирован / ликвидация (наша) / открыта
     mae: float          # худший ход против нас внутри сделки, $
     wallet: str         # трейдер
     fees: float         # $ комиссий входа, подстроек и выхода (уже в pnl)
@@ -448,7 +448,7 @@ class Replay:
         закрыл 90 % позиции и больше (core.COPY_CLOSE_PCT), закрыл всё или
         развернул — закрываем всё; его выход не попал в базу — выходим, как
         увидим; цена дошла до его ликвидации — выходим; до нашей — позиция
-        потеряна (как на бирже); держим дольше lv.COPY_MAX_HOLD_MS — выходим."""
+        потеряна (как на бирже); своего выхода по времени нет."""
         con = core.open_ro(self.a.db)
         cur: dict[str, Any] | None = None
         pending: dict[tuple[str, str], dict[str, Any]] = {}
@@ -466,10 +466,8 @@ class Replay:
                     if after is None or was is None:
                         continue
                     t_ev = -(-(int(ts) + self.a.delay * 1000) // BAR_MS) * BAR_MS   # свеча, когда бот это увидит
-                    cur = self.copy_expire(cur, t_ev)
                     if cur is None and pending:
                         cur = self.copy_wait(pending, t_ev)   # цена дошла раньше этой сделки — вход
-                        cur = self.copy_expire(cur, t_ev)
                     key = (str(wallet), str(coin))
                     if cur is not None and key == (cur["wallet"], cur["coin"]):
                         cur = self.copy_event(cur, after, lv.num(px), int(lv.num(acct)), t_ev,
@@ -499,22 +497,13 @@ class Replay:
         finally:
             con.close()
             self.sig.close()
-        cur = self.copy_expire(cur, self.px.now_ms)
         if cur is None and pending:
-            cur = self.copy_expire(self.copy_wait(pending, self.px.now_ms), self.px.now_ms)
+            cur = self.copy_wait(pending, self.px.now_ms)
         if cur is not None:
             self.copy_close(cur, self.px.now_ms, "открыта")
         self.px.save()
         self.progress({"stage": "готово", "done": total, "total": total, "trades": len(self.trades),
                        "requests": self.requests()})
-
-    def copy_expire(self, cur: dict[str, Any] | None, now: int) -> dict[str, Any] | None:
-        """Держим дольше lv.COPY_MAX_HOLD_MS к моменту now — выходим на свече,
-        где сутки истекли (как живой бот: трейдер нарушил своё правило)."""
-        if cur is None or now <= cur["entry_t"] + lv.COPY_MAX_HOLD_MS:
-            return cur
-        self.copy_close(cur, -(-(cur["entry_t"] + lv.COPY_MAX_HOLD_MS) // BAR_MS) * BAR_MS, "дольше суток")
-        return None
 
     def copy_signal(self, wallet: str, coin: str, after: int, px: float, acct: int, t: int, ts: int) -> dict[str, Any] | None:
         """Новая позиция трейдера (его сделка в ts, бот видит её на свече t) —
@@ -881,7 +870,7 @@ def summary(a: argparse.Namespace, rp: Replay, since: int, now: int) -> dict[str
         "period": {"from": since, "to": now},
         "sizing": {"deposit": a.deposit, "deposit_end": round(rp.equity, 2), "leverage": lv.LEVERAGE,
                    "max_margin_pct": lv.COPY_MAX_MARGIN * 100, "risk_pct": core.COPY_RISK * 100,
-                   "max_hold_h": lv.COPY_MAX_HOLD_MS // core.HOUR_MS, "fee_taker_pct": a.fee_taker, "slippage_pct": a.slippage,
+                   "fee_taker_pct": a.fee_taker, "slippage_pct": a.slippage,
                    "impact_pct": a.impact},
         # Фандинг за все сделки, $: плюс — заплатили (уже в итогах).
         "funding": round(sum(t.funding for t in trades), 2),
@@ -999,8 +988,7 @@ def run(a: argparse.Namespace, fetch: Fetch | None = None, now_ms: int | None = 
         f"за раз, вход не хуже {lv.COPY_CHASE * 100:g} % от его входа (ждём до {lv.COPY_WAIT_MS // core.HOUR_MS} ч за "
         f"всеми), плечо {lv.LEVERAGE}×, размер — при его ликвидации теряем не больше {core.COPY_RISK * 100:g} % капитала "
         f"(маржа не больше {lv.COPY_MAX_MARGIN * 100:g} %), повтор его доливок и закрытий, "
-        f"закрыл {core.COPY_CLOSE_PCT} % — закрываем всё; он ликвидирован или держим дольше "
-        f"{lv.COPY_MAX_HOLD_MS // core.HOUR_MS} ч — выходим"
+        f"закрыл {core.COPY_CLOSE_PCT} % — закрываем всё; он ликвидирован — выходим; держим, сколько держит он"
         + (f"; трейдеров в сутки — от {min(d[1] for d in rp.leader_days)} до {max(d[1] for d in rp.leader_days)}"
            if rp.leader_days else ""),
         f"Минутные свечи OKX; бумаги — {VENUES[venue_name]} ({s['venue']['coins']}, исключено OKX — "

@@ -30,8 +30,8 @@
   Hyperliquid в момент входа, core.copy_notional; её нет — по его
   фактическому плечу (позиция × цена / капитал); маржа — не больше
   COPY_MAX_MARGIN (20 %) капитала; его данных нет — 5 % × 10×;
-- держим дольше суток (COPY_MAX_HOLD_MS) — выходим: его отобрали за то, что
-  он закрывает каждую позицию за сутки (HOLD_WHY);
+- держим, сколько держит он: своего выхода по времени нет (правило
+  владельца 29.11.2026: «полностью следуем за трейдером»);
 - дальше — всё как он: долил — доливаем до того же риска при его новой
   ликвидации (по Hyperliquid; из базы — в его пропорции), закрыл
   часть — закрываем ту же долю, закрыл 90 % позиции и больше (от самой
@@ -98,11 +98,6 @@ NANOS = core.NANOS
 
 # Копирование трейдеров (правила владельца 28.11.2026, ночь — в начале файла).
 COPY_MAX_MARGIN = 0.2    # маржа копии — не больше 20 % капитала (было 90 %: одна ликвидация — весь счёт)
-# Держим копию дольше суток — выходим: трейдера отобрали за то, что он
-# закрывает каждую позицию в течение суток; держит дольше — сидит в минусе
-# и не закрывает (так в бэктесте пришла ликвидация на 95 % капитала).
-COPY_MAX_HOLD_MS = 24 * 3_600_000
-HOLD_WHY = "держим дольше суток — трейдер нарушил своё правило (закрывать за сутки), выходим"
 COPY_CHASE = 0.002       # вход — не хуже 0,2 % от его цены входа (было 0,3 %)
 COPY_MIN_STEP = 0.05     # подстройка объёма — от 5 % позиции (мелочь не гоняем ордерами)
 MAX_SLIP = 0.005         # долив вслед за трейдером — IOC не дальше 0,5 % от цены последней сделки
@@ -993,11 +988,10 @@ class Trader:
                  "px_out": num(h.get("closeAvgPx")), "size": op["size"], "pnl": round(pnl, 4), "fee": num(h.get("fee")),
                  "funding": num(h.get("fundingFee")), "notional": op["notional"],
                  # OKX ликвидировал (история позиций: type 3 — ликвидация, 4 — частичная)
-                 # — «ликвидация»; вышли вслед за трейдером — «трейдер вышел» или
-                 # «дольше суток»; позиция пропала сама (закрыта руками) — «закрыта».
+                 # — «ликвидация»; вышли вслед за трейдером — «трейдер вышел»;
+                 # позиция пропала сама (закрыта руками) — «закрыта».
                  "why": "ликвидация" if str(h.get("type")) in ("3", "4")
-                 else ("дольше суток" if op["exit"].get("why") == HOLD_WHY else "трейдер вышел")
-                 if isinstance(op.get("exit"), dict) else "закрыта",
+                 else "трейдер вышел" if isinstance(op.get("exit"), dict) else "закрыта",
                  **({"wallet": op["wallet"]} if isinstance(op.get("wallet"), str) and op["wallet"] else {})}
         with open(os.path.join(self.dir, "trades.jsonl"), "a", encoding="utf-8") as f:
             f.write(json.dumps(trade, ensure_ascii=False) + "\n")
@@ -1020,10 +1014,8 @@ class Trader:
     def _follow_one(self, op: dict[str, Any]) -> None:
         now = self.clock()
         if not op.get("exit"):
-            if isinstance(op.get("copy"), dict):
-                why = self._copy_follow(op)
-            else:   # подхвачена без трейдера — вести некого: не дольше суток
-                why = HOLD_WHY if now - num(op.get("opened")) > COPY_MAX_HOLD_MS else ""
+            # подхвачена без трейдера (запись потеряна) — вести некого: закроет владелец
+            why = self._copy_follow(op) if isinstance(op.get("copy"), dict) else ""
             if not why:
                 return
             op["exit"] = {"at": now, "tried": 0, "why": why}
@@ -1091,14 +1083,12 @@ class Trader:
 
     def _copy_follow(self, op: dict[str, Any]) -> str:
         """Повтор за трейдером: его позиция сейчас — с Hyperliquid (раз в
-        COPY_POLL_SEC) и из базы; закрыл, развернул или закрыл COPY_CLOSE_PCT %,
-        или держим дольше COPY_MAX_HOLD_MS — причина выхода (закроем всё);
+        COPY_POLL_SEC) и из базы; закрыл, развернул или закрыл COPY_CLOSE_PCT %
+        — причина выхода (закроем всё); своего выхода по времени нет;
         иначе — наш объём вслед за ним: долил — до того же риска при его новой
         ликвидации (по Hyperliquid; из базы — в его пропорции), закрыл часть —
         та же доля нашего (_copy_resize)."""
         cp = op["copy"]
-        if self.clock() - num(op.get("opened")) > COPY_MAX_HOLD_MS:
-            return HOLD_WHY
         why = self._copy_hl(op)
         if why:
             return why

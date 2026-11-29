@@ -181,7 +181,7 @@ class Base(unittest.TestCase):
 
     Механика ордеров и повтора — при прежнем размере (RISK, MARGIN: при его
     ликвидации теряем весь капитал, маржа до 90 %) — так числа сценариев
-    наглядны; нынешний размер (риск 20 %, маржа 20 %) и выход через сутки —
+    наглядны; нынешний размер (риск 20 %, маржа 20 %) и «без выхода по времени» —
     RiskTest."""
 
     RISK, MARGIN = 1.0, 0.9
@@ -1005,15 +1005,11 @@ class RecoverTest(Base):
         op = self.open()
         self.assertEqual((op["inst"], op["adopted"], "copy" in op), ("BTC-USDT-SWAP", True, False))
         self.assertTrue(any("трейдер неизвестен" in e for e in self.state()["events"]))
-        # Вести её не за кем — но и не дольше суток: потом бот закрывает сам.
-        self.now += 23 * 3_600_000
+        # Вести её не за кем — бот её не закрывает и через трое суток (закроет владелец).
+        self.now += 3 * 24 * 3_600_000
         self.step(tr)
-        self.assertFalse(any(o.get("reduceOnly") for o in self.market_orders()), "23 часа — держим")
-        self.now += 2 * 3_600_000
-        self.step(tr)
-        last = self.market_orders()[-1]
-        self.assertEqual((last["side"], last.get("reduceOnly")), ("sell", True), "сутки прошли — закрываем по рынку")
-        self.assertEqual(self.trades()[-1]["why"], "дольше суток")
+        self.assertFalse(any(o.get("reduceOnly") for o in self.market_orders()), "выхода по времени нет")
+        self.assertIsNotNone(self.open())
 
     def test_price_far_from_market_not_adopted_and_blocks_entries(self) -> None:
         """Своя по метке, но цена входа не сходится с рынком (дальше 50 %) —
@@ -1296,15 +1292,14 @@ class DefaultsTest(Base):
         with open(lv.__file__, encoding="utf-8") as f:
             tree = ast.parse(f.read())
         names = ("MAX_OPEN", "COPY_MAX_MARGIN", "COPY_CHASE", "COPY_MIN_STEP", "MAX_SLIP", "LEVERAGE", "MARGIN_FRAC",
-                 "COPY_POLL_SEC", "COPY_WAIT_MS", "FRESH_MS", "MATCH_TOL", "COPY_MAX_HOLD_MS")
+                 "COPY_POLL_SEC", "COPY_WAIT_MS", "FRESH_MS", "MATCH_TOL", "COPY_MAX_HOLD_MS", "HOLD_WHY")
         got = {x.id: ast.literal_eval(n.value) if isinstance(n.value, ast.Constant) else ast.unparse(n.value)
                for n in tree.body if isinstance(n, ast.Assign) for x in n.targets if isinstance(x, ast.Name) and x.id in names}
         self.assertEqual(got, {"MAX_OPEN": 1, "COPY_MAX_MARGIN": 0.2, "COPY_CHASE": 0.002, "COPY_MIN_STEP": 0.05,
                                "MAX_SLIP": 0.005, "LEVERAGE": 10, "MARGIN_FRAC": 0.05, "COPY_POLL_SEC": 30,
-                               "COPY_WAIT_MS": "2 * 3600000", "FRESH_MS": "10 * 60000", "MATCH_TOL": 0.1,
-                               "COPY_MAX_HOLD_MS": "24 * 3600000"},
-                         "копирование трейдеров: одна позиция, плечо 10×, маржа до 20 %, вход не хуже 0,2 %, ждём 2 часа, "
-                         "держим не дольше суток")
+                               "COPY_WAIT_MS": "2 * 3600000", "FRESH_MS": "10 * 60000", "MATCH_TOL": 0.1},
+                         "копирование трейдеров: одна позиция, плечо 10×, маржа до 20 %, вход не хуже 0,2 %, ждём 2 часа; "
+                         "выхода по времени нет (COPY_MAX_HOLD_MS убран) — держим, сколько держит он")
         with open(lv.core.__file__, encoding="utf-8") as f:
             core_tree = ast.parse(f.read())
         rules = {x.id: ast.unparse(n.value) for n in core_tree.body if isinstance(n, ast.Assign) for x in n.targets
@@ -1323,7 +1318,7 @@ class DefaultsTest(Base):
 class RiskTest(Base):
     """Нынешний размер копии (правило владельца 29.11.2026 после ликвидации в
     бэктесте): при его ликвидации теряем не больше 20 % капитала, маржа — не
-    больше 20 %; держим дольше суток — выходим."""
+    больше 20 %; своего выхода по времени нет — держим, сколько держит он."""
 
     RISK, MARGIN = 0.2, 0.2
 
@@ -1344,21 +1339,23 @@ class RiskTest(Base):
         self.assertEqual(lv.core.copy_notional(20_000, 100_000.0, 1, 0.0, None, 9.0), 0.0, "ничего не известно — 0")
         self.assertAlmostEqual(lv.core.copy_notional(20_000, 100_000.0, 1, 0.0, 2.5, 9.0, risk=1.0), 50_000.0)
 
-    def test_held_longer_than_a_day_exits(self) -> None:
-        """Сутки без его выхода — закрываем по рынку («дольше суток»); раньше — держим."""
+    def test_held_longer_than_a_day_follows_him(self) -> None:
+        """Правило владельца 29.11.2026: «не фиксируем по истечении 24 часов,
+        полностью следуем за трейдером». Трое суток без его выхода — держим;
+        он закрыл — выходим вслед («трейдер вышел»)."""
         tr = self.go()
         self.opened(tr)
-        self.now += 23 * 3_600_000
-        self.step(tr)
-        self.assertIsNotNone(self.open(), "23 часа — держим")
-        self.assertFalse(any(o.get("reduceOnly") for o in self.market_orders()))
-        self.now += 2 * 3_600_000
+        for _ in range(3):
+            self.now += 24 * 3_600_000
+            self.step(tr)
+        self.assertIsNotNone(self.open(), "трое суток — держим")
+        self.assertFalse(any(o.get("reduceOnly") for o in self.market_orders()), "выхода по времени нет")
+        self.his("0xt", "BTC", 0.5, 0.5, "A", 100_000.0)
         self.step(tr)
         last = self.market_orders()[-1]
-        self.assertEqual((last["side"], last.get("reduceOnly")), ("sell", True), "закрываем по рынку")
-        self.assertTrue(any(lv.HOLD_WHY in e for e in self.state()["events"]))
+        self.assertEqual((last["side"], last.get("reduceOnly")), ("sell", True), "он вышел — закрываем по рынку")
         [t] = self.trades()
-        self.assertEqual(t["why"], "дольше суток")
+        self.assertEqual(t["why"], "трейдер вышел")
         self.assertIsNone(self.open())
 
 

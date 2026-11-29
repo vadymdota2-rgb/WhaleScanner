@@ -105,8 +105,8 @@ cp -r ~/WalletTracker/tests "$T/wt/"
 import autotrade_live as lv
 want = {"MATCH_TOL": 0.10, "FRESH_MS": 600_000, "COPY_WAIT_MS": 7_200_000, "MARGIN_FRAC": 0.05, "LEVERAGE": 10,
         "MAX_OPEN": 1, "ENTRY_WAIT_MS": 60_000, "MAX_SLIP": 0.005, "COPY_CHASE": 0.002, "COPY_MAX_MARGIN": 0.2,
-        "COPY_MIN_STEP": 0.05, "COPY_POLL_SEC": 30, "COPY_MAX_HOLD_MS": 86_400_000}
-gone = [k for k in ("FILTERS", "LEADERS_ONLY", "WHALE_EXIT", "COPY", "TP", "CHASE", "MA_REQUIRED", "MIN_WHALE_USD",
+        "COPY_MIN_STEP": 0.05, "COPY_POLL_SEC": 30}
+gone = [k for k in ("COPY_MAX_HOLD_MS", "HOLD_WHY", "FILTERS", "LEADERS_ONLY", "WHALE_EXIT", "COPY", "TP", "CHASE", "MA_REQUIRED", "MIN_WHALE_USD",
                     "COIN_PAUSE_MS", "LOSS_STREAK", "SIGNAL_MS", "WINDOW_MS") if hasattr(lv, k)]
 gone += [k for k in ("STOP_PCT", "Rating", "Window", "ma_ok", "fixed_stop", "MA_BARS", "margin_share") if hasattr(lv.core, k)]
 assert not gone, f"прежних стратегий в коде быть не должно: {gone}"
@@ -135,8 +135,8 @@ EOF
 бумагу, где цена дошла), без фильтров; плечо
 10×, размер — при его ликвидации теряем не больше 20 % капитала (маржа не
 больше 20 %; 29.11.2026 — было «ликвидация как у него, маржа до 90 %»: в
-бэктесте одна ликвидация сняла 95 % капитала); держим дольше суток —
-выходим; его доливки — до того же риска, частичные закрытия — в той же доле
+бэктесте одна ликвидация сняла 95 % капитала); выхода по времени нет —
+держим, сколько держит он (29.11.2026); его доливки — до того же риска, частичные закрытия — в той же доле
 (разница от 5 %), закрыл 90 % и больше, закрыл всё или развернул —
 закрываем всё по рынку; зеркало — по времени: раз в 30
 секунд его позиция прямо с Hyperliquid (только по трейдеру открытой
@@ -182,7 +182,7 @@ print("пропуски за сутки:", dict(sorted(tot.items(), key=lambda k
 print("\n".join(st.get("events", [])[-25:]))
 PY
 D=~/WalletTracker/autotrade_data
-tail -n 15 "$D/live/trades.jsonl" 2>/dev/null   # закрытые сделки: why — трейдер вышел / дольше суток / закрыта (руками, ликвидация)
+tail -n 15 "$D/live/trades.jsonl" 2>/dev/null   # закрытые сделки: why — трейдер вышел / ликвидация / закрыта (руками)
 journalctl -u whale-autotrade --since "-6 hour" --no-pager | grep -v -iE 'key|secret|pass' \
   | grep -iE 'сбой|ошибк|не принят|отказ|traceback|error' | tail -n 20
 ```
