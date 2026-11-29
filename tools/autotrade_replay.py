@@ -376,17 +376,21 @@ ENV_CODES = frozenset({"manual_same", "blocked", "market", "rejected", "unverifi
                        "unconfirmed", "no_inst", "no_price", "bad_params", "limit_miss", "no_equity", "other"})
 
 
+LKey = tuple[str, str, int, int]   # сигнал живого бота: трейдер, бумага, сторона, когда бот увидел его позицию (мс)
+
+
 @dataclass
 class LiveLog:
     """Журналы живого бота за период (read_live): сделки, решение по каждому
-    сигналу (tid → «entered» или код пропуска), когда он его увидел,
-    «Старт»/«Стоп», комиссии счёта, маржа и плечо его входов."""
+    сигналу (LKey → «entered» или код пропуска), «Старт»/«Стоп», комиссии
+    счёта, маржа и плечо его входов; seen — когда бот видел позиции трейдера
+    (трейдер, бумага, сторона) → времена по порядку (для поиска пары)."""
     trades: list[dict[str, Any]]
-    decided: dict[int, str]
-    seen: dict[int, int]                     # tid → задержка, мс: увидел сигнал минус его сделка
+    decided: dict[LKey, str]
     on_log: list[tuple[int, bool]]
     fee: tuple[float, float] | None          # тейкер, мейкер, %
-    sizes: dict[int, tuple[float, int]]      # tid → (маржа % капитала, плечо)
+    sizes: dict[LKey, tuple[float, int]]     # (маржа % капитала, плечо)
+    seen: dict[tuple[str, str, int], list[int]]
 
 
 def read_live(live_dir: str, since: int) -> LiveLog | None:
@@ -405,18 +409,16 @@ def read_live(live_dir: str, since: int) -> LiveLog | None:
                     except ValueError:
                         continue
                     if isinstance(r, dict) and all(isinstance(r.get(k), int) and not isinstance(r.get(k), bool)
-                                                   for k in ("at", "tid", "ts")) \
-                            and isinstance(r.get("code"), str) and r["at"] >= since and r["tid"] > 0:   # 0 — сигнал с опроса Hyperliquid
+                                                   for k in ("at", "ts")) and r.get("side") in (1, -1) \
+                            and all(isinstance(r.get(k), str) for k in ("code", "wallet", "coin")) and r["at"] >= since:
                         rows.append(r)
         except OSError:
             pass
-    decided: dict[int, str] = {}
-    seen: dict[int, int] = {}
+    decided: dict[LKey, str] = {}
     for r in sorted(rows, key=lambda x: x["at"]):
-        tid = r["tid"]
-        if decided.get(tid) != "entered":
-            decided[tid] = r["code"]
-        seen.setdefault(tid, r["at"] - r["ts"])
+        key = (r["wallet"], r["coin"], r["side"], r["ts"])
+        if decided.get(key) != "entered":
+            decided[key] = r["code"]
     on_log: list[tuple[int, bool]] = []
     fee: tuple[float, float] | None = None
     try:
@@ -431,9 +433,13 @@ def read_live(live_dir: str, since: int) -> LiveLog | None:
     except (OSError, ValueError, TypeError):
         pass
     trades = live_trades(live_dir, since)
-    sizes = {int(t["sig_tid"]): (float(t["margin_pct"]), int(t["lev"])) for t in trades
-             if isinstance(t.get("sig_tid"), int) and lv.num(t.get("margin_pct")) > 0 and 1 <= lv.num(t.get("lev")) <= 125}
-    return LiveLog(trades, decided, seen, on_log, fee, sizes)
+    sizes = {(t["wallet"], str(t["coin"]), int(t["side"]), int(t["sig_ts"])): (float(t["margin_pct"]), int(t["lev"]))
+             for t in trades if isinstance(t.get("sig_ts"), int) and isinstance(t.get("coin"), str)
+             and lv.num(t.get("margin_pct")) > 0 and 1 <= lv.num(t.get("lev")) <= 125}
+    seen: dict[tuple[str, str, int], list[int]] = defaultdict(list)
+    for w, c, sd, ts in {*decided, *sizes}:
+        seen[(w, c, sd)].append(ts)
+    return LiveLog(trades, decided, on_log, fee, sizes, {k: sorted(v) for k, v in seen.items()})
 
 
 def median(xs: Sequence[float]) -> float:
@@ -443,11 +449,12 @@ def median(xs: Sequence[float]) -> float:
 
 
 def calibrate(a: argparse.Namespace, lg: LiveLog | None, prices: Prices) -> dict[str, Any]:
-    """Затраты и задержка — как у живого бота, если не заданы явно:
-    комиссии — его счёта OKX; задержка решения — медиана «увидел сигнал минус
-    его сделка» (от 5 сигналов); проскальзывание входа — медиана его цены
-    входа против открытия минутной свечи (от 3 сделок; влияние размера тогда
-    уже в нём — --impact 0). Нет данных — прежние оценки."""
+    """Затраты — как у живого бота, если не заданы явно: комиссии — его счёта
+    OKX; проскальзывание входа — медиана его цены входа против открытия
+    минутной свечи (от 3 сделок; влияние размера тогда уже в нём — --impact
+    0). Нет данных — прежние оценки. Задержка ведения копии (--delay) —
+    оценка: позиция трейдера опрашивается раз в 30 с; когда бот увидит новую
+    позицию, считает модель опроса по кругу (Replay.visit_at)."""
     src: dict[str, str] = {}
 
     def pick(name: str, live: float | None, default: float) -> None:
@@ -463,8 +470,7 @@ def calibrate(a: argparse.Namespace, lg: LiveLog | None, prices: Prices) -> dict
     fee = lg.fee if lg is not None else None
     pick("fee_taker", fee[0] if fee else None, 0.05)
     pick("fee_maker", fee[1] if fee else None, 0.02)
-    delays = [d / 1000 for d in (lg.seen.values() if lg is not None else []) if 0 <= d <= lv.COPY_WAIT_MS]
-    pick("delay", round(median(delays), 1) if len(delays) >= 5 else None, 5)
+    pick("delay", None, lv.COPY_POLL_SEC / 2)
     slips: list[float] = []
     for L in lg.trades if lg is not None else []:
         c = prices.candle(f"{str(L['inst']).split('-', 1)[0]}-USDT-SWAP", int(L["opened"]))
@@ -473,7 +479,7 @@ def calibrate(a: argparse.Namespace, lg: LiveLog | None, prices: Prices) -> dict
     pick("slippage", round(min(1.0, max(0.0, median(slips))), 4) if len(slips) >= 3 else None, 0.05)
     pick("impact", 0.0 if src["slippage"] == "живой бот" else None, 0.5)
     return {"fee_taker_pct": a.fee_taker, "fee_maker_pct": a.fee_maker, "delay_s": a.delay, "slippage_pct": a.slippage,
-            "impact_pct": a.impact, "source": src, "samples": {"delay": len(delays), "slippage": len(slips)}}
+            "impact_pct": a.impact, "source": src, "samples": {"delay": 0, "slippage": len(slips)}}
 
 
 def his_liq(pos: int, px: float, acct: int, side: int) -> float:
@@ -517,7 +523,8 @@ class Trade:
     wallet: str         # трейдер
     fees: float         # $ комиссий входа, подстроек и выхода (уже в pnl)
     funding: float = 0.0  # $ фандинга: плюс — заплатили, минус — получили (уже в pnl)
-    tid: int = 0          # его сделка-сигнал (для сверки с живым ботом)
+    tid: int = 0          # его сделка — новая позиция (в базе)
+    seen_t: int = 0       # пара в журнале живого бота: когда бот увидел эту позицию (0 — пары нет)
     margin_pct: float = 0.0   # наша маржа на входе, % капитала
 
     @property
@@ -544,16 +551,39 @@ class Replay:
         self.skips: defaultdict[str, int] = defaultdict(int)
         self.leaders: dict[str, list[float]] = {}   # трейдеры на текущие сутки (как живой бот)
         self.leaders_day = -1
+        self.leader_idx: dict[str, int] = {}         # отобранные по порядку опроса по кругу
+        self.by_day: dict[int, tuple[dict[str, list[float]], dict[str, int]]] = {}   # сутки → отбор (последние двое)
         self.leader_days: list[list[int]] = []      # [начало суток, сколько трейдеров] — для отчёта
         self.live = live                            # журналы живого бота (read_live) — то, чего бэктест не знает
-        self.decided: dict[int, str] = {}           # сигнал (tid) → «entered» или код пропуска — для сверки
+        self.decided: dict[LKey, str] = {}          # сигнал из журнала бота → «entered» или код пропуска — для сверки
         self.live_sizes = 0                         # входов с маржой и плечом живого бота
 
-    def skip(self, code: str, tid: int = 0) -> None:
-        """Пропуск сигнала: счётчик и решение по сигналу (для сверки)."""
+    def skip(self, code: str, sg: dict[str, Any] | None = None) -> None:
+        """Пропуск сигнала: счётчик и решение по сигналу, у которого есть пара
+        в журнале живого бота (для сверки)."""
         self.skips[code] += 1
-        if tid:
-            self.decided[tid] = code
+        if sg is not None and sg.get("lkey") is not None:
+            self.decided[sg["lkey"]] = code
+
+    def visit_at(self, wallet: str, ts: int) -> int:
+        """Когда живой бот увидит позицию, открытую в ts: опрос по кругу —
+        отобранные по порядку, один в минуту (lv.SCAN_SEC), — его ближайший
+        визит после сделки (круг — столько минут, сколько трейдеров).
+        Не отобран — на следующей минуте (всё равно пропуск «not_leader»)."""
+        step = lv.SCAN_SEC * 1000
+        m = ts // step + 1
+        self.leaders_at(m * step)
+        i = self.leader_idx.get(wallet)
+        return m * step if i is None else (m + (i - m) % len(self.leader_idx)) * step
+
+    def live_key(self, wallet: str, coin: str, side: int, ts: int, t: int) -> LKey | None:
+        """Пара сигнала в журнале живого бота: та же позиция (трейдер, бумага,
+        сторона), бот увидел её не раньше сделки ts и не позже lv.COPY_WAIT_MS
+        после — ближайшая к визиту t по модели опроса."""
+        if self.live is None:
+            return None
+        got = [x for x in self.live.seen.get((wallet, coin, side), []) if ts <= x <= ts + lv.COPY_WAIT_MS]
+        return (wallet, coin, side, min(got, key=lambda x: abs(x - t))) if got else None
 
     def is_off(self, t: int) -> bool:
         """Живой бот был выключен («Стоп») в момент t (state.on_log); до
@@ -582,10 +612,14 @@ class Replay:
         core.LEADER_DAYS до начала суток (как живой бот, без будущего)."""
         day = now // core.DAY_MS
         if day != self.leaders_day:
-            start = day * core.DAY_MS
-            self.leaders = core.pick_traders(self.sig.leader_results(start - core.LEADER_DAYS * core.DAY_MS, start), start)
+            if day not in self.by_day:   # сутки визита и сутки сделки чередуются у полуночи — считаем раз
+                start = day * core.DAY_MS
+                got = core.pick_traders(self.sig.leader_results(start - core.LEADER_DAYS * core.DAY_MS, start), start)
+                self.by_day = {d: v for d, v in self.by_day.items() if d >= day - 1}
+                self.by_day[day] = (got, {w: i for i, w in enumerate(sorted(got))})   # порядок опроса по кругу
+                self.leader_days.append([start, len(got)])
+            self.leaders, self.leader_idx = self.by_day[day]
             self.leaders_day = day
-            self.leader_days.append([start, len(self.leaders)])
         return self.leaders
 
     def run(self, since: int, until: int) -> None:
@@ -630,13 +664,16 @@ class Replay:
                         sg["his_max"] = max(sg["his_max"], abs(after))
                         if after == 0 or (after > 0) != (sg["side"] > 0) or core.copy_closed(after, sg["his_max"]):
                             del pending[key]
-                            self.skip("whale_out", sg["tid"])
+                            self.skip("whale_out", sg)
                         else:
+                            if abs(after) > abs(sg["after"]) and lv.num(px) > 0:   # долил до визита — средняя, как на Hyperliquid
+                                sg["avg"] = (abs(sg["after"]) * sg["avg"] + (abs(after) - abs(sg["after"])) * lv.num(px)) / abs(after)
+                                sg["lim"] = sg["avg"] / sg["scale"] * (1 + sg["side"] * lv.COPY_CHASE)
                             sg.update(after=after, lev_px=lv.num(px), acct=int(lv.num(acct)), lev=lv.num(lev))
                     if after == 0 or (was != 0 and (was > 0) == (after > 0)):
                         continue   # не новая позиция
-                    sig = self.copy_signal(key[0], key[1], after, lv.num(px), int(lv.num(acct)), t_ev, int(ts), lv.num(lev),
-                                           int(tid))
+                    sig = self.copy_signal(key[0], key[1], after, lv.num(px), int(lv.num(acct)),
+                                           self.visit_at(key[0], int(ts)), int(ts), lv.num(lev), int(tid))
                     if sig is not None:
                         pending[key] = sig
                 if time.time() - last_note > 2:
@@ -659,17 +696,21 @@ class Replay:
 
     def copy_signal(self, wallet: str, coin: str, after: int, px: float, acct: int, t: int, ts: int,
                     lev: float = 0.0, tid: int = 0) -> dict[str, Any] | None:
-        """Новая позиция трейдера (его сделка tid в ts, бот видит её на свече
-        t) — ждущий сигнал с его точкой входа px; не отобран, живой бот
-        пропустил его по внешней причине (ENV_CODES), бумаги нет на OKX или
-        другой актив — причина пропуска в skips."""
+        """Новая позиция трейдера (его сделка tid в ts; бот видит её на своём
+        опросе по кругу — свеча t, visit_at) — ждущий сигнал с его точкой
+        входа px; не отобран, живой бот пропустил его по внешней причине
+        (ENV_CODES), бумаги нет на OKX или другой актив — причина пропуска в
+        skips."""
+        side = 1 if after > 0 else -1
+        lkey = self.live_key(wallet, coin, side, ts, t)
+
         def skip(code: str) -> None:
-            self.skip(code, tid)
+            self.skip(code, {"lkey": lkey})
 
         if wallet not in self.leaders_at(t):
             skip("not_leader")
             return None
-        env = self.live.decided.get(tid) if self.live is not None else None
+        env = self.live.decided.get(lkey) if self.live is not None and lkey is not None else None
         if env in ENV_CODES:
             skip(str(env))   # чего бэктест знать не может (ручная позиция, отказ OKX…) — как у бота
             return None
@@ -683,13 +724,13 @@ class Replay:
         if inst in self.blocked or ins.get("instId") in self.blocked:
             skip("blocked")
             return None
-        side = 1 if after > 0 else -1
         if not px > 0 or abs(c[1] * scale / px - 1) > lv.MATCH_TOL:
             skip("other_asset")
             return None
         return {"wallet": wallet, "coin": coin, "inst": inst, "ins": ins, "side": side, "after": after, "lev_px": px,
-                "acct": acct, "lev": lev, "ts": ts, "t": t, "lim": px / scale * (1 + side * lv.COPY_CHASE),
-                "his_max": abs(after), "scale": scale, "tid": tid}
+                # Ждём цену lv.COPY_WAIT_MS с тех пор, как бот увидел позицию (визит t), как живой бот.
+                "acct": acct, "lev": lev, "ts": t, "ts_trade": ts, "t": t, "lim": px / scale * (1 + side * lv.COPY_CHASE),
+                "his_max": abs(after), "scale": scale, "tid": tid, "lkey": lkey, "avg": px}
 
     def copy_wait(self, pending: dict[tuple[str, str], dict[str, Any]], until: int) -> None:
         """Ждущие сигналы — по свечам до until (не включая), пока есть место
@@ -707,7 +748,7 @@ class Replay:
                 if sg["inst"] in held:
                     if until > sg["ts"] + lv.COPY_WAIT_MS:
                         del pending[key]   # окно вышло, а бумага всё это время была занята
-                        self.skip("own_same", sg["tid"])
+                        self.skip("own_same", sg)
                     continue
                 t, end = max(sg["t"], self.free_at), min(until, sg["ts"] + lv.COPY_WAIT_MS + 1)
                 while t < end and (best is None or t < best[0]):
@@ -727,7 +768,7 @@ class Replay:
                 if t > sg["ts"] + lv.COPY_WAIT_MS:
                     del pending[key]   # окно вышло: цена не дошла или всё это время была своя позиция
                     self.skip("own_open" if self.free_at > sg["ts"] + lv.COPY_WAIT_MS
-                              else "off" if sg.get("off") else "chase", sg["tid"])
+                              else "off" if sg.get("off") else "chase", sg)
             if best is None:
                 return
             self.copy_open(pending.pop(best[1]), best[0], best[2])
@@ -743,12 +784,12 @@ class Replay:
         входил по этому сигналу — маржа (% капитала) и плечо — как у него: он
         брал данные трейдера с Hyperliquid в тот момент, бэктест их не знает."""
         if sg["wallet"] not in self.leaders_at(t):
-            self.skip("not_leader", sg["tid"])
+            self.skip("not_leader", sg)
             return None
         ins, side = sg["ins"], sg["side"]
         avail, eq = self.avail(t), self.eq_now(t)
         cap = eq / lv.MAX_OPEN   # стойло — треть капитала
-        his = self.live.sizes.get(sg["tid"]) if self.live is not None else None
+        his = self.live.sizes.get(sg["lkey"]) if self.live is not None and sg["lkey"] is not None else None
         if his is not None:
             margin, lev = eq * his[0] / 100, his[1]
             self.live_sizes += 1
@@ -762,16 +803,17 @@ class Replay:
         entry = o * (1 + side * self.slip(sg["inst"], t, n))
         sz = lv.contract_size(ins, n, entry)
         if avail <= 0 or sz <= 0:
-            self.skip("min_size", sg["tid"])
+            self.skip("min_size", sg)
             return None
         coins = float(sz) * coin_per_contract(ins, entry)
-        self.skip("entered", sg["tid"])
+        self.skip("entered", sg)
         cur = {"wallet": sg["wallet"], "coin": sg["coin"], "inst": sg["inst"], "ins": ins, "side": side, "scale": sg["scale"],
                "his_liq": his_liq(sg["after"], sg["lev_px"], sg["acct"], side) / sg["scale"],
                "his_prev": abs(sg["after"]), "his_max": sg["his_max"], "sz": sz, "coins": coins, "avg": entry,
                "entry_px": entry, "entry_t": t, "last_t": t, "fees": coins * entry * self.a.fee_taker / 100,
                "funding": 0.0, "realized": 0.0, "mae": 0.0, "notional": coins * entry,
                "lev": lev, "margin": coins * entry / lev, "tid": sg["tid"], "slot_cap": cap,
+               "seen_t": sg["lkey"][3] if sg["lkey"] is not None else 0,
                "margin_pct": round(coins * entry / lev / eq * 100, 3) if eq > 0 else 0.0}
         self.opens.append(cur)
         return cur
@@ -895,7 +937,8 @@ class Replay:
             cur["fees"] += cur["coins"] * px * self.a.fee_taker / 100
         pnl = cur["realized"] + cur["coins"] * side * (px - cur["avg"]) - cur["fees"] - cur["funding"]
         self.trades.append(Trade(cur["coin"], side, cur["entry_t"], t, cur["entry_px"], px, cur["notional"], pnl,
-                                 why, cur["mae"], cur["wallet"], cur["fees"], cur["funding"], cur["tid"], cur["margin_pct"]))
+                                 why, cur["mae"], cur["wallet"], cur["fees"], cur["funding"], cur["tid"], cur["seen_t"],
+                                 cur["margin_pct"]))
         if cur in self.opens:
             self.opens.remove(cur)
         if why != "открыта":
@@ -967,11 +1010,12 @@ def live_trades(live_dir: str, since: int) -> list[dict[str, Any]]:
 
 
 def reconcile(live: Sequence[dict[str, Any]], model: Sequence[Trade], now: int,
-              live_dec: dict[int, str] | None = None, model_dec: dict[int, str] | None = None) -> dict[str, Any]:
+              live_dec: dict[LKey, str] | None = None, model_dec: dict[LKey, str] | None = None) -> dict[str, Any]:
     """Сверка бэктеста с настоящими сделками бота за тот же период: пара —
-    тот же сигнал трейдера (его сделка tid), если он записан; у прежних
-    записей — та же бумага, сторона и трейдер, вход бэктеста не дальше
-    lv.COPY_WAIT_MS от входа бота — ближайший. Разницы — в %: вход и выход
+    тот же сигнал (трейдер, бумага, сторона и когда бот увидел его позицию —
+    sig_ts, у бэктеста — seen_t), если он записан; у прежних записей — та же
+    бумага, сторона и трейдер, вход бэктеста не дальше lv.COPY_WAIT_MS от
+    входа бота — ближайший. Разницы — в %: вход и выход
     (плюс — бэктест получил цену лучше бота), итог сделки (п. п. от номинала:
     бэктест минус бот). Сделки только у бэктеста — с первого входа бота.
     Точность (accuracy): решения — по сигналам из журнала бота, где решили
@@ -983,13 +1027,13 @@ def reconcile(live: Sequence[dict[str, Any]], model: Sequence[Trade], now: int,
     pairs: list[tuple[dict[str, Any], Trade | None]] = []
     for L in live:
         base = str(L["inst"]).split("-", 1)[0]
-        sig = L.get("sig_tid") if isinstance(L.get("sig_tid"), int) else None
+        sig = L.get("sig_ts") if isinstance(L.get("sig_ts"), int) else None
         best: tuple[int, int] | None = None
         for i, R in enumerate(closed):
             if i in used or R.side != L["side"] or R.wallet != L["wallet"] or core.okx_candidate(R.coin)[0] != base:
                 continue
-            if sig is not None and R.tid:
-                if R.tid == sig:
+            if sig is not None and R.seen_t:
+                if R.seen_t == sig:
                     best = (0, i)
                     break
                 continue

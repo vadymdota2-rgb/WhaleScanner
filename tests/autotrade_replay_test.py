@@ -685,26 +685,27 @@ class LiveAccuracyTest(ReplayBase):
                 "wallet": "0xt", **kw}
 
     def test_costs_and_delay_calibrated_from_live_bot(self) -> None:
-        """Не заданы явно — комиссии счёта OKX (state.fee_rate), задержка
-        решения — медиана «увидел сигнал минус его сделка» (12 с, от 5
-        сигналов), проскальзывание входа — медиана его входа против открытия
-        минуты (+0,1 %, от 3 сделок; влияние размера тогда 0)."""
-        dec = [{"at": T + i * MIN + 12_000, "tid": 90 + i, "ts": T + i * MIN, "wallet": "0xt", "coin": "BTC", "side": 1,
+        """Не заданы явно — комиссии счёта OKX (state.fee_rate), проскальзывание
+        входа — медиана его входа против открытия минуты (+0,1 %, от 3 сделок;
+        влияние размера тогда 0); задержка ведения копии — оценка (позиция
+        трейдера — раз в 30 с: в среднем 15 с)."""
+        dec = [{"at": T + i * MIN + 12_000, "ts": T + i * MIN, "wallet": "0xt", "coin": "BTC", "side": 1,
                 "code": "chase"} for i in range(5)]
         live = self.live({"fee_rate": {"taker": 0.04, "maker": -0.005, "at": 1}},
                          dec, [self.trade("BTC", T - (i + 1) * DAY, 100_100.0) for i in range(3)])
         r = self.go(self.copy(), step_price(100_000, []), live_dir=live, slippage=None, impact=None)
         cal = r["summary"]["calibration"]
         self.assertEqual((cal["fee_taker_pct"], cal["fee_maker_pct"], cal["delay_s"], cal["slippage_pct"], cal["impact_pct"]),
-                         (0.04, -0.005, 12.0, 0.1, 0.0))
-        self.assertEqual(set(cal["source"].values()), {"живой бот"})
-        self.assertEqual(cal["samples"], {"delay": 5, "slippage": 3})
+                         (0.04, -0.005, 15.0, 0.1, 0.0))
+        self.assertEqual(cal["source"], {"fee_taker": "живой бот", "fee_maker": "живой бот", "delay": "оценка",
+                                         "slippage": "живой бот", "impact": "живой бот"})
+        self.assertEqual(cal["samples"], {"delay": 0, "slippage": 3})
         [tr] = r["trades"]
         self.assertAlmostEqual(tr.entry_px, 100_100.0)
-        self.assertIn("комиссии 0.04 / -0.005 %, задержка решения 12.0 с (fee_taker — живой бот", r["text"])
+        self.assertIn("комиссии 0.04 / -0.005 %, задержка решения 15.0 с (fee_taker — живой бот", r["text"])
         cal = rp.calibrate(rp.parser().parse_args(["--fee-taker", "0.07"]), None, self.market_prices())
         self.assertEqual({k: cal[k] for k in ("fee_taker_pct", "fee_maker_pct", "delay_s", "slippage_pct", "impact_pct")},
-                         {"fee_taker_pct": 0.07, "fee_maker_pct": 0.02, "delay_s": 5, "slippage_pct": 0.05, "impact_pct": 0.5},
+                         {"fee_taker_pct": 0.07, "fee_maker_pct": 0.02, "delay_s": 15.0, "slippage_pct": 0.05, "impact_pct": 0.5},
                          "журналов нет — прежние оценки; заданное — как задано")
         self.assertEqual((cal["source"]["fee_taker"], cal["source"]["delay"]), ("задано", "оценка"))
 
@@ -715,18 +716,18 @@ class LiveAccuracyTest(ReplayBase):
         """Сигнал, который бот пропустил по внешней причине (ручная позиция
         владельца), — пропуск и в бэктесте; бот был выключен («Стоп») всё окно
         ожидания — «off»; вход бота — с его маржой (10 % капитала) и плечом
-        (3×). Сверка — по сигналу (tid), даже если время входа далеко:
-        решения, сделки и итог совпали — 100 %."""
+        (3×). Сверка — по сигналу (трейдер, бумага, сторона и когда бот увидел
+        позицию), даже если время входа далеко: решения, сделки и итог
+        совпали — 100 %."""
         btc = self.his("0xt", "BTC", T, 0, 0.5, "B", 100_000.0)
         eth = self.his("0xt", "ETH", T + 10 * MIN, 0, 0.5, "B", 100_000.0)
         eth_out = self.his("0xt", "ETH", T + 70 * MIN, 0.5, 0.5, "A", 100_000.0)
         sol = self.his("0xt", "SOL", T + 110 * MIN, 0, 0.5, "B", 100_000.0)
-        dec = [{"at": T + 5_000, "tid": btc[0], "ts": T, "wallet": "0xt", "coin": "BTC", "side": 1, "code": "manual_same"},
-               {"at": T + 10 * MIN + 5_000, "tid": eth[0], "ts": T + 10 * MIN, "wallet": "0xt", "coin": "ETH", "side": 1,
-                "code": "entered"}]
+        dec = [{"at": T + MIN, "ts": T + MIN, "wallet": "0xt", "coin": "BTC", "side": 1, "code": "manual_same"},
+               {"at": T + 11 * MIN, "ts": T + 11 * MIN, "wallet": "0xt", "coin": "ETH", "side": 1, "code": "entered"}]
         live = self.live({"on_log": [[T - DAY, True], [T + 100 * MIN, False], [T + 300 * MIN, True]]}, dec,
                          [self.trade("ETH", T + 300 * MIN, 100_000.0, px_out=100_000.0, pnl=-6.0, notional=6000.0,
-                                     sig_tid=eth[0], margin_pct=10.0, lev=3)])
+                                     sig_ts=T + 11 * MIN, margin_pct=10.0, lev=3)])
         r = self.go([*self.picked(), btc, eth, eth_out, sol], step_price(100_000, []), live_dir=live)
         [tr] = r["trades"]
         self.assertEqual((tr.coin, tr.tid, tr.margin_pct), ("ETH", eth[0], 10.0))
@@ -744,14 +745,57 @@ class LiveAccuracyTest(ReplayBase):
         сделки 0 %, итога для сравнения нет; журналов нет — точность «—»."""
         a = self.his("0xt", "BTC", T, 0, 0.5, "B", 100_000.0)
         b = self.his("0xt", "ETH", T + 5 * MIN, 0, 0.5, "B", 100_000.0)
-        dec = [{"at": T + 5_000, "tid": a[0], "ts": T, "wallet": "0xt", "coin": "BTC", "side": 1, "code": "entered"},
-               {"at": T + 5 * MIN, "tid": b[0], "ts": T + 5 * MIN, "wallet": "0xt", "coin": "ETH", "side": 1, "code": "chase"}]
-        live = self.live({}, dec, [self.trade("BTC", T + MIN, 100_000.0, sig_tid=a[0])])
+        dec = [{"at": T + MIN, "ts": T + MIN, "wallet": "0xt", "coin": "BTC", "side": 1, "code": "entered"},
+               {"at": T + 6 * MIN, "ts": T + 6 * MIN, "wallet": "0xt", "coin": "ETH", "side": 1, "code": "chase"}]
+        live = self.live({}, dec, [self.trade("BTC", T + MIN, 100_000.0, sig_ts=T + MIN)])
         r = self.go([*self.picked(), a, b], step_price(100_000, [(T, 0.01)]), live_dir=live)
         acc = r["summary"]["check"]["accuracy"]
         self.assertEqual((acc["decisions"], acc["decisions_same"], acc["decisions_pct"], acc["trades_pct"], acc["pnl_pct"]),
                          (2, 1, 50.0, 0.0, None))
         self.assertIn("итог —", r["text"])
+
+
+class ScanReplayTest(ReplayBase):
+    """Входы — только с опроса по кругу (как живой бот): новую позицию
+    трейдера бот видит на своём ближайшем визите к нему."""
+
+    def test_entry_on_bots_round_robin_visit(self) -> None:
+        """Трое отобранных — круг 3 минуты: позицию 0xu бот видит на его
+        визите (не на следующей минуте); открыл и закрыл до визита — бот её не
+        видел: сделки нет."""
+        rows = [*self.picked(), *self.picked("0xu"),
+                *(cls(900 + i, "0xv", "ETH", 1, self.day - (i + 1) * 2 * DAY, 5.0) for i in range(10))]
+        opened = self.his("0xu", "BTC", T, 0, 0.5, "B", 100_000.0)
+        closed = self.his("0xu", "BTC", T + 4 * MIN, 0.5, 0.5, "A", 100_000.0)
+        m = T // MIN + 1
+        visit = (m + (1 - m) % 3) * MIN   # 0xu — второй в круге (0xt, 0xu, 0xv)
+        self.assertGreater(visit, T)
+        self.assertLess(visit, T + 4 * MIN)
+        r = self.go([*rows, opened, closed], step_price(100_000, []))
+        [tr] = r["trades"]
+        self.assertEqual((tr.entry_t, tr.exit_t), (visit, T + 5 * MIN))
+        os.remove(self.db)
+        quick = self.his("0xv", "BTC", T, 0, 1.0, "B", 100_000.0)
+        gone = self.his("0xv", "BTC", T + 10_000, 1.0, 1.0, "A", 100_000.0)   # закрыл через 10 с — до визита к нему
+        r = self.go([*rows, quick, gone], step_price(100_000, []))
+        self.assertEqual((r["trades"], r["skips"].get("whale_out")), ([], 1))
+
+
+    def test_waits_two_hours_from_visit_not_from_his_trade(self) -> None:
+        """Цену ждём 2 часа с тех пор, как бот увидел позицию (визит по кругу),
+        как живой бот: трейдер, к которому бот приходит через 3 минуты, —
+        цена дошла через 2 ч 2 мин после его сделки: вход."""
+        rows = [*self.picked(), *self.picked("0xu"),
+                *(cls(900 + i, "0xv", "ETH", 1, self.day - (i + 1) * 2 * DAY, 5.0) for i in range(10))]
+        m = T // MIN + 1
+        far = max(("0xt", "0xu", "0xv"), key=lambda w: (["0xt", "0xu", "0xv"].index(w) - m) % 3)
+        visit = (m + (["0xt", "0xu", "0xv"].index(far) - m) % 3) * MIN
+        self.assertEqual(visit, T + 3 * MIN)
+        ok = T + 2 * 60 * MIN + 2 * MIN   # позже 2 часов от его сделки, раньше 2 часов от визита
+        r = self.go([*rows, self.his(far, "BTC", T, 0, 0.5, "B", 100_000.0)],
+                    step_price(100_000, [(T, 0.01), (ok, 0.0)]))
+        [tr] = r["trades"]
+        self.assertEqual((tr.wallet, tr.entry_t), (far, ok))
 
 
 class RiskReplayTest(ReplayBase):

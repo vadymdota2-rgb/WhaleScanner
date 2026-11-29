@@ -36,6 +36,16 @@ import autotrade_live as lv  # noqa: E402
 
 T0 = 1_800_000_000_000
 MIN = 60_000
+BOOK = object()   # Hyperliquid отвечает позициями из сделок трейдеров в сценарии (Base.his)
+
+
+class PrimedScan(dict):
+    """Опрос по кругу в сценариях: кошелёк, которого ещё не опрашивали, — как
+    будто в прошлый раз позиций не было (сценарий открывает позицию после
+    старта службы; первый опрос «только запомнить» проверяет свой тест)."""
+
+    def get(self, k, default=None):
+        return super().get(k, {})
 
 
 class FakeOkx:
@@ -189,12 +199,13 @@ def close_fill(path: str, tid: int, wallet: str, coin: str, code: int, ts: int, 
 
 
 class Base(unittest.TestCase):
-    """Сценарий: отобранный трейдер 0xt (10 закрытий в плюс до начала суток)
-    открыл позицию — сигнал копирования; Hyperliquid (поддельный) по
-    умолчанию не отвечает состоянием счёта — размер по его сделке в базе:
-    0,5 BTC по 100 000 при плече 10 и капитале 20 000 — его маржа 5 000 $ =
-    25 % капитала; у нас — 25 % доступной маржи 20 000 = 5 000 $ при плече
-    10× — 50 000 $ = 50 контрактов (изолированная маржа)."""
+    """Сценарий: отобранный трейдер 0xt (10 закрытий в плюс до начала суток —
+    в базе, для отбора) открыл позицию; Hyperliquid (поддельный) отвечает его
+    позициями из сделок сценария (his) — опрос по кругу видит её, сигнал;
+    в тестах опрос — на каждом шаге (SCAN_SEC = 0): 0,5 BTC по 100 000 при
+    плече 10 и капитале 20 000 — его маржа 5 000 $ = 25 % капитала; у нас —
+    25 % стойла (трети капитала 60 000 = 20 000) = 5 000 $ при плече 10× —
+    50 000 $ = 50 контрактов (изолированная маржа)."""
 
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -207,11 +218,13 @@ class Base(unittest.TestCase):
         self.tid = 5000
         self.ex = FakeOkx()
         self.logs: list[str] = []
-        self.hl_orders: object = []
+        self.hl_orders: object = BOOK
         self.hl_calls: list[dict] = []
-        sleep = mock.patch.object(lv.time, "sleep", lambda _s: None)
-        sleep.start()
-        self.addCleanup(sleep.stop)
+        self.book: dict[str, dict[str, list]] = {}   # кошелёк → бумага → [размер со знаком, средняя цена, плечо]
+        self.book_acct: dict[str, float] = {}
+        for patch in (mock.patch.object(lv.time, "sleep", lambda _s: None), mock.patch.object(lv, "SCAN_SEC", 0)):
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def on(self, value: bool = True) -> None:
         with open(os.path.join(self.dir, "switch.json"), "w") as f:
@@ -223,12 +236,33 @@ class Base(unittest.TestCase):
             raise self.hl_orders
         if callable(self.hl_orders):   # ответ по кошельку
             return self.hl_orders(payload)
+        if self.hl_orders is BOOK:
+            return self.book_state(payload)
         return self.hl_orders
+
+    def book_state(self, payload: dict) -> dict:
+        """Состояние счёта трейдера на Hyperliquid — из его сделок в сценарии."""
+        dex = payload.get("dex", "")
+        pos = [(c, p) for c, p in self.book.get(payload["user"], {}).items() if (c.split(":", 1)[0] if ":" in c else "") == dex]
+        return {"marginSummary": {"accountValue": repr(self.book_acct.get(payload["user"], 0.0))},
+                "assetPositions": [{"type": "oneWay", "position": {
+                    "coin": c, "szi": repr(p[0]), "entryPx": repr(p[1]), "leverage": {"type": "isolated", "value": p[2]},
+                    "marginUsed": repr(abs(p[0]) * p[1] / p[2])}} for c, p in pos]}
 
     def trader(self) -> lv.Trader:
         """Служба (новая или после перезапуска) на той же базе и каталоге."""
-        return lv.Trader(lv.Okx("KEY-x", "SECRET-very-private", "PASS-x", False, self.ex), lv.Signals(self.db), self.dir,
-                         clock=lambda: self.now, log=self.logs.append, hl=self.hl)
+        tr = lv.Trader(lv.Okx("KEY-x", "SECRET-very-private", "PASS-x", False, self.ex), lv.Signals(self.db), self.dir,
+                       clock=lambda: self.now, log=self.logs.append, hl=self.hl)
+        tr.scan_pos = PrimedScan()
+        one = tr.scan
+
+        def lap() -> list:
+            # Сценарии: за шаг — весь круг отобранных (порядок и «раз в минуту»
+            # проверяет test_scan_picked_on_hyperliquid_round_robin).
+            return [s for _ in range(max(1, len(tr.leaders))) for s in one()]
+
+        tr.scan = lap  # type: ignore[method-assign]
+        return tr
 
     def go(self, on: bool = True) -> lv.Trader:
         """Пустая база, отобранный трейдер 0xt, модуль включён."""
@@ -241,9 +275,21 @@ class Base(unittest.TestCase):
 
     def his(self, wallet: str, coin: str, start: float, sz: float, side: str, px: float, ago: int = 0,
             lev: int = 10, acct: float = 20_000.0) -> None:
-        """Сделка трейдера: позиция до неё start (монет, лонг > 0), размер, сторона (B/A)."""
+        """Сделка трейдера: позиция до неё start (монет, лонг > 0), размер, сторона
+        (B/A) — в базе (отбор) и в его позициях на Hyperliquid (book)."""
         self.tid += 1
         after = start + (sz if side == "B" else -sz)
+        b = self.book.setdefault(wallet, {})
+        cur = b.get(coin)
+        if abs(after) < 1e-12:
+            b.pop(coin, None)
+        elif cur is None or (cur[0] > 0) != (after > 0):
+            b[coin] = [after, px, lev]
+        else:
+            if abs(after) > abs(cur[0]):
+                cur[1] = (abs(cur[0]) * cur[1] + (abs(after) - abs(cur[0])) * px) / abs(after)
+            cur[0], cur[2] = after, lev
+        self.book_acct[wallet] = acct
         code = (1 if after > 0 else 2) if start == 0 or abs(after) > abs(start) else (3 if start > 0 else 4)
         con = sqlite3.connect(self.db)
         con.execute("INSERT INTO hl_fills(tid, wallet, coin, dir_code, ts, notional_nanos, sz, side, px, start_pos_nanos, "
@@ -302,12 +348,12 @@ class Base(unittest.TestCase):
         """Ордера входа (рыночные, метка wtin)."""
         return [o for o in self.ex.orders if str(o.get("clOrdId", "")).startswith("wtin")]
 
-    def state_hl(self, *pos: tuple[str, ...], acct: str = "10000") -> dict:
+    def state_hl(self, *pos: tuple[str, ...], acct: str = "10000", px: str = "100000") -> dict:
         """Ответ Hyperliquid clearinghouseState: позиции (бумага, szi[, цена
-        ликвидации[, плечо, маржа позиции]]) и капитал."""
+        ликвидации[, плечо, маржа позиции]]), их средняя цена входа и капитал."""
         return {"marginSummary": {"accountValue": acct},
                 "assetPositions": [{"type": "oneWay", "position": {
-                    "coin": p[0], "szi": p[1], "liquidationPx": p[2] if len(p) > 2 else None,
+                    "coin": p[0], "szi": p[1], "entryPx": px, "liquidationPx": p[2] if len(p) > 2 else None,
                     **({"leverage": {"type": "isolated", "value": int(p[3])}, "marginUsed": p[4]} if len(p) > 4 else {})}}
                     for p in pos]}
 
@@ -318,7 +364,8 @@ class Base(unittest.TestCase):
         shutil.rmtree(os.path.join(self.dir, "live"), ignore_errors=True)
         self.ex = FakeOkx()
         self.now = T0
-        self.hl_orders = []
+        self.hl_orders = BOOK
+        self.book, self.book_acct = {}, {}
 
 
 class SignTest(unittest.TestCase):
@@ -437,8 +484,8 @@ class TradeTest(Base):
         with open(os.path.join(self.dir, "live", "decisions.jsonl"), encoding="utf-8") as f:
             got = [json.loads(x) for x in f]
         self.assertEqual([(d["coin"], d["code"]) for d in got], [("BTC", "entered"), ("STX", "manual_same")])
-        self.assertEqual({k for d in got for k in d}, {"at", "tid", "ts", "wallet", "coin", "side", "code"})
-        self.assertEqual(got[0]["tid"], self.open()["sig_tid"])
+        self.assertEqual({k for d in got for k in d}, {"at", "ts", "wallet", "coin", "side", "code"})
+        self.assertEqual(got[0]["ts"], self.open()["sig_ts"], "сигнал — когда бот увидел его позицию")
         self.assertGreaterEqual(got[0]["at"], got[0]["ts"])
         st["on_log"] = [[1, True], "x", [2, "да"], [float("nan"), False]]
         with open(os.path.join(self.dir, "live", "state.json"), "w", encoding="utf-8") as f:
@@ -664,7 +711,8 @@ class ExitTest(Base):
         self.step(tr)
         [t] = self.trades()
         self.assertEqual((t["pnl"], t["fee"], t["funding"], t["why"]), (-7.5, -2.0, -0.5, "трейдер вышел"))
-        self.assertEqual((t["sig_tid"], t["margin_pct"], t["lev"]), (5011, 8.33, 10))
+        self.assertEqual((t["margin_pct"], t["lev"], t["sig_ts"]), (8.33, 10, T0), "когда бот увидел его позицию")
+        self.assertNotIn("sig_tid", t)
         self.assertGreater(t["sig_ts"], 0)
 
     def test_crash_before_record_keeps_copy(self) -> None:
@@ -927,11 +975,11 @@ class EeaTest(Base):
 
 class RejectTest(Base):
     def two(self) -> lv.Trader:
-        """Два трейдера: BTC (0xu) и STX свежее (0xt) — первым пробуем STX."""
+        """Два трейдера: BTC (0xt) и STX (0xu — опрошен позже, свежее) — первым пробуем STX."""
         tr = self.go()
         self.picked("0xu")
-        self.his("0xu", "BTC", 0, 0.5, "B", 100_000.0, ago=2 * MIN)
-        self.his("0xt", "STX", 0, 1000.0, "B", 0.5, ago=MIN)
+        self.his("0xt", "BTC", 0, 0.5, "B", 100_000.0, ago=2 * MIN)
+        self.his("0xu", "STX", 0, 1000.0, "B", 0.5, ago=MIN)
         tr.step()
         return tr
 
@@ -946,8 +994,8 @@ class RejectTest(Base):
         self.assertNotIn("entering", st)
         self.assertEqual(self.open()["inst"], "BTC-USDT-SWAP", "после отказа — следующий сигнал")
         self.assertTrue(any("исключена на 7 дней" in e for e in st["events"]))
-        stx = {"coin": "STX", "side": 1, "ts": self.now, "wallet": "0xt", "ref_px": 0.5,
-               "copy": {"wallet": "0xt", "his0": 10**12, "ts": self.now, "tid": 0, "px": 0.5, "acct": 0}}
+        stx = {"coin": "STX", "side": 1, "ts": self.now, "wallet": "0xu", "ref_px": 0.5,
+               "copy": {"wallet": "0xu", "his0": 10**12, "ts": self.now, "px": 0.5, "acct": 0}}
         tr.st["opens"], tr.positions = [], []
         self.assertIn("OKX не даёт торговать", tr.try_enter(stx))
         self.now += 3_600_000   # и через час (не 15-минутная пауза) — всё ещё исключена
@@ -1267,7 +1315,7 @@ class ReviewTest(Base):
 
     def test_missing_db_is_an_error_not_exit(self) -> None:
         with self.assertRaises(OSError):
-            lv.Signals(os.path.join(self.tmp.name, "нет.db")).copy_poll(self.now)
+            lv.Signals(os.path.join(self.tmp.name, "нет.db")).leader_results(0, self.now)
 
     def test_corrupted_state_file_does_not_stop_trading(self) -> None:
         """state.json испорчен (правка руками, обрыв): служба не падает на
@@ -1359,12 +1407,12 @@ class DefaultsTest(Base):
         with open(lv.__file__, encoding="utf-8") as f:
             tree = ast.parse(f.read())
         names = ("MAX_OPEN", "COPY_CHASE", "COPY_MIN_STEP", "MAKER_WAIT_MS", "LEVERAGE", "MARGIN_FRAC",
-                 "COPY_POLL_SEC", "COPY_WAIT_MS", "FRESH_MS", "MATCH_TOL", "OPENS_KEEP")
+                 "COPY_POLL_SEC", "COPY_WAIT_MS", "MATCH_TOL", "OPENS_KEEP", "SCAN_SEC")
         got = {x.id: ast.literal_eval(n.value) if isinstance(n.value, ast.Constant) else ast.unparse(n.value)
                for n in tree.body if isinstance(n, ast.Assign) for x in n.targets if isinstance(x, ast.Name) and x.id in names}
         self.assertEqual(got, {"MAX_OPEN": 3, "OPENS_KEEP": 12, "COPY_CHASE": 0.002, "COPY_MIN_STEP": 0.05,
                                "MAKER_WAIT_MS": 20000, "LEVERAGE": "core.COPY_MAX_LEV", "MARGIN_FRAC": 0.05, "COPY_POLL_SEC": 30,
-                               "COPY_WAIT_MS": "2 * 3600000", "FRESH_MS": "10 * 60000", "MATCH_TOL": 0.1},
+                               "COPY_WAIT_MS": "2 * 3600000", "MATCH_TOL": 0.1, "SCAN_SEC": 60},
                          "копирование трейдеров: до 3 позиций, изолированная маржа, плечо — его, "
                          "не выше 10×, вход по рынку не хуже 0,2 %, ждём 2 часа; выхода по времени нет")
         self.assertEqual(lv.core.COPY_MAX_LEV, 10)
@@ -1540,7 +1588,7 @@ class CopyTest(Base):
         """Трейдер: лонг 0,5 BTC по 100 000 при плече 10 и капитале 20 000 —
         его маржа 5 000 $ = 25 % капитала: у нас изолированная маржа — 25 %
         доступной (5 000 $) при плече 10 — 50 000 $ = 50 контрактов. Долил
-        на 50 % (из базы) — доливаем 25; закрыл половину — закрываем
+        на 50 % (по Hyperliquid) — доливаем 25; закрыл половину — закрываем
         половину; закрыл — выходим."""
         tr = self.go()
         self.his("0xt", "BTC", 0, 0.5, "B", 100_000.0, ago=MIN)
@@ -1580,7 +1628,7 @@ class CopyTest(Base):
         self.step(tr)
         last = self.market_orders()[-1]
         self.assertEqual((last["side"], last["sz"], last.get("reduceOnly"), last["tdMode"]), ("sell", "18.75", True, "isolated"))
-        self.assertTrue(any("трейдер 0xt… закрыл BTC — выходим вместе с ним" in e for e in self.state()["events"]))
+        self.assertTrue(any("трейдер 0xt… закрыл BTC (по Hyperliquid) — выходим вместе с ним" in e for e in self.state()["events"]))
         [t] = self.trades()
         self.assertEqual(t["why"], "трейдер вышел")
         self.assertAlmostEqual(t["pnl"], round(part + float(last["pnl"]), 4))
@@ -1593,22 +1641,6 @@ class CopyTest(Base):
         self.assertEqual(self.market_orders()[-1]["sz"], "10")
         self.assertEqual([c[2]["lever"] for c in self.ex.calls if c[1] == "/api/v5/account/set-leverage"], ["10", "3"])
         self.assertEqual(self.open()["lev"], 3)
-
-    def test_size_share_and_lev_from_db(self) -> None:
-        """Из его сделки в базе (Hyperliquid не ответил): его плечо 3, вся
-        позиция — больше капитала — у нас вся доступная × 3; половина капитала
-        — половина × 3; плечо 25 — у нас 10, маржа — его 2 000 $ из 20 000;
-        плечо неизвестно — 10, маржа — позиция / 10; капитала нет — 5 % × 10."""
-        for acct, sz, lev, want, lever in ((10_000.0, 1.0, 3, "60", "3"), (20_000.0, 0.3, 3, "30", "3"),
-                                           (20_000.0, 0.5, 25, "20", "10"), (20_000.0, 0.5, 0, "50", "10"),
-                                           (0.0, 1.0, 3, "10", "10")):
-            self.reset()
-            tr = self.go()
-            self.his("0xt", "BTC", 0, sz, "B", 100_000.0, ago=MIN, lev=lev, acct=acct)
-            tr.step()
-            [m] = self.market_orders()
-            self.assertEqual((m["sz"], m["tdMode"]), (want, "isolated"), (acct, sz, lev))
-            self.assertEqual([c[2]["lever"] for c in self.ex.calls if c[1] == "/api/v5/account/set-leverage"], [lever])
 
     def test_size_from_hl_and_adds_in_his_proportion(self) -> None:
         """С Hyperliquid при входе — его плечо 5, маржа позиции 2 000 $ при
@@ -1678,44 +1710,64 @@ class CopyTest(Base):
 
     def test_scan_picked_on_hyperliquid_round_robin(self) -> None:
         """Отобранные — прямо с Hyperliquid по кругу (правило владельца
-        29.11.2026): один кошелёк в минуту, по порядку, без ускорения (круг —
-        столько минут, сколько трейдеров), основная площадка. Первый опрос —
-        только запомнить позиции (0xv уже держал ETH — не сигнал); новая
-        позиция с прошлого опроса — сигнал дополнительно к базе: вход по его
-        средней цене с Hyperliquid, в журнале решений — «src: hl»."""
+        29.11.2026), единственный источник входов: один кошелёк в минуту, по
+        порядку, без ускорения (круг — столько минут, сколько трейдеров), за
+        визит — основная площадка и xyz. Первый опрос — только запомнить
+        позиции (0xv уже держал ETH — не сигнал); новая позиция с прошлого
+        опроса — сигнал: вход по его средней цене с Hyperliquid; вышел, пока
+        ждали цену, — сигнал снят на его следующем опросе."""
+        lap = lv.Trader.scan
         tr = self.go()
+        tr.scan = lap.__get__(tr)  # type: ignore[method-assign]
+        tr.scan_pos = {}
         self.picked("0xu")
         self.picked("0xv")
-        book = {"0xt": [], "0xu": [], "0xv": [("ETH", "2", "0", "10", "600")]}
+        book = {"0xt": [], "0xu": [], "0xv": [("ETH", "2", "0", "10", "600")], "0xv:xyz": [("xyz:XYZ100", "1")]}
 
         def answer(payload: dict) -> dict:
-            got = self.state_hl(*book[payload["user"]], acct="20000")
-            for ap in got["assetPositions"]:
-                ap["position"]["entryPx"] = "100000"
-            return got
+            key = payload["user"] + (":" + payload["dex"] if payload.get("dex") else "")
+            return self.state_hl(*book.get(key, []), acct="20000")
 
         self.hl_orders = answer
-        for _ in range(4):
+        with mock.patch.object(lv, "SCAN_SEC", 60):
+            for _ in range(4):
+                self.step(tr, 20_000)
+            self.assertEqual([(c["user"], c.get("dex", "")) for c in self.hl_calls],
+                             [("0xt", ""), ("0xt", "xyz"), ("0xu", ""), ("0xu", "xyz")], "раз в минуту: 0xt, через минуту 0xu")
+            for _ in range(9):
+                self.step(tr, 20_000)
+            self.assertEqual([c["user"] for c in self.hl_calls][::2], ["0xt", "0xu", "0xv", "0xt", "0xu"], "по кругу, по порядку")
+            self.assertEqual(self.state()["scan"], {"at": self.now, "wallet": "0xu", "wallets": 3, "ok": True})
+            self.assertEqual((self.market_orders(), tr.watch), ([], {}), "позиции первого опроса — не сигнал")
+            book["0xu"] = [("BTC", "0.5", "0", "10", "5000")]   # открыл BTC: 25 % капитала при 10×
+            self.ex.last["BTC-USDT-SWAP"] = 100_800.0             # цена хуже 0,2 % — ждём
+            while not tr.watch and len(self.hl_calls) < 40:
+                self.step(tr, 20_000)
+            self.assertEqual((list(tr.watch), self.market_orders()), ([("BTC", 1, "0xu")], []))
+            self.ex.last["BTC-USDT-SWAP"] = 100_000.0
             self.step(tr, 20_000)
-        users = [c["user"] for c in self.hl_calls]
-        self.assertEqual(users, ["0xt", "0xu"], "раз в минуту: 0xt, через минуту 0xu")
-        for _ in range(9):
-            self.step(tr, 20_000)
-        self.assertEqual([c["user"] for c in self.hl_calls], ["0xt", "0xu", "0xv", "0xt", "0xu"], "по кругу, по порядку")
-        self.assertTrue(all("dex" not in c for c in self.hl_calls))
-        self.assertEqual(self.state()["scan"], {"at": self.now, "wallet": "0xu", "wallets": 3, "ok": True})
-        self.assertEqual(self.market_orders(), [], "позиции первого опроса — не сигнал")
-        book["0xu"] = [("BTC", "0.5", "0", "10", "5000")]   # открыл BTC: 25 % капитала при 10×
-        while not self.market_orders() and len(self.hl_calls) < 20:
-            self.step(tr, 20_000)
-        [m] = self.market_orders()
-        self.assertEqual((m["instId"], m["side"], m["sz"]), ("BTC-USDT-SWAP", "buy", "50"), "25 % стойла 20 000 × 10")
-        self.assertEqual((self.open()["wallet"], self.open()["slot"]), ("0xu", 0))
+            [m] = self.market_orders()
+            self.assertEqual((m["instId"], m["side"], m["sz"]), ("BTC-USDT-SWAP", "buy", "50"), "25 % стойла 20 000 × 10")
+            self.assertEqual((self.open()["wallet"], self.open()["slot"]), ("0xu", 0))
+            book["0xv"] = [("ETH", "2", "0", "10", "600"), ("SOL", "-5", "0", "10", "600")]
+            self.ex.last["SOL-USDT-SWAP"] = 120.0   # нет на OKX — пропуск, но сигнал ждёт
+            self.ex.instr["SOL-USDT-SWAP"] = {**self.ex.instr["STX-USDT-SWAP"], "instId": "SOL-USDT-SWAP"}
+            while ("SOL", -1, "0xv") not in tr.watch and len(self.hl_calls) < 80:
+                self.step(tr, 20_000)
+            self.assertIn(("SOL", -1, "0xv"), tr.watch, "его средняя цена 100 000 против 120 на OKX — другой актив: ждёт")
+            book["0xv"] = [("ETH", "2", "0", "10", "600")]   # закрыл SOL, пока ждали
+            while ("SOL", -1, "0xv") in tr.watch and len(self.hl_calls) < 120:
+                self.step(tr, 20_000)
+            self.assertNotIn(("SOL", -1, "0xv"), tr.watch, "вышел — сигнал снят на его следующем опросе")
+            self.assertEqual(self.state()["last_skip"]["code"], "whale_out")
         with open(os.path.join(self.dir, "live", "decisions.jsonl"), encoding="utf-8") as f:
-            self.assertEqual([(d["wallet"], d["code"], d.get("src")) for d in map(json.loads, f)], [("0xu", "entered", "hl")])
+            codes = [(d["wallet"], d["coin"], d["code"]) for d in map(json.loads, f)]
+        self.assertIn(("0xu", "BTC", "entered"), codes)
+        self.assertEqual(codes[-1], ("0xv", "SOL", "whale_out"))
         self.hl_orders = ["мусор"]
-        for _ in range(3):
-            self.step(tr, 20_000)
+        with mock.patch.object(lv, "SCAN_SEC", 60):
+            for _ in range(3):
+                self.step(tr, 20_000)
         self.assertEqual(self.state()["scan"]["ok"], False, "сбой Hyperliquid — следующий кошелёк, ничего не сломано")
 
     def test_add_from_db_by_proportion_and_margin_limit(self) -> None:
@@ -1750,7 +1802,7 @@ class CopyTest(Base):
         self.assertEqual(len(self.market_orders()), 1, "за шаг — один вход")
         self.step(tr)
         self.assertEqual(sorted(m["instId"] for m in self.market_orders()), ["BTC-USDT-SWAP", "STX-USDT-SWAP"])
-        self.assertEqual(list(tr.watch), [("STX", 1, "0xz")], "вошли — эти сигналы сняты; не отобранный — не вход")
+        self.assertEqual(list(tr.watch), [], "вошли — эти сигналы сняты; не отобранного опрос по кругу не видит")
         self.assertNotIn("0xz", {o.get("wallet") for o in self.state()["opens"]})
 
     def test_flip_and_small_change(self) -> None:
@@ -1776,20 +1828,25 @@ class CopyTest(Base):
         self.assertEqual(self.market_orders()[-1]["sz"], "33.33")
 
     def test_add_to_old_position_is_no_signal(self) -> None:
-        """Долил в позицию, открытую раньше, — не новая позиция: не входим."""
+        """Долил в позицию, которая была у него и на прошлом опросе, — не новая
+        позиция: не входим; развернул — новая, входим."""
         tr = self.go()
+        tr.scan_pos = {"0xt": {"BTC": Decimal("0.5")}}
         self.his("0xt", "BTC", 0.5, 0.25, "B", 100_000.0, ago=MIN)
         tr.step()
-        self.assertEqual(self.market_orders(), [])
+        self.assertEqual((self.market_orders(), tr.watch), ([], {}))
+        self.his("0xt", "BTC", 0.75, 1.75, "A", 100_000.0)
+        self.step(tr)
+        self.assertEqual([(m["side"], m["instId"]) for m in self.market_orders()], [("sell", "BTC-USDT-SWAP")])
 
     def test_mirror_by_time_from_hl(self) -> None:
         """Раз в 30 с — его позиция с Hyperliquid: сработал его тейк на
-        половину — мы закрываем половину сразу, не дожидаясь базы; его сделка
-        в базе потом — второй раз не закрывает; позиции нет — выходим."""
+        половину — мы закрываем половину сразу; позиции нет — выходим."""
         tr = self.go()
         self.his("0xt", "BTC", 0, 0.5, "B", 100_000.0, ago=MIN)
-        self.hl_orders = self.state_hl(("ETH", "-3"), ("BTC", "0.5"))   # чужая бумага — первой: берём только свою
+        self.hl_orders = self.state_hl(("ETH", "-3"), ("BTC", "0.5"), acct="20000")   # чужая бумага — первой: берём только свою
         tr.step()
+        tr.scan = lambda: []   # дальше — только опрос позиции открытой копии  # type: ignore[method-assign]
         self.step(tr)
         self.assertEqual(self.hl_calls[-1], {"type": "clearinghouseState", "user": "0xt"})
         self.assertEqual(len(self.market_orders()), 1, "позиция та же — ничего")
@@ -1804,10 +1861,9 @@ class CopyTest(Base):
         tr.step()
         cut = self.market_orders()[-1]
         self.assertEqual((cut["side"], cut["sz"], cut.get("reduceOnly")), ("sell", "25", True))
-        self.his("0xt", "BTC", 0.5, 0.1, "A", 100_000.0, ago=5_000)     # база записала позже его первое закрытие (0,5 → 0,4)
+        self.his("0xt", "BTC", 0.5, 0.1, "A", 100_000.0, ago=5_000)     # в базе — его закрытие: для ведения копии не читается
         self.step(tr)
-        self.assertEqual((len(self.market_orders()), self.open()["size"]), (2, 25.0),
-                         "сделка из базы — раньше снимка Hyperliquid: уже учтена, назад не доливаем")
+        self.assertEqual((len(self.market_orders()), self.open()["size"]), (2, 25.0), "база бота — не источник")
         self.hl_orders = self.state_hl(("ETH", "-3"))
         self.step(tr)
         self.assertTrue(any("трейдер 0xt… закрыл BTC (по Hyperliquid) — выходим вместе с ним" in e for e in self.state()["events"]))
@@ -1845,13 +1901,14 @@ class CopyTest(Base):
             self.step(tr)
         self.assertTrue(any("трейдер 0xt… развернул xyz:XYZ100 (по Hyperliquid)" in e for e in self.state()["events"]))
 
-    def test_trader_gone_before_entry(self) -> None:
+    def test_opened_and_closed_between_visits_is_unseen(self) -> None:
+        """Открыл и закрыл между двумя опросами по кругу — бот этой позиции не
+        видел: сигнала нет (база бота для входов не читается)."""
         tr = self.go()
         self.his("0xt", "BTC", 0, 0.5, "B", 100_000.0, ago=2 * MIN)
         self.his("0xt", "BTC", 0.5, 0.5, "A", 100_000.0, ago=MIN)
         tr.step()
-        self.assertEqual(self.market_orders(), [])
-        self.assertEqual(self.state()["last_skip"]["code"], "whale_out")
+        self.assertEqual((self.market_orders(), tr.watch), ([], {}))
 
     def test_ninety_percent_closed_exits_all(self) -> None:
         """Закрыл 90 % позиции и больше (от самой большой за копию) —
@@ -1875,9 +1932,9 @@ class CopyTest(Base):
         self.assertEqual(t["why"], "трейдер вышел")
         self.assertIsNone(self.open())
 
-    def test_ninety_percent_closed_from_db_and_before_entry(self) -> None:
-        """Из базы: 0,5 → 0,05 — выходим целиком; по Hyperliquid при входе у
-        него осталось 10 % — не входим."""
+    def test_ninety_percent_closed_on_hyperliquid_exits_all(self) -> None:
+        """По Hyperliquid 0,5 → 0,05 (закрыл 90 %) — выходим целиком; правило
+        «закрыл 90 %» — целыми, по модулю."""
         tr = self.go()
         self.his("0xt", "BTC", 0, 0.5, "B", 100_000.0, ago=MIN)
         tr.step()
@@ -1885,14 +1942,6 @@ class CopyTest(Base):
         self.his("0xt", "BTC", 0.5, 0.45, "A", 100_000.0)
         self.step(tr)
         self.assertEqual((self.market_orders()[-1]["sz"], self.trades()[0]["why"]), ("50", "трейдер вышел"))
-        self.ex = FakeOkx()
-        os.remove(self.db)
-        shutil.rmtree(os.path.join(self.dir, "live"))
-        tr = self.go()
-        self.hl_orders = self.state_hl(("BTC", "0.05"))
-        self.his("0xt", "BTC", 0, 0.5, "B", 100_000.0, ago=MIN)
-        tr.step()
-        self.assertEqual((self.market_orders(), self.state()["last_skip"]["code"]), ([], "whale_out"))
         self.assertTrue(lv.core.copy_closed(10**8, 10**9) and not lv.core.copy_closed(10**8 + 1, 10**9))
         self.assertTrue(lv.core.copy_closed(-10**8, -10**9), "шорт — по модулю")
 
@@ -1971,42 +2020,23 @@ class CopyTest(Base):
                 self.assertEqual(tr.watch, {}, case)
             self.assertEqual(self.market_orders(), [], case)
 
-    def test_restart_picks_up_signals_of_last_two_hours(self) -> None:
-        """Служба перезапустилась (автодеплой): первый опрос — сделки за 2 часа
-        (его позиция 90 минут назад ждёт цену дальше), дальше — за 10 минут."""
-        tr = self.go()
-        self.ex.last["BTC-USDT-SWAP"] = 100_800.0
-        self.his("0xt", "BTC", 0, 0.5, "B", 100_000.0, ago=90 * MIN)
-        self.his("0xt", "STX", 0, 1000.0, "B", 0.5, ago=125 * MIN)     # старше 2 часов — нет
-        tr.step()
-        self.assertEqual(list(tr.watch), [("BTC", 1, "0xt")])
-        self.his("0xu", "STX", 0, 1000.0, "B", 0.5, ago=60 * MIN)       # записалась поздно — не сигнал
-        self.picked("0xu")
-        self.step(tr)
-        self.assertEqual(list(tr.watch), [("BTC", 1, "0xt")])
-        self.ex.last["BTC-USDT-SWAP"] = 100_000.0
-        self.step(tr)
-        self.assertEqual([m["instId"] for m in self.market_orders()], ["BTC-USDT-SWAP"])
-
     def test_trader_gone_by_hl_before_entry(self) -> None:
-        """В базе он ещё в лонге, а по Hyperliquid уже закрыл или развернул — не входим."""
+        """Опрос по кругу увидел его лонг, а при входе Hyperliquid показывает,
+        что он уже закрыл или развернул, — не входим."""
         for pos in ((("ETH", "1"),), (("BTC", "-0.5", "120000"),)):
-            self.ex = FakeOkx()
+            self.reset()
+            self.hl_calls.clear()
             tr = self.go()
-            self.hl_orders = self.state_hl(*pos)
             self.his("0xt", "BTC", 0, 0.5, "B", 100_000.0, ago=MIN)
+
+            def answer(payload: dict, pos: tuple = pos) -> object:
+                if len(self.hl_calls) <= len(lv.SCAN_DEXES):   # опрос по кругу — его лонг
+                    return self.book_state(payload)
+                return self.state_hl(*pos)
+
+            self.hl_orders = answer
             tr.step()
             self.assertEqual((self.market_orders(), self.state()["last_skip"]["code"]), ([], "whale_out"), pos)
-            os.remove(self.db)
-            shutil.rmtree(os.path.join(self.dir, "live"))
-
-    def test_db_error_while_following_keeps_position(self) -> None:
-        tr = self.go()
-        self.his("0xt", "BTC", 0, 0.5, "B", 100_000.0, ago=MIN)
-        tr.step()
-        with mock.patch.object(tr.sig, "wallet_fills", side_effect=sqlite3.OperationalError("занята")):
-            self.step(tr)
-        self.assertNotIn("exit", self.open())
 
     def test_failed_resize_retried_after_20_seconds(self) -> None:
         tr = self.go()
@@ -2036,9 +2066,8 @@ class CopyTest(Base):
         self.opened(tr)
         self.ex.rest = True
         self.ex.bid["BTC-USDT-SWAP"], self.ex.ask["BTC-USDT-SWAP"] = 99_990.0, 100_010.0
-        self.now += 1_000
         self.his("0xt", "BTC", 0.5, 0.5, "B", 100_000.0)   # долил вдвое — нам +50
-        self.step(tr, 0)
+        self.step(tr, 30_000)   # его позиция с Hyperliquid — раз в 30 с
         first = self.market_orders()[-1]
         self.assertEqual((first["ordType"], first["side"], first["px"], first["sz"]), ("post_only", "buy", "99990", "50"))
         self.step(tr, 10_000)
@@ -2067,7 +2096,7 @@ class CopyTest(Base):
         self.assertEqual((cut["ordType"], cut["side"], cut["px"], cut["sz"], cut.get("reduceOnly")),
                          ("post_only", "sell", "100010", "50", True))
         self.his("0xt", "BTC", 0.5, 0.5, "A", 100_000.0)
-        self.step(tr, 5_000)
+        self.step(tr, 30_000)   # следующий опрос его позиции — он вышел
         self.assertEqual(cut["state"], "canceled", "выход — сначала снять лимит подстройки")
         last = self.market_orders()[-1]
         self.assertEqual((last["ordType"], last["sz"], last.get("reduceOnly")), ("market", "100", True))
@@ -2423,33 +2452,19 @@ class BacktestServiceTest(unittest.TestCase):
 
 class SignalsDbTest(Base):
     def test_backtest_keeps_one_connection_service_opens_each_time(self) -> None:
-        """keep — одно соединение с базой на все запросы; без keep (служба) —
-        своё на каждый запрос."""
+        """База бота — только для отбора (и бэктеста): keep — одно соединение на
+        все запросы; без keep (служба) — своё на каждый запрос."""
         make_db(self.db, [])
         for keep, want in ((True, 1), (False, 3)):
             sig = lv.Signals(self.db, keep=keep)
             with mock.patch.object(lv.core, "open_ro", wraps=lv.core.open_ro) as opened:
                 for _ in range(3):
-                    sig.copy_poll(self.now)
+                    sig.leader_results(0, self.now)
             self.assertEqual(opened.call_count, want, keep)
             sig.close()
             sig.close()   # повторно — без ошибки
-
-    def test_copy_poll_first_back_2h_then_10_min_and_dedup(self) -> None:
-        """Первый опрос — за 2 часа, дальше — за 10 минут; одна сделка — один
-        сигнал; доливка, закрытие и спот — не сигналы; разворот — сигнал."""
-        make_db(self.db, [])
-        self.his("0xa", "BTC", 0, 1.0, "B", 100_000.0, ago=90 * MIN)
-        self.his("0xa", "BTC", 1.0, 0.5, "B", 100_000.0, ago=80 * MIN)      # доливка
-        self.his("0xb", "@107", 0, 1.0, "B", 10.0, ago=MIN)                 # спот
-        self.his("0xc", "ETH", 1.0, 3.0, "A", 3000.0, ago=MIN)              # разворот в шорт
-        sig = lv.Signals(self.db)
-        got = sig.copy_poll(self.now)
-        self.assertEqual([(s["wallet"], s["coin"], s["side"]) for s in got], [("0xa", "BTC", 1), ("0xc", "ETH", -1)])
-        self.assertEqual(got[1]["copy"]["his0"], 2 * 10**9)
-        self.assertEqual(sig.copy_poll(self.now), [], "повтор — не сигнал")
-        self.his("0xd", "BTC", 0, 1.0, "B", 100_000.0, ago=20 * MIN)        # записалась поздно
-        self.assertEqual(sig.copy_poll(self.now), [])
+        self.assertFalse(hasattr(lv.Signals, "copy_poll") or hasattr(lv.Signals, "wallet_fills"),
+                         "сигналы и ведение копий — только с Hyperliquid")
 
 
 if __name__ == "__main__":

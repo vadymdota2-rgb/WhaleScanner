@@ -105,7 +105,10 @@ class ScaleTest(unittest.TestCase):
             pnl = 5.0 if wi < top else r.choice([5.0, -1.0])
             w = f"0x{wi:04x}"
             pairs.append((ts, w, c, 1 if side == "B" else 2, sz, side, px, 0.0, 0.0))
-            pairs.append((ts + r.randrange(1, 3_600_000), w, c, 3 if side == "B" else 4, sz, "A" if side == "B" else "B", px,
+            # Отобранные держат до суток: опрос по кругу (при W трейдерах — круг W
+            # минут) видит их позиции; остальные — до часа.
+            hold = min(r.randrange(1, 24 * 3_600_000) if wi < top else r.randrange(1, 3_600_000), now - 60_000 - ts)
+            pairs.append((ts + hold, w, c, 3 if side == "B" else 4, sz, "A" if side == "B" else "B", px,
                           sz if side == "B" else -sz, pnl))
         rows = [(i + 1, w, c, code, ts, int(sz * px * 1e9), repr(sz), int(pnl * 1e9), "", side, repr(px), 0,
                  round(st * 1e9), 10, int(50_000e9))
@@ -132,9 +135,10 @@ class ScaleTest(unittest.TestCase):
         with open(os.path.join(out, "summary.json"), encoding="utf-8") as f:
             s = json.load(f)
         self.assertEqual((len(s["halves"]), "variants" in s), (2, False), "один расчёт — по текущим правилам")
-        # Трейдеры отобраны, повтор копирует: на полной базе — десятки сделок,
+        # Трейдеры отобраны, повтор копирует: на полной базе (600 отобранных — круг
+        # опроса 10 часов, свечи в кеше — за последние сутки) — несколько сделок,
         # на уменьшенной (мутационный прогон, AUTOTRADE_SCALE_ROWS) — хотя бы одна.
-        self.assertGreater(s["full"]["trades"], 10 if n >= 100_000 else 0, "трейдеры отобраны, повтор копирует")
+        self.assertGreater(s["full"]["trades"], 3 if n >= 100_000 else 0, "трейдеры отобраны, повтор копирует")
 
 if __name__ == "__main__":
     r = unittest.main(exit=False, verbosity=1).result

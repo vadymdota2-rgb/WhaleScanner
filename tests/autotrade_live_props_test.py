@@ -9,8 +9,8 @@
      сходится с его ценой (±10 %) и не хуже его входа больше чем на
      COPY_CHASE, размер не меньше минимума бумаги.
   2. Размер — ровно contract_size(маржа × плечо) по core.copy_size: его
-     доля капитала от стойла — трети нашего капитала (с Hyperliquid или из
-     его сделки в базе), плечо — его, не выше 10×; его данных нет — 5 %
+     доля капитала от стойла — трети нашего капитала (с Hyperliquid — нет
+     ответа, нет и сигнала), плечо — его, не выше 10×; его данных нет — 5 %
      стойла × 10×; маржа не больше стойла и доступной; плечо выставлено на
      OKX для изолированной маржи.
   3. Ордер — рыночный (без цены), изолированная маржа; объём — вниз по шагу.
@@ -85,12 +85,13 @@ class PropsTest(Base):
             his_sz = 10 ** r.uniform(-2, 3)
             acct = r.choice([0.0, 1000.0, 50_000.0, 10 ** r.uniform(2, 7)])
             lev_db = r.choice([0, 1, 3, 10, 20, 50])
-            # Hyperliquid: нет ответа / его позиция без плеча и маржи / с ними.
+            # Hyperliquid (единственный источник входов): нет ответа — нет сигнала;
+            # его позиция без плеча и маржи / с ними.
             hl_kind = r.choice(["none", "pos", "full", "full"])
             hl_lev, hl_margin, hl_acct = r.choice([1, 5, 10, 25, 40]), his_sz * ref / 10 * r.uniform(0.5, 2), 10 ** r.uniform(2, 7)
             self.hl_orders = [] if hl_kind == "none" else self.state_hl(
                 ("BTC", repr(side * his_sz), "0", *([str(hl_lev), repr(hl_margin)] if hl_kind == "full" else [])),
-                acct=repr(hl_acct))
+                acct=repr(hl_acct), px=repr(ref))
             make_db(self.db, [])
             tr = self.trader()
             self.picked()
@@ -103,13 +104,13 @@ class PropsTest(Base):
             if hl_kind == "full":
                 margin, lev = lv.core.copy_size(cap, int(his_sz * 1e9) / 1e9 * ref, hl_lev, hl_acct, hl_margin)
             else:
-                margin, lev = lv.core.copy_size(cap, int(his_sz * 1e9) / 1e9 * ref, lev_db, acct)
+                margin, lev = lv.core.copy_size(cap, int(his_sz * 1e9) / 1e9 * ref, 0, hl_acct)   # плечо неизвестно
             if margin <= 0:
                 margin, lev = cap * lv.MARGIN_FRAC, lv.LEVERAGE
             margin = min(margin, avail)
             notional = margin * lev
             want_sz = lv.contract_size(ins, notional, price)
-            should = (on and manual != "same" and avail > 0 and abs(price / ref - 1) <= lv.MATCH_TOL
+            should = (on and hl_kind != "none" and manual != "same" and avail > 0 and abs(price / ref - 1) <= lv.MATCH_TOL
                       and side * (price / ref - 1) <= lv.COPY_CHASE + lv.PX_EPS and want_sz > 0)
             ctx = f"случай {case}: side {side} price {price} ref {ref} eq {self.ex.eq} used {used} ct {ct_val} usd {ct_usd} " \
                   f"lot {lot} min {min_sz} on {on} ручная {manual} hl {hl_kind} {hl_lev} {hl_margin} {hl_acct} his {his_sz} " \
@@ -183,12 +184,12 @@ class FuzzTest(Base):
                 if r.random() < 0.5:
                     self.hl_orders = r.choice([rnd_garbage(r), OSError("нет связи"),
                                                self.state_hl(("BTC", rnd_garbage(r), rnd_garbage(r))),
-                                               self.state_hl(("BTC", repr(his if side == "B" else -his)))])
+                                               self.state_hl(("BTC", repr(his if side == "B" else -his)), acct="20000")])
                 if r.random() < 0.3:
                     d = r.choice([0.1, 0.25, his])
                     self.his("0xt", "BTC", his if side == "B" else -his, d, "A" if side == "B" else "B", 100_000.0, ago=-1)
                     his = round(his - d, 9)
-                known = bool(tr.st.get("opens"))
+                known = bool(tr.st.get("opens"))   # своя позиция до шага; вышли за шаг (wtex) — уже нет
                 before = len(self.ex.orders)
                 try:
                     tr.step()
@@ -202,7 +203,9 @@ class FuzzTest(Base):
                     cl = str(o.get("clOrdId", ""))
                     if cl.startswith("wtin"):
                         entries.append((o, known))
+                        known = True
                     elif cl.startswith(("wtex", "wtrd")):
+                        known = known and not cl.startswith("wtex")
                         # Последний вход по бумаге: трейдер мог развернуться — новый вход в другую сторону.
                         entry = next((e for e, _k in reversed(entries) if e["instId"] == o["instId"]), None)
                         self.assertIsNotNone(entry, f"случай {case}: выход без входа {o}")
