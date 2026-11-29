@@ -289,7 +289,7 @@ RP_MUTS = [
     ('        if his is not None:\n            margin, lev = eq', '        if False:\n            margin, lev = eq', "повтор: маржа и плечо — как у входа бота"),
     ('            if sig is not None and R.seen_t:', '            if False:', "сверка — по сигналу трейдера"),
     ('        return m * step if i is None else (m + (i - m) % len(self.leader_idx)) * step', '        return m * step', "повтор: позицию бот видит на своём визите по кругу"),
-    ('"ts": t, "ts_trade": ts,', '"ts": ts, "ts_trade": ts,', "повтор: ждём цену 2 часа с визита, а не с его сделки"),
+    ('"acct": acct, "lev": lev, "ts": t,', '"acct": acct, "lev": lev, "ts": ts,', "повтор: ждём цену 2 часа с визита, а не с его сделки"),
     ('    pick("impact", 0.0 if src["slippage"] == "живой бот" else None, 0.5)', '    pick("impact", None, 0.5)', "калибровка: проскальзывание бота — уже с влиянием размера"),
     ("        if isinstance(rows, list) and end <= self.now_ms:", "        if end <= self.now_ms:", "повтор: сбой сети не ложится в кеш"),
     ("                            got[int(k)] = [c for c in v if candle_ok(c)]", "                            got[int(k)] = v",

@@ -699,7 +699,7 @@ class LiveAccuracyTest(ReplayBase):
                          (0.04, -0.005, 15.0, 0.1, 0.0))
         self.assertEqual(cal["source"], {"fee_taker": "живой бот", "fee_maker": "живой бот", "delay": "оценка",
                                          "slippage": "живой бот", "impact": "живой бот"})
-        self.assertEqual(cal["samples"], {"delay": 0, "slippage": 3})
+        self.assertEqual(cal["samples"], {"slippage": 3})
         [tr] = r["trades"]
         self.assertAlmostEqual(tr.entry_px, 100_100.0)
         self.assertIn("комиссии 0.04 / -0.005 %, задержка решения 15.0 с (fee_taker — живой бот", r["text"])
@@ -730,7 +730,7 @@ class LiveAccuracyTest(ReplayBase):
                                      sig_ts=T + 11 * MIN, margin_pct=10.0, lev=3)])
         r = self.go([*self.picked(), btc, eth, eth_out, sol], step_price(100_000, []), live_dir=live)
         [tr] = r["trades"]
-        self.assertEqual((tr.coin, tr.tid, tr.margin_pct), ("ETH", eth[0], 10.0))
+        self.assertEqual((tr.coin, tr.seen_t, tr.margin_pct), ("ETH", T + 11 * MIN, 10.0))
         self.assertAlmostEqual(tr.notional, 18_000.0, msg="маржа 10 % капитала 60 000 и плечо 3× — как у входа бота")
         self.assertEqual((r["skips"]["manual_same"], r["skips"]["off"], r["skips"]["entered"]), (1, 1, 1))
         s = r["summary"]

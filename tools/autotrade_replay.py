@@ -479,7 +479,7 @@ def calibrate(a: argparse.Namespace, lg: LiveLog | None, prices: Prices) -> dict
     pick("slippage", round(min(1.0, max(0.0, median(slips))), 4) if len(slips) >= 3 else None, 0.05)
     pick("impact", 0.0 if src["slippage"] == "живой бот" else None, 0.5)
     return {"fee_taker_pct": a.fee_taker, "fee_maker_pct": a.fee_maker, "delay_s": a.delay, "slippage_pct": a.slippage,
-            "impact_pct": a.impact, "source": src, "samples": {"delay": 0, "slippage": len(slips)}}
+            "impact_pct": a.impact, "source": src, "samples": {"slippage": len(slips)}}
 
 
 def his_liq(pos: int, px: float, acct: int, side: int) -> float:
@@ -523,7 +523,6 @@ class Trade:
     wallet: str         # трейдер
     fees: float         # $ комиссий входа, подстроек и выхода (уже в pnl)
     funding: float = 0.0  # $ фандинга: плюс — заплатили, минус — получили (уже в pnl)
-    tid: int = 0          # его сделка — новая позиция (в базе)
     seen_t: int = 0       # пара в журнале живого бота: когда бот увидел эту позицию (0 — пары нет)
     margin_pct: float = 0.0   # наша маржа на входе, % капитала
 
@@ -644,7 +643,7 @@ class Replay:
                 "FROM hl_fills WHERE ts >= ? AND ts <= ? ORDER BY ts, tid", (since, until))
             done, last_note, last_save = 0, 0.0, time.time()
             while batch := rows.fetchmany(5000):
-                for tid, wallet, coin, code, ts, start, sz, side, px, lev, acct in batch:
+                for _tid, wallet, coin, code, ts, start, sz, side, px, lev, acct in batch:
                     done += 1
                     was = start if start is not None else 0 if code in (core.OPEN_LONG, core.OPEN_SHORT) else None
                     after = core.position_after(was, sz, side)
@@ -673,7 +672,7 @@ class Replay:
                     if after == 0 or (was != 0 and (was > 0) == (after > 0)):
                         continue   # не новая позиция
                     sig = self.copy_signal(key[0], key[1], after, lv.num(px), int(lv.num(acct)),
-                                           self.visit_at(key[0], int(ts)), int(ts), lv.num(lev), int(tid))
+                                           self.visit_at(key[0], int(ts)), int(ts), lv.num(lev))
                     if sig is not None:
                         pending[key] = sig
                 if time.time() - last_note > 2:
@@ -695,8 +694,8 @@ class Replay:
                        "requests": self.requests()})
 
     def copy_signal(self, wallet: str, coin: str, after: int, px: float, acct: int, t: int, ts: int,
-                    lev: float = 0.0, tid: int = 0) -> dict[str, Any] | None:
-        """Новая позиция трейдера (его сделка tid в ts; бот видит её на своём
+                    lev: float = 0.0) -> dict[str, Any] | None:
+        """Новая позиция трейдера (его сделка в ts; бот видит её на своём
         опросе по кругу — свеча t, visit_at) — ждущий сигнал с его точкой
         входа px; не отобран, живой бот пропустил его по внешней причине
         (ENV_CODES), бумаги нет на OKX или другой актив — причина пропуска в
@@ -729,8 +728,8 @@ class Replay:
             return None
         return {"wallet": wallet, "coin": coin, "inst": inst, "ins": ins, "side": side, "after": after, "lev_px": px,
                 # Ждём цену lv.COPY_WAIT_MS с тех пор, как бот увидел позицию (визит t), как живой бот.
-                "acct": acct, "lev": lev, "ts": t, "ts_trade": ts, "t": t, "lim": px / scale * (1 + side * lv.COPY_CHASE),
-                "his_max": abs(after), "scale": scale, "tid": tid, "lkey": lkey, "avg": px}
+                "acct": acct, "lev": lev, "ts": t, "t": t, "lim": px / scale * (1 + side * lv.COPY_CHASE),
+                "his_max": abs(after), "scale": scale, "lkey": lkey, "avg": px}
 
     def copy_wait(self, pending: dict[tuple[str, str], dict[str, Any]], until: int) -> None:
         """Ждущие сигналы — по свечам до until (не включая), пока есть место
@@ -812,7 +811,7 @@ class Replay:
                "his_prev": abs(sg["after"]), "his_max": sg["his_max"], "sz": sz, "coins": coins, "avg": entry,
                "entry_px": entry, "entry_t": t, "last_t": t, "fees": coins * entry * self.a.fee_taker / 100,
                "funding": 0.0, "realized": 0.0, "mae": 0.0, "notional": coins * entry,
-               "lev": lev, "margin": coins * entry / lev, "tid": sg["tid"], "slot_cap": cap,
+               "lev": lev, "margin": coins * entry / lev, "slot_cap": cap,
                "seen_t": sg["lkey"][3] if sg["lkey"] is not None else 0,
                "margin_pct": round(coins * entry / lev / eq * 100, 3) if eq > 0 else 0.0}
         self.opens.append(cur)
@@ -937,7 +936,7 @@ class Replay:
             cur["fees"] += cur["coins"] * px * self.a.fee_taker / 100
         pnl = cur["realized"] + cur["coins"] * side * (px - cur["avg"]) - cur["fees"] - cur["funding"]
         self.trades.append(Trade(cur["coin"], side, cur["entry_t"], t, cur["entry_px"], px, cur["notional"], pnl,
-                                 why, cur["mae"], cur["wallet"], cur["fees"], cur["funding"], cur["tid"], cur["seen_t"],
+                                 why, cur["mae"], cur["wallet"], cur["fees"], cur["funding"], cur["seen_t"],
                                  cur["margin_pct"]))
         if cur in self.opens:
             self.opens.remove(cur)
