@@ -1306,7 +1306,7 @@ class DefaultsTest(Base):
                  if isinstance(x, ast.Name) and (x.id.startswith(("LEADER_", "TRADER_", "COPY_")))}
         self.assertEqual(rules, {"LEADER_DAYS": "30", "TRADER_MIN_TRADES": "5", "TRADER_MAX_TRADES": "200",
                                  "TRADER_WINRATE": "80", "TRADER_MAX_HOLD_MS": "7 * 24 * 3600000", "TRADER_MIN_AGE_DAYS": "14",
-                                 "TRADER_MIN_DAYS": "5", "TRADER_MIN_PF": "2.0",
+                                 "TRADER_MIN_DAYS": "2", "TRADER_MIN_PF": "2.0",
                                  "COPY_CLOSE_PCT": "90", "COPY_MMR": "0.005", "COPY_RISK": "0.2"})
         for gone in ("FILTERS", "LEADERS_ONLY", "WHALE_EXIT", "COPY", "TP", "CHASE", "MA_REQUIRED", "MIN_WHALE_USD",
                      "COIN_PAUSE_MS", "LOSS_STREAK", "SIGNAL_MS", "WINDOW_MS"):
@@ -1414,24 +1414,24 @@ class CopyTest(Base):
             "ok": t(10, 10, hold=7 * day), "max": t(200, 200), "few": t(4, 4), "five": t(5, 5), "bot": t(201, 201),
             "r80": t(10, 8, minus=1.0), "r795": t(200, 159, minus=1.0), "long": t(10, 10, hold=7 * day + 1),
             "new": t(10, 10, first=-13 * day), "age14": t(10, 10, first=-14 * day),
-            "burst": t(10, 10, days=4), "days5": t(10, 10, days=5), "liq": t(10, 10, liq=1),
+            "burst": t(10, 10, days=1), "days2": t(10, 10, days=2), "liq": t(10, 10, liq=1),
             "pf": t(10, 9, plus=9.0, minus=5.0), "pf2": t(10, 9, plus=10.0, minus=5.0), "none": t(0, 0, plus=0.0)}, 0)
-        self.assertEqual(sorted(pick), ["age14", "days5", "five", "max", "ok", "pf2", "r80"],
+        self.assertEqual(sorted(pick), ["age14", "days2", "five", "max", "ok", "pf2", "r80"],
                          "5–200 закрытий, винрейт от 80 % точно (79,5 % — нет), позиции закрыты за сутки; не «залётный»: "
-                         "торгует от 14 дней, закрытия в 5 разных днях, ни одной ликвидации, плюсов вдвое больше минусов")
+                         "торгует от 14 дней, закрытия в 2 разных днях, ни одной ликвидации, плюсов вдвое больше минусов")
         funnel = lv.core.trader_funnel({
             "ok": t(10, 10, hold=7 * day), "max": t(200, 200), "few": t(4, 4), "five": t(5, 5), "bot": t(201, 201),
             "r80": t(10, 8, minus=1.0), "r795": t(200, 159, minus=1.0), "long": t(10, 10, hold=7 * day + 1),
             "new": t(10, 10, first=-13 * day), "age14": t(10, 10, first=-14 * day),
-            "burst": t(10, 10, days=4), "days5": t(10, 10, days=5), "liq": t(10, 10, liq=1),
+            "burst": t(10, 10, days=1), "days2": t(10, 10, days=2), "liq": t(10, 10, liq=1),
             "pf": t(10, 9, plus=9.0, minus=5.0), "pf2": t(10, 9, plus=10.0, minus=5.0), "none": t(0, 0, plus=0.0),
             "pfliq": t(10, 9, plus=9.0, minus=5.0, liq=1)}, 0)
         self.assertEqual(funnel["steps"], [["все кошельки с закрытиями", 17], ["5–200 закрытий", 14], ["винрейт от 80 %", 13],
                                            ["позиции не дольше 7 дней", 12], ["торгует от 14 дней", 11],
-                                           ["закрытия в 5 разных днях", 10], ["без ликвидаций", 8],
+                                           ["закрытия в 2 разных днях", 10], ["без ликвидаций", 8],
                                            ["плюсов не меньше 2 × минусов", 7]],
                          "по шагам — сколько прошло правило и все прежние; последний — отобранные")
-        self.assertEqual(funnel["without"], [["торгует от 14 дней", 8], ["закрытия в 5 разных днях", 8],
+        self.assertEqual(funnel["without"], [["торгует от 14 дней", 8], ["закрытия в 2 разных днях", 8],
                                              ["без ликвидаций", 8], ["плюсов не меньше 2 × минусов", 8]],
                          "без одного правила «залётных» — сколько было бы (pfliq не прошёл бы и так: два правила)")
         with mock.patch.object(lv.core, "TRADER_WINRATE", 80):   # и вручную — тот же порог
@@ -1964,13 +1964,13 @@ class CopyTest(Base):
 
     def test_only_past_30_days_count(self) -> None:
         """Сделки до 30 дней до начала суток и сегодняшние — не в отборе: в
-        окне закрытия в 4 днях (нужно 5), ещё 2 дня — старше окна, 1 —
+        окне закрытия в 1 дне (нужно 2), второй день — либо старше окна, либо
         сегодня (до «сейчас»). Наступили новые сутки — сегодняшние в окне."""
         make_db(self.db, [])
         tr = self.trader()
         day = lv.core.DAY_MS
         for i in range(8):
-            close_fill(self.db, 300 + i, "0xb", "DOGE", 3, self.day - (19 + i // 2) * day + i * MIN, 5.0)   # в окне, в 4 днях
+            close_fill(self.db, 300 + i, "0xb", "DOGE", 3, self.day - 19 * day + i * MIN, 5.0)   # в окне, в 1 дне
         for i in range(2):
             close_fill(self.db, 100 + i, "0xb", "ETH", 3, self.day - (31 + i) * day, 5.0)   # старше 30 дней
             close_fill(self.db, 200 + i, "0xb", "SOL", 3, self.day + (i + 1) * MIN, 5.0)    # сегодня — будущее для отбора
@@ -1979,12 +1979,12 @@ class CopyTest(Base):
         tr.step()
         self.assertEqual(self.state()["leaders"]["count"], 0)
         funnel = self.state()["leaders"]["funnel"]
-        self.assertEqual(funnel["steps"][-4:-1], [["торгует от 14 дней", 1], ["закрытия в 5 разных днях", 0], ["без ликвидаций", 0]],
+        self.assertEqual(funnel["steps"][-4:-1], [["торгует от 14 дней", 1], ["закрытия в 2 разных днях", 0], ["без ликвидаций", 0]],
                          "видно, какое правило отсеяло")
-        self.assertEqual(funnel["without"][1], ["закрытия в 5 разных днях", 1])
+        self.assertEqual(funnel["without"][1], ["закрытия в 2 разных днях", 1])
         self.assertTrue(any("отбор по шагам: все кошельки с закрытиями 1 → 5–200 закрытий 1 →" in e and
-                            "без «закрытия в 5 разных днях» — 1" in e for e in self.state()["events"]))
-        self.now += day   # новые сутки — новый список: вчерашние закрытия — пятый день
+                            "без «закрытия в 2 разных днях» — 1" in e for e in self.state()["events"]))
+        self.now += day   # новые сутки — новый список: вчерашние закрытия — второй день
         tr.step()
         self.assertEqual(self.state()["leaders"]["count"], 1)
         self.assertEqual(self.state()["leaders"]["funnel"]["steps"][-1], ["плюсов не меньше 2 × минусов", 1])
