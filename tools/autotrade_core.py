@@ -71,11 +71,11 @@ def okx_candidate(coin: str) -> tuple[str, float]:
 # Против «залётных» (правило владельца 29.11.2026: «недавно торганул 6 раз в
 # плюс, а потом его ликвидировало»): торгует давно — первая сделка не позже
 # TRADER_MIN_AGE_DAYS до суток отбора; не одним заходом — закрытия в
-# TRADER_MIN_DAYS разных днях; закрытий — от TRADER_MIN_TRADES (было 5); ни
+# TRADER_MIN_DAYS разных днях; закрытий — от TRADER_MIN_TRADES (5; 10 — снято владельцем); ни
 # одной ликвидации за окно; прибыль закрытий — не меньше TRADER_MIN_PF ×
 # убытков (9 мелких плюсов не прячут один огромный минус).
 LEADER_DAYS = 30
-TRADER_MIN_TRADES = 10
+TRADER_MIN_TRADES = 5
 TRADER_MAX_TRADES = 200
 TRADER_WINRATE = 90
 TRADER_MAX_HOLD_MS = 24 * 3_600_000

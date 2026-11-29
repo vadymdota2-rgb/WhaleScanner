@@ -1309,7 +1309,7 @@ class DefaultsTest(Base):
             core_tree = ast.parse(f.read())
         rules = {x.id: ast.unparse(n.value) for n in core_tree.body if isinstance(n, ast.Assign) for x in n.targets
                  if isinstance(x, ast.Name) and (x.id.startswith(("LEADER_", "TRADER_", "COPY_")))}
-        self.assertEqual(rules, {"LEADER_DAYS": "30", "TRADER_MIN_TRADES": "10", "TRADER_MAX_TRADES": "200",
+        self.assertEqual(rules, {"LEADER_DAYS": "30", "TRADER_MIN_TRADES": "5", "TRADER_MAX_TRADES": "200",
                                  "TRADER_WINRATE": "90", "TRADER_MAX_HOLD_MS": "24 * 3600000", "TRADER_MIN_AGE_DAYS": "14",
                                  "TRADER_MIN_DAYS": "5", "TRADER_MIN_PF": "2.0",
                                  "COPY_CLOSE_PCT": "90", "COPY_MMR": "0.005", "COPY_RISK": "0.2"})
@@ -1413,13 +1413,13 @@ class CopyTest(Base):
               plus: float = 10.0, minus: float = 0.0) -> list[float]:
             return [n, w, plus - minus, hold, first, days, liq, plus, minus]
         pick = lv.core.pick_traders({
-            "ok": t(10, 10, hold=day), "max": t(200, 200), "few": t(9, 9), "bot": t(201, 201),
+            "ok": t(10, 10, hold=day), "max": t(200, 200), "few": t(4, 4), "five": t(5, 5), "bot": t(201, 201),
             "r90": t(10, 9, minus=1.0), "r895": t(200, 179, minus=1.0), "long": t(10, 10, hold=day + 1),
             "new": t(10, 10, first=-13 * day), "age14": t(10, 10, first=-14 * day),
             "burst": t(10, 10, days=4), "days5": t(10, 10, days=5), "liq": t(10, 10, liq=1),
             "pf": t(10, 9, plus=9.0, minus=5.0), "pf2": t(10, 9, plus=10.0, minus=5.0), "none": t(0, 0, plus=0.0)}, 0)
-        self.assertEqual(sorted(pick), ["age14", "days5", "max", "ok", "pf2", "r90"],
-                         "10–200 закрытий, винрейт от 90 % точно (89,5 % — нет), позиции закрыты за сутки; не «залётный»: "
+        self.assertEqual(sorted(pick), ["age14", "days5", "five", "max", "ok", "pf2", "r90"],
+                         "5–200 закрытий, винрейт от 90 % точно (89,5 % — нет), позиции закрыты за сутки; не «залётный»: "
                          "торгует от 14 дней, закрытия в 5 разных днях, ни одной ликвидации, плюсов вдвое больше минусов")
         with mock.patch.object(lv.core, "TRADER_WINRATE", 80):
             self.assertEqual(sorted(lv.core.pick_traders({"a": t(10, 8, minus=1.0), "b": t(200, 159, minus=1.0)}, 0)), ["a"],
