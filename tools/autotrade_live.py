@@ -1176,10 +1176,9 @@ class Trader:
         cp["his_now"] = int(abs(szi) * core.NANOS)
         return ""
 
-    def _hl_pos(self, wallet: str, coin: str) -> tuple[Decimal, float, float, float, float] | None:
+    def _hl_pos(self, wallet: str, coin: str) -> tuple[Decimal, float, float, float] | None:
         """Позиция кошелька по бумаге прямо с Hyperliquid: (размер со знаком,
-        цена ликвидации, плечо, маржа позиции $, капитал $ — 0, если чего-то
-        нет). Не ответил или ответ не похож на состояние счёта — None (как
+        плечо, маржа позиции $, капитал $ — 0, если чего-то нет). Не ответил или ответ не похож на состояние счёта — None (как
         было: позицию по сбою не закрываем)."""
         try:
             got = self.hl({"type": "clearinghouseState", "user": wallet,
@@ -1190,7 +1189,7 @@ class Trader:
         if not (isinstance(got, dict) and isinstance(got.get("marginSummary"), dict)
                 and isinstance(got.get("assetPositions"), list)):
             return None
-        szi, liq, lev, margin = Decimal(0), 0.0, 0.0, 0.0
+        szi, lev, margin = Decimal(0), 0.0, 0.0
         acct = max(0.0, num(got["marginSummary"].get("accountValue")))
         for ap in got["assetPositions"]:
             pos = ap.get("position") if isinstance(ap, dict) else None
@@ -1201,11 +1200,10 @@ class Trader:
                     return None   # размер — мусор: как было
                 if not szi.is_finite():
                     return None
-                liq = max(0.0, num(pos.get("liquidationPx")))
                 lv_ = pos.get("leverage")
                 lev = max(0.0, num(lv_.get("value"))) if isinstance(lv_, dict) else 0.0
                 margin = max(0.0, num(pos.get("marginUsed")))
-        return szi, liq, lev, margin, acct
+        return szi, lev, margin, acct
 
     def _copy_resize(self, op: dict[str, Any], target: float, his: float = 0.0) -> str:
         """Наш объём — к target контрактов (на шаге бумаги) лимитным ордером
@@ -1486,8 +1484,8 @@ class Trader:
         if hl is not None:
             cp["his_now"] = cp["his_prev"] = his_hl
         his_n = int(cp["his0"]) / NANOS * num(cp.get("px"))
-        if hl is not None and hl[2] > 0 and hl[3] > 0 and hl[4] > 0:   # с Hyperliquid — всё сразу
-            margin, lev = core.copy_size(avail, his_n, hl[2], hl[4], hl[3])
+        if hl is not None and hl[1] > 0 and hl[2] > 0 and hl[3] > 0:   # с Hyperliquid — всё сразу
+            margin, lev = core.copy_size(avail, his_n, hl[1], hl[3], hl[2])
         else:
             margin, lev = core.copy_size(avail, his_n, num(cp.get("lev")), num(cp.get("acct")) / NANOS)
         if margin <= 0:

@@ -307,8 +307,10 @@ class CopyReplayTest(ReplayBase):
         rows = [*self.picked(), *self.picked("0xu"),
                 self.his("0xz", "ETH", T - 3 * MIN, 0, 1.0, "B", 3000.0),
                 self.his("0xt", "BTC", T, 0, 1.0, "B", 100_000.0, lev=10, acct=40_000.0),
-                self.his("0xu", "ETH", T + 3 * MIN, 0, 1.0, "B", 3000.0)]
+                self.his("0xu", "ETH", T + 3 * MIN, 0, 1.0, "B", 3000.0),
+                self.his("0xw", "SOL", T + 4 * MIN, 0, 10.0, "B", 2850.0)]   # не отобран, цена так и не дошла
         r = self.go(rows, lambda c, ts: 100_000.0 if c.startswith("BTC") else 3000.0)
+        self.assertEqual(r["skips"].get("chase", 0), 0, "не отобранный — пропуск сразу, а не ожидание цены")
         got = {t.coin: t for t in r["trades"]}
         self.assertEqual(sorted(got), ["BTC", "ETH"])
         self.assertTrue(all(t.why == "открыта" for t in got.values()), "не вышли — держим до конца периода")
