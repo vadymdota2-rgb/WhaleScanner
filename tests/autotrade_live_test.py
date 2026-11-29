@@ -1287,7 +1287,7 @@ class DefaultsTest(Base):
         rules = {x.id: ast.unparse(n.value) for n in core_tree.body if isinstance(n, ast.Assign) for x in n.targets
                  if isinstance(x, ast.Name) and (x.id.startswith(("LEADER_", "TRADER_", "COPY_")))}
         self.assertEqual(rules, {"LEADER_DAYS": "30", "TRADER_MIN_TRADES": "5", "TRADER_MAX_TRADES": "200",
-                                 "TRADER_WINRATE": "100", "TRADER_MAX_HOLD_MS": "24 * 3600000",
+                                 "TRADER_WINRATE": "90", "TRADER_MAX_HOLD_MS": "24 * 3600000",
                                  "COPY_CLOSE_PCT": "90", "COPY_MMR": "0.005", "COPY_RISK": "0.2"})
         for gone in ("FILTERS", "LEADERS_ONLY", "WHALE_EXIT", "COPY", "TP", "CHASE", "MA_REQUIRED", "MIN_WHALE_USD",
                      "COIN_PAUSE_MS", "LOSS_STREAK", "SIGNAL_MS", "WINDOW_MS"):
@@ -1340,7 +1340,7 @@ class RiskTest(Base):
 
 class CopyTest(Base):
     """Копирование трейдеров (правило владельца 28.11.2026, ночь): трейдеры —
-    как рейтинг во вкладке (5–200 закрытий за 30 дней, винрейт 100 %),
+    как рейтинг во вкладке (5–200 закрытий за 30 дней, винрейт от 90 %),
     позиции не дольше суток; одна позиция за раз; плечо всегда 10×, размер —
     чтобы наша ликвидация совпала с его (его цены ликвидации нет — по его
     фактическому плечу); доливки — так же, частичные закрытия — в той же
@@ -1368,11 +1368,12 @@ class CopyTest(Base):
                           "0xd": [1, 0, 0.0, 0], "0xe": [1, 0, 0.0, 0], "0xf": [1, 1, 1.0, 2 * h], "0xg": [1, 1, 1.0, 29 * h]},
                          "долгая — шорт 25 ч до разворота; лонг после разворота держится 5 ч; 0xc открыт 30 ч")
         day = 24 * h
-        pick = lv.core.pick_traders({"ok": [5, 5, 1.0, day], "all": [7, 7, 3.0, 0], "r995": [200, 199, 5.0, 0],
+        pick = lv.core.pick_traders({"ok": [5, 5, 1.0, day], "all": [7, 7, 3.0, 0], "r895": [200, 179, 5.0, 0],
                                      "max": [200, 200, 1.0, 0], "few": [4, 4, 1.0, 0], "bot": [201, 201, 1.0, 0],
-                                     "low": [10, 9, 9.0, 0], "long": [10, 10, 9.0, day + 1], "none": [0, 0, 0.0, 0]})
-        self.assertEqual(sorted(pick), ["all", "max", "ok"],
-                         "5–200 закрытий, винрейт 100 % точно (99,5 % — нет, хоть во вкладке и «100 %»), "
+                                     "r90": [10, 9, 9.0, 0], "r89": [100, 89, 9.0, 0], "long": [10, 10, 9.0, day + 1],
+                                     "none": [0, 0, 0.0, 0]})
+        self.assertEqual(sorted(pick), ["all", "max", "ok", "r90"],
+                         "5–200 закрытий, винрейт от 90 % точно (89,5 % — нет, хоть во вкладке и «90 %»), "
                          "позиции закрыты в течение суток")
         with mock.patch.object(lv.core, "TRADER_WINRATE", 80):
             self.assertEqual(sorted(lv.core.pick_traders({"a": [5, 4, 1.0, 0], "b": [200, 159, 1.0, 0]})), ["a"],
@@ -1411,13 +1412,14 @@ class CopyTest(Base):
 
     def test_selection_from_db(self) -> None:
         """Отбор из базы: позиция 25 ч — не трейдер дня; забаненный бот — нет;
-        винрейт 90 % — нет (только 100 %)."""
+        винрейт 90 % — да, 80 % — нет."""
         make_db(self.db, [])
         tr = self.trader()
         self.picked("0xt")
         self.picked("0xbot")
         self.picked("0xlong")
-        self.picked("0x90", wins=9)   # 90 % — уже не отбирается
+        self.picked("0x90", wins=9)   # 90 % — отбирается
+        self.picked("0x80", wins=8)   # 80 % — нет
         h = lv.core.HOUR_MS
         con = sqlite3.connect(self.db)
         con.execute("CREATE TABLE hl_banned (wallet TEXT PRIMARY KEY, banned_at INTEGER, trades INTEGER)")
@@ -1431,7 +1433,7 @@ class CopyTest(Base):
         self.on()
         tr.step()
         st = self.state()["leaders"]
-        self.assertEqual((st["count"], [w["wallet"] for w in st["top"]]), (1, ["0xt"]))
+        self.assertEqual((st["count"], [w["wallet"] for w in st["top"]]), (2, ["0xt", "0x90"]), "лучшие — первыми")
         self.assertEqual((st["top"][0]["trades"], st["top"][0]["wins"], st["top"][0]["hold_h"]), (10, 10, 0.0))
 
     def test_copy_size_lev_and_follow(self) -> None:
@@ -1916,7 +1918,7 @@ class CopyTest(Base):
         self.now += lv.core.DAY_MS   # новые сутки — новый список
         tr.step()
         self.assertEqual(self.state()["leaders"]["count"], 1)
-        self.assertTrue(any("трейдеры на сутки: 1 из 1 кошельков" in e and "винрейт 100 %" in e for e in self.state()["events"]))
+        self.assertTrue(any("трейдеры на сутки: 1 из 1 кошельков" in e and "винрейт 90 %" in e for e in self.state()["events"]))
 
     def test_list_once_a_day_and_db_failure_keeps_list(self) -> None:
         tr = self.go()

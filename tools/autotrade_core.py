@@ -56,21 +56,21 @@ def okx_candidate(coin: str) -> tuple[str, float]:
     return (OKX_ALIASES.get(base, base) if ":" in coin else base), 1.0
 
 
-# Трейдеры для копирования (правило владельца 28.11.2026, ночь: «берём всех
-# только со 100 % винрейтом, которые закрывают сделку полностью в течение
-# дня»; до этого — от 80 %). Отбор — как рейтинг Hyperliquid во вкладке
+# Трейдеры для копирования (правило владельца 29.11.2026: винрейт от 90 % —
+# торговля и бэктест; со 100 % за ночь — ни одного сигнала; 28.11 — только
+# 100 %, до этого — от 80 %; закрывают сделку полностью в течение дня). Отбор — как рейтинг Hyperliquid во вкладке
 # (Wallet-Tracker whale_api.load_perp_rank): сделка — каждая строка закрытия
 # (closed_pnl не 0, flat или код 3–7), плюсовая — closed_pnl > 0;
 # от TRADER_MIN_TRADES до TRADER_MAX_TRADES сделок (больше — бот), винрейт
-# от TRADER_WINRATE % — точно, без округления (100 % — ни одной сделки в
-# минус или в ноль), забаненные боты — нет.
+# от TRADER_WINRATE % — точно, без округления (89,5 % — нет, хоть во вкладке
+# и «90 %»), забаненные боты — нет.
 # Плюс стиль: ни одна его позиция не держалась дольше TRADER_MAX_HOLD_MS, и
 # сейчас нет открытой старше. Окно — LEADER_DAYS до начала суток (UTC), без
 # будущего; список — раз в сутки.
 LEADER_DAYS = 30
 TRADER_MIN_TRADES = 5
 TRADER_MAX_TRADES = 200
-TRADER_WINRATE = 100
+TRADER_WINRATE = 90
 TRADER_MAX_HOLD_MS = 24 * 3_600_000
 
 
@@ -139,7 +139,7 @@ def trader_results(rows: Iterable[Any], until: int) -> dict[str, list[float]]:
 
 def pick_traders(res: dict[str, list[float]]) -> dict[str, list[float]]:
     """Отобранные из trader_results: сделок от TRADER_MIN_TRADES до
-    TRADER_MAX_TRADES, винрейт от TRADER_WINRATE (точно: 100 — все сделки
+    TRADER_MAX_TRADES, винрейт от TRADER_WINRATE (точно, без округления: 100 — все сделки
     в плюс), позиции не дольше TRADER_MAX_HOLD_MS."""
     return {w: r for w, r in res.items()
             if TRADER_MIN_TRADES <= r[0] <= TRADER_MAX_TRADES and 100 * r[1] >= TRADER_WINRATE * r[0]
