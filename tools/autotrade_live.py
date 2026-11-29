@@ -17,8 +17,14 @@
   нет открытой старше); не «залётный»: первая сделка — не позже 14 дней до
   суток, закрытия — в 2 разных днях, ни одной ликвидации, плюсов не меньше
   2 × минусов — core.pick_traders;
-- сигнал — новая позиция отобранного трейдера (сделки — из базы бота,
-  только чтение); позиций бота — до 3 сразу (MAX_OPEN), по одной на бумагу;
+- сигнал — новая позиция отобранного трейдера: из базы бота (только
+  чтение) и с Hyperliquid напрямую — отобранные опрашиваются по кругу, один
+  кошелёк в минуту (SCAN_SEC; круг — столько минут, сколько трейдеров, без
+  ускорения; правило владельца 29.11.2026);
+- три «стойла» (MAX_OPEN) по трети капитала: сигнал занимает свободное
+  стойло, и для него треть — как весь депозит; по одной позиции на бумагу;
+  сделка в стойле закрылась — стойло свободно, бот берёт следующий сигнал
+  (и ждущий — если цена входа подходит);
 - вход — в его сторону рыночным ордером, когда цена OKX не хуже 0,2 % от
   его цены входа (COPY_CHASE: лонг — не выше его входа × 1,002, шорт — не
   ниже × 0,998); цена хуже — ждём до 2 часов от его сделки
@@ -26,16 +32,15 @@
   вход, остальные сигналы снимаются; трейдер вышел (или закрыл 90 %), пока
   ждали, — его сигнал снят;
 - маржа — всегда изолированная (правило владельца 29.11.2026): та же доля
-  нашей доступной маржи (капитал минус маржа открытых позиций), какую он
-  вложил в позицию от своего капитала; плечо — его, выше 10× — 10×
-  (core.COPY_MAX_LEV), так что ликвидация — как у него (core.copy_size); его
-  маржа, плечо и капитал — с Hyperliquid в момент входа, нет — из его сделки
-  в базе; его данных нет совсем — 5 % доступной маржи × 10×; вторая, третья…
-  позиция (до 3) — от маржи, что осталась доступной;
+  стойла (трети капитала на входе), какую он вложил в позицию от своего
+  капитала; плечо — его, выше 10× — 10× (core.COPY_MAX_LEV), так что
+  ликвидация — как у него (core.copy_size); его маржа, плечо и капитал — с
+  Hyperliquid в момент входа, нет — из его сделки в базе; его данных нет
+  совсем — 5 % стойла × 10×; не больше доступной маржи счёта;
 - держим, сколько держит он: своего выхода по времени нет (правило
   владельца 29.11.2026: «полностью следуем за трейдером»);
-- дальше — всё как он: долил — доливаем в его пропорции, пока маржа всех
-  позиций меньше 95 % капитала (core.COPY_ADD_MAX; дальше не усредняем), закрыл
+- дальше — всё как он: долил — доливаем в его пропорции, пока маржа позиции
+  меньше 95 % её стойла (core.COPY_ADD_MAX; дальше не усредняем), закрыл
   часть — закрываем ту же долю; доливы и частичные закрытия — лимитным
   ордером мейкера (post_only) по своей стороне стакана (покупка — по лучшей
   цене покупателя, продажа — продавца): комиссия меньше; не исполнился за
@@ -127,7 +132,8 @@ MATCH_TOL = 0.10
 # Размер без его данных (Hyperliquid не ответил и капитала в базе нет) — 5 % доступной маржи × 10×.
 MARGIN_FRAC = 0.05
 LEVERAGE = core.COPY_MAX_LEV   # плечо — его, но не выше 10×
-MAX_OPEN = 3     # позиций бота сразу — до 3 (правило владельца 29.11.2026: маржа нужна и на доливы), по одной на бумагу
+MAX_OPEN = 3     # стойл — 3 по трети капитала (правило владельца 29.11.2026), в каждом одна позиция, по одной на бумагу
+SCAN_SEC = 60    # отобранные трейдеры — с Hyperliquid по кругу, один кошелёк в минуту
 OPENS_KEEP = 12  # записей своих позиций при загрузке — не больше (порча файла — не больше)
 ON_LOG_KEEP = 200            # «Старт»/«Стоп» по времени — последние 200 переключений
 FEE_TTL = 86_400             # комиссии счёта OKX — раз в сутки
@@ -843,7 +849,10 @@ class Trader:
         # каждого своя точка входа; цена проверяется на каждом шаге.
         self.watch: dict[tuple[str, int, str], dict[str, Any]] = {}
         self.miss_wait: dict[tuple[str, int, str], int] = {}   # ордер входа не исполнился — до этого времени не повторять
-        self._decided: dict[int, str] = {}   # сигнал (tid) → последнее решение в decisions.jsonl
+        self._decided: dict[tuple[int, str, int, str], str] = {}   # сигнал → последнее решение в decisions.jsonl
+        self.scan_at = 0                     # опрос отобранных по кругу: когда был последний (мс)
+        self.scan_i = 0                      # чей черёд (номер в отсортированном списке отобранных)
+        self.scan_pos: dict[str, dict[str, Decimal]] = {}   # кошелёк → позиции с прошлого опроса
         self._fee_at = 0.0                   # комиссии счёта — запрошены (time.time())
         self.leaders: dict[str, list[float]] = {}   # трейдеры на сутки: кошелёк → итоги core.trader_results
         self.leaders_day = -1                       # сутки (UTC), на которые отобраны
@@ -881,6 +890,19 @@ class Trader:
         # Записи своих позиций — все (до OPENS_KEEP): MAX_OPEN ограничивает новые
         # входы, а не уже открытые — их бот ведёт до выхода.
         st["opens"] = opens[:OPENS_KEEP]
+        # Стойло каждой: номер — целый и свой; нет или повтор (запись прежней
+        # версии, порча) — первый свободный.
+        used: set[int] = set()
+        for op in st["opens"]:
+            sl = op.get("slot")
+            if isinstance(sl, int) and not isinstance(sl, bool) and 0 <= sl < OPENS_KEEP and sl not in used:
+                used.add(sl)
+            else:
+                op.pop("slot", None)
+        for op in st["opens"]:
+            if "slot" not in op:
+                op["slot"] = min(i for i in range(OPENS_KEEP + 1) if i not in used)
+                used.add(op["slot"])
         if not isinstance(st.get("entering"), dict):
             st.pop("entering", None)
         # «Старт»/«Стоп» по времени — для бэктеста: [мс, включён]; порча — без неё.
@@ -1014,10 +1036,20 @@ class Trader:
         used = sum(max(0.0, num(p.get("margin")) or num(p.get("imr"))) for p in self.positions)
         return max(0.0, self.equity - used)
 
-    def add_room(self) -> float:
-        """Маржа на долив: пока маржа всех позиций меньше core.COPY_ADD_MAX
-        капитала — до этой доли; дальше не усредняем (0)."""
-        return max(0.0, self.available() - (1 - core.COPY_ADD_MAX) * self.equity)
+    def free_slot(self) -> int:
+        """Первое свободное стойло (номер)."""
+        used = {o.get("slot") for o in self.st["opens"]}
+        return min(i for i in range(OPENS_KEEP + 1) if i not in used)
+
+    def slot_room(self, op: dict[str, Any]) -> float:
+        """Маржа на долив в стойле позиции: до core.COPY_ADD_MAX её стойла
+        (трети капитала на входе) минус маржа позиции сейчас; дальше не
+        усредняем (0); и не больше доступной маржи счёта."""
+        cap = num(op.get("slot_cap")) or self.equity / MAX_OPEN
+        live = [p for p in self.positions if p.get("instId") == op["inst"] and self._side_of(p) == op["side"]]
+        used = max(0.0, num(live[0].get("margin")) or num(live[0].get("imr"))) if live \
+            else num(op.get("notional")) / max(1.0, num(op.get("lev"), LEVERAGE))
+        return max(0.0, min(core.COPY_ADD_MAX * cap - used, self.available()))
 
     def _track_open(self) -> None:
         """Наши позиции: есть — цена и итог сейчас; нет — закрылась (руками
@@ -1242,40 +1274,86 @@ class Trader:
         cp["his_now"] = int(abs(szi) * core.NANOS)
         return ""
 
-    def _hl_pos(self, wallet: str, coin: str) -> tuple[Decimal, float, float, float] | None:
-        """Позиция кошелька по бумаге прямо с Hyperliquid: (размер со знаком,
-        плечо, маржа позиции $, капитал $ — 0, если чего-то нет). Не ответил или ответ не похож на состояние счёта — None (как
-        было: позицию по сбою не закрываем)."""
+    def _hl_state(self, wallet: str, dex: str = "") -> tuple[dict[str, tuple[Decimal, float, float, float]], float] | None:
+        """Позиции кошелька прямо с Hyperliquid (основная площадка или HIP-3
+        dex): {бумага: (размер со знаком, его средняя цена входа, плечо, маржа
+        позиции $)} и капитал $ (0 — чего-то нет). Не ответил, ответ не похож
+        на состояние счёта или размер — мусор — None (как было: по сбою ни
+        позицию не закрываем, ни входим)."""
         try:
-            got = self.hl({"type": "clearinghouseState", "user": wallet,
-                           **({"dex": coin.split(":", 1)[0]} if ":" in coin else {})})
+            got = self.hl({"type": "clearinghouseState", "user": wallet, **({"dex": dex} if dex else {})})
         except (OkxError, OSError, ValueError) as e:
-            self._log(f"[AUTO-LIVE] позиция трейдера не получена — {e}; повтор через {COPY_POLL_SEC} с")
+            self._log(f"[AUTO-LIVE] позиция трейдера не получена — {e}; повтор позже")
             return None
         if not (isinstance(got, dict) and isinstance(got.get("marginSummary"), dict)
                 and isinstance(got.get("assetPositions"), list)):
             return None
-        szi, lev, margin = Decimal(0), 0.0, 0.0
-        acct = max(0.0, num(got["marginSummary"].get("accountValue")))
+        out: dict[str, tuple[Decimal, float, float, float]] = {}
         for ap in got["assetPositions"]:
             pos = ap.get("position") if isinstance(ap, dict) else None
-            if isinstance(pos, dict) and pos.get("coin") == coin:
-                try:
-                    szi = Decimal(str(pos.get("szi")))
-                except ArithmeticError:
-                    return None   # размер — мусор: как было
-                if not szi.is_finite():
-                    return None
-                lv_ = pos.get("leverage")
-                lev = max(0.0, num(lv_.get("value"))) if isinstance(lv_, dict) else 0.0
-                margin = max(0.0, num(pos.get("marginUsed")))
-        return szi, lev, margin, acct
+            if not (isinstance(pos, dict) and isinstance(pos.get("coin"), str)):
+                continue
+            try:
+                szi = Decimal(str(pos.get("szi")))
+            except ArithmeticError:
+                return None   # размер — мусор: как было
+            if not szi.is_finite():
+                return None
+            lv_ = pos.get("leverage")
+            out[pos["coin"]] = (szi, max(0.0, num(pos.get("entryPx"))),
+                                max(0.0, num(lv_.get("value"))) if isinstance(lv_, dict) else 0.0,
+                                max(0.0, num(pos.get("marginUsed"))))
+        return out, max(0.0, num(got["marginSummary"].get("accountValue")))
+
+    def _hl_pos(self, wallet: str, coin: str) -> tuple[Decimal, float, float, float] | None:
+        """Позиция кошелька по бумаге прямо с Hyperliquid: (размер со знаком,
+        плечо, маржа позиции $, капитал $ — 0, если чего-то нет); сбой — None."""
+        got = self._hl_state(wallet, coin.split(":", 1)[0] if ":" in coin else "")
+        if got is None:
+            return None
+        p = got[0].get(coin)
+        return (p[0], p[2], p[3], got[1]) if p is not None else (Decimal(0), 0.0, 0.0, got[1])
+
+    def scan(self) -> list[dict[str, Any]]:
+        """Отобранные трейдеры — прямо с Hyperliquid по кругу: один кошелёк
+        раз в SCAN_SEC, по порядку (круг — столько минут, сколько трейдеров, без
+        ускорения; правило владельца 29.11.2026) — дополнительно к базе бота.
+        Позиция, которой с его прошлого опроса не было (или развернулась), —
+        сигнал, как из базы: точка входа — его средняя цена на Hyperliquid.
+        Первый опрос кошелька — только запомнить позиции (когда открыты —
+        неизвестно). Основная площадка (HIP-3 — из базы: запрос на каждый dex
+        удвоил бы опрос)."""
+        now = self.clock()
+        wallets = sorted(self.leaders)
+        if not wallets or now - self.scan_at < SCAN_SEC * 1000:
+            return []
+        self.scan_at = now
+        w = wallets[self.scan_i % len(wallets)]
+        self.scan_i = (self.scan_i + 1) % len(wallets)
+        self.scan_pos = {k: v for k, v in self.scan_pos.items() if k in self.leaders}
+        got = self._hl_state(w)
+        self.st["scan"] = {"at": now, "wallet": w, "wallets": len(wallets), "ok": got is not None}
+        if got is None:
+            return []
+        pos, acct = got
+        prev = self.scan_pos.get(w)
+        self.scan_pos[w] = {c: p[0] for c, p in pos.items()}
+        out: list[dict[str, Any]] = []
+        for coin, (szi, px, lev, _margin) in pos.items() if prev is not None else ():
+            was = prev.get(coin, Decimal(0)) if prev is not None else Decimal(0)
+            if szi == 0 or not px > 0 or not core.is_perp(coin) or (was != 0 and (was > 0) == (szi > 0)):
+                continue
+            his = int(abs(szi) * NANOS)
+            out.append({"coin": coin, "side": 1 if szi > 0 else -1, "ts": now, "wallet": w, "ref_px": px, "src": "hl",
+                        "copy": {"wallet": w, "his0": his, "his_now": his, "ts": now, "tid": 0, "lev": int(lev),
+                                 "acct": int(acct * NANOS), "px": px}})
+        return out
 
     def _copy_resize(self, op: dict[str, Any], target: float) -> str:
         """Наш объём — к target контрактов (на шаге бумаги) лимитным ордером
         мейкера (post_only) по своей стороне стакана: покупка — по лучшей цене
         покупателя, продажа — продавца (убавка — только на закрытие). Долив —
-        пока маржа всех позиций меньше core.COPY_ADD_MAX капитала (add_room).
+        пока маржа позиции меньше core.COPY_ADD_MAX её стойла (slot_room).
         Исполнился сразу — 'done'; висит — 'wait' (не исполнится за
         MAKER_WAIT_MS — _resize_pending снимет его, учтёт исполненное, и
         следующая подстройка поставит остаток по новой цене). Разница меньше
@@ -1308,8 +1386,8 @@ class Trader:
         if px <= 0:
             return "wait"
         if add:
-            # Долив — пока маржа всех позиций меньше 95 % капитала (add_room), при плече позиции.
-            diff = min(diff, contract_size(ins, self.add_room() * num(op.get("lev"), LEVERAGE), px))
+            # Долив — пока маржа позиции меньше 95 % её стойла (slot_room), при плече позиции.
+            diff = min(diff, contract_size(ins, self.slot_room(op) * num(op.get("lev"), LEVERAGE), px))
             if diff < max(lot, min_sz):
                 return "small"
         cl = f"{TAG}{'ad' if add else 'rd'}{now % 10**12}"
@@ -1489,13 +1567,14 @@ class Trader:
         бэктестом: сигнал (его сделка tid), когда бот его увидел и что решил;
         то же решение по тому же сигналу — один раз."""
         tid = int(num(s["copy"].get("tid")))
-        if self._decided.get(tid) == code:
+        key = (tid, str(s["coin"]), int(s["side"]), str(s.get("wallet", "")))
+        if self._decided.get(key) == code:
             return
         if len(self._decided) >= 20_000:
             self._decided.clear()
-        self._decided[tid] = code
+        self._decided[key] = code
         line = {"at": self.clock(), "tid": tid, "ts": int(s["ts"]), "wallet": str(s.get("wallet", "")),
-                "coin": s["coin"], "side": s["side"], "code": code}
+                "coin": s["coin"], "side": s["side"], "code": code, **({"src": s["src"]} if "src" in s else {})}
         try:
             with open(os.path.join(self.dir, "decisions.jsonl"), "a", encoding="utf-8") as f:
                 f.write(json.dumps(line, ensure_ascii=False) + "\n")
@@ -1556,11 +1635,12 @@ class Trader:
         avail = self.available()
         if avail <= 0:
             return self._skip("no_equity", "доступной маржи нет" if self.equity > 0 else "капитал счёта 0")
-        # Размер (core.copy_size): изолированная маржа — его доля капитала в
-        # этой позиции от нашей доступной маржи, плечо — его (не выше 10×); его
-        # маржа, плечо и капитал — с Hyperliquid сейчас, нет — из его сделки в
-        # базе; по Hyperliquid он уже вышел (или закрыл 90 %) — не входим; его
-        # данных нет — 5 % доступной маржи × 10×.
+        # Размер (core.copy_size): стойло — треть капитала, для сигнала это весь
+        # депозит; изолированная маржа — его доля капитала в этой позиции от
+        # стойла, плечо — его (не выше 10×); его маржа, плечо и капитал — с
+        # Hyperliquid сейчас, нет — из его сделки в базе; по Hyperliquid он уже
+        # вышел (или закрыл 90 %) — не входим; его данных нет — 5 % стойла ×
+        # 10×; не больше доступной маржи счёта.
         hl = self._hl_pos(str(cp["wallet"]), s["coin"])
         his_hl = int(abs(hl[0]) * NANOS) if hl is not None else 0
         if hl is not None and (core.copy_closed(his_hl, max(his_hl, int(cp["his0"]))) or (hl[0] > 0) != (s["side"] > 0)):
@@ -1570,12 +1650,14 @@ class Trader:
         if hl is not None:
             cp["his_now"] = cp["his_prev"] = his_hl
         his_n = int(cp["his0"]) / NANOS * num(cp.get("px"))
+        slot, cap = self.free_slot(), self.equity / MAX_OPEN
         if hl is not None and hl[1] > 0 and hl[2] > 0 and hl[3] > 0:   # с Hyperliquid — всё сразу
-            margin, lev = core.copy_size(avail, his_n, hl[1], hl[3], hl[2])
+            margin, lev = core.copy_size(cap, his_n, hl[1], hl[3], hl[2])
         else:
-            margin, lev = core.copy_size(avail, his_n, num(cp.get("lev")), num(cp.get("acct")) / NANOS)
+            margin, lev = core.copy_size(cap, his_n, num(cp.get("lev")), num(cp.get("acct")) / NANOS)
         if margin <= 0:
-            margin, lev = avail * MARGIN_FRAC, LEVERAGE
+            margin, lev = cap * MARGIN_FRAC, LEVERAGE
+        margin = min(margin, avail)
         frac = margin / self.equity
         notional = margin * lev
         # Параметры бумаги из каталога — только конечные положительные: мусор
@@ -1595,7 +1677,8 @@ class Trader:
             # Сначала — запись «входим» (если служба упадёт посреди, при старте
             # ордер найдётся по clOrdId, а не будет повторён).
             self.st["entering"] = {"inst": inst, "cl": cl, "at": now, "coin": s["coin"], "side": s["side"],
-                                   "ref_px": ref, "last": last, "ordered": fmt_dec(sz), "wallet": s["wallet"], "margin_frac": frac, "lev": lev,
+                                   "ref_px": ref, "last": last, "ordered": fmt_dec(sz), "wallet": s["wallet"], "margin_frac": frac,
+                                   "lev": lev, "slot": slot, "slot_cap": round(cap, 4),
                                    "copy": cp}
             self.save()
             self.okx.order({"instId": inst, "tdMode": "isolated", "side": "buy" if s["side"] > 0 else "sell",
@@ -1628,8 +1711,8 @@ class Trader:
         if (self.st.get("key_problem") or {}).get("market") == inst_type(inst):
             self.st.pop("key_problem", None)  # ордер на этом рынке принят — ключ в порядке
         self.event(f"вход {inst} {'лонг' if s['side'] > 0 else 'шорт'} по рынку {fmt_dec(sz)}, цена {last:.6g} "
-                   f"(не хуже {COPY_CHASE * 100:g} % от входа трейдера; изолированная маржа {margin:.2f} $ — {frac * 100:.3g} % "
-                   f"капитала, плечо {lev}×)")
+                   f"(не хуже {COPY_CHASE * 100:g} % от входа трейдера; стойло {slot + 1}: изолированная маржа {margin:.2f} $ — "
+                   f"{frac * 100:.3g} % капитала, плечо {lev}×)")
         self.save()
         # Исполнился (обычно сразу) — позиция сейчас; иначе — на сверке.
         if self._resolve_entry(self.st["entering"]) == "miss":
@@ -1677,6 +1760,8 @@ class Trader:
               "notional": round(float(got) * ct * (1 if in_usd else fill_px), 2),
               "in_id": str(o.get("ordId") or ""), "margin_pct": round(num(e.get("margin_frac"), MARGIN_FRAC) * 100, 2),
               "lev": int(num(e.get("lev"), LEVERAGE)) or LEVERAGE, "td": "isolated", "fee_in": num(o.get("fee")),
+              "slot": int(num(e.get("slot"), -1)) if num(e.get("slot"), -1) >= 0 else self.free_slot(),
+              "slot_cap": num(e.get("slot_cap")) or self.equity / MAX_OPEN,
               **({"sig_tid": int(num(e["copy"].get("tid"))), "sig_ts": int(num(e["copy"].get("ts")))}
                  if isinstance(e.get("copy"), dict) else {}),
               **({"copy": {**e["copy"], "our_prev": float(got)}} if isinstance(e.get("copy"), dict) else {}),
@@ -1721,7 +1806,8 @@ class Trader:
                               "size": size, "notional": round(size * ct * (1 if in_usd else px), 2),
                               "in_id": str(order.get("ordId") or ""), "adopted": True,
                               "td": "isolated" if p.get("mgnMode") == "isolated" else "cross",
-                              "lev": int(num(p.get("lever"), LEVERAGE)) or LEVERAGE}
+                              "lev": int(num(p.get("lever"), LEVERAGE)) or LEVERAGE,
+                              "slot": self.free_slot(), "slot_cap": self.equity / MAX_OPEN}
         self.st["opens"] = [*(o for o in self.st["opens"] if o["inst"] != inst), op]
         self.event(f"найдена своя позиция без записи: {inst} {'лонг' if side > 0 else 'шорт'} {fmt_dec(Decimal(str(size)))} "
                    f"по {px} — принята; трейдер неизвестен — закройте её в OKX, когда сочтёте нужным")
@@ -1788,6 +1874,10 @@ class Trader:
             self.save()
             return
         self.refresh_leaders()
+        for s in self.scan():
+            # С Hyperliquid — дополнительно к базе: её сигнал того же ключа точнее
+            # (время и сделка трейдера), его не заменяем.
+            self.watch.setdefault(self.wkey(s), s)
         for s in self.candidates(list(self.watch.values())):
             key = self.wkey(s)
             if key in self.miss_wait:
@@ -1796,7 +1886,7 @@ class Trader:
             why = self.try_enter(s)
             self.decide(s, "entered" if not why else self.skip_code)
             if not why:
-                # Вошли — этот сигнал снят, остальные ждут (позиций — до MAX_OPEN);
+                # Вошли — этот сигнал снят, остальные ждут свободного стойла (их MAX_OPEN);
                 # следующий вход — после сверки счёта (доступная маржа уже меньше).
                 self.watch.pop(key, None)
                 self.last_sync = 0

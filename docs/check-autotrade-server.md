@@ -104,7 +104,7 @@ cp -r ~/WalletTracker/tests "$T/wt/"
 (cd "$T/ws/tools" && python3 - <<'EOF'
 import autotrade_live as lv
 want = {"MATCH_TOL": 0.10, "FRESH_MS": 600_000, "COPY_WAIT_MS": 7_200_000, "MARGIN_FRAC": 0.05, "LEVERAGE": 10,
-        "MAX_OPEN": 3, "OPENS_KEEP": 12, "ON_LOG_KEEP": 200, "FEE_TTL": 86_400, "MAKER_WAIT_MS": 20_000, "COPY_CHASE": 0.002,
+        "MAX_OPEN": 3, "SCAN_SEC": 60, "OPENS_KEEP": 12, "ON_LOG_KEEP": 200, "FEE_TTL": 86_400, "MAKER_WAIT_MS": 20_000, "COPY_CHASE": 0.002,
         "COPY_MIN_STEP": 0.05, "COPY_POLL_SEC": 30}
 gone = [k for k in ("ENTRY_WAIT_MS", "MAX_SLIP", "COPY_MAX_MARGIN", "COPY_MAX_HOLD_MS", "HOLD_WHY", "FILTERS", "LEADERS_ONLY", "WHALE_EXIT", "COPY", "TP", "CHASE", "MA_REQUIRED", "MIN_WHALE_USD",
                     "COIN_PAUSE_MS", "LOSS_STREAK", "SIGNAL_MS", "WINDOW_MS") if hasattr(lv, k)]

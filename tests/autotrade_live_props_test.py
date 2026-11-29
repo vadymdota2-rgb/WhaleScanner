@@ -9,9 +9,10 @@
      сходится с его ценой (±10 %) и не хуже его входа больше чем на
      COPY_CHASE, размер не меньше минимума бумаги.
   2. Размер — ровно contract_size(маржа × плечо) по core.copy_size: его
-     доля капитала от нашей доступной маржи (с Hyperliquid или из его сделки
-     в базе), плечо — его, не выше 10×; его данных нет — 5 % × 10×; маржа не
-     больше доступной; плечо выставлено на OKX для изолированной маржи.
+     доля капитала от стойла — трети нашего капитала (с Hyperliquid или из
+     его сделки в базе), плечо — его, не выше 10×; его данных нет — 5 %
+     стойла × 10×; маржа не больше стойла и доступной; плечо выставлено на
+     OKX для изолированной маржи.
   3. Ордер — рыночный (без цены), изолированная маржа; объём — вниз по шагу.
 
 Фаззинг (биржа и Hyperliquid отвечают мусором; FUZZ случаев по нескольку
@@ -50,10 +51,10 @@ def rnd_garbage(r: random.Random):
 
 class PropsTest(Base):
     def test_entry_size_and_bound_properties(self) -> None:
-        """Вход: изолированная маржа — его доля капитала от нашей доступной
-        (core.copy_size: с Hyperliquid — его маржа, плечо и капитал; нет — из
-        его сделки в базе; ничего — 5 % × 10×), плечо — его, не выше 10×;
-        объём — на шаге бумаги; маржа не больше доступной."""
+        """Вход: изолированная маржа — его доля капитала от стойла (трети
+        нашего капитала; core.copy_size: с Hyperliquid — его маржа, плечо и
+        капитал; нет — из его сделки в базе; ничего — 5 % × 10×), плечо — его,
+        не выше 10×; объём — на шаге бумаги; маржа не больше доступной."""
         r = random.Random(20261128)
         entered = shared = by_hl = capped = 0
         for case in range(PROPS):
@@ -98,12 +99,14 @@ class PropsTest(Base):
             tr.step()
             ins_ = [o for o in self.ex.orders if str(o.get("clOrdId", "")).startswith("wtin")]   # входы — по рынку
             avail = max(0.0, self.ex.eq - used)
+            cap = self.ex.eq / lv.MAX_OPEN   # стойло — треть капитала
             if hl_kind == "full":
-                margin, lev = lv.core.copy_size(avail, int(his_sz * 1e9) / 1e9 * ref, hl_lev, hl_acct, hl_margin)
+                margin, lev = lv.core.copy_size(cap, int(his_sz * 1e9) / 1e9 * ref, hl_lev, hl_acct, hl_margin)
             else:
-                margin, lev = lv.core.copy_size(avail, int(his_sz * 1e9) / 1e9 * ref, lev_db, acct)
+                margin, lev = lv.core.copy_size(cap, int(his_sz * 1e9) / 1e9 * ref, lev_db, acct)
             if margin <= 0:
-                margin, lev = avail * lv.MARGIN_FRAC, lv.LEVERAGE
+                margin, lev = cap * lv.MARGIN_FRAC, lv.LEVERAGE
+            margin = min(margin, avail)
             notional = margin * lev
             want_sz = lv.contract_size(ins, notional, price)
             should = (on and manual != "same" and avail > 0 and abs(price / ref - 1) <= lv.MATCH_TOL
@@ -120,7 +123,7 @@ class PropsTest(Base):
             capped += (hl_lev if hl_kind == "full" else lev_db) > lv.core.COPY_MAX_LEV
             m = ins_[0]
             self.assertEqual((Decimal(m["sz"]), m["ordType"], m.get("px"), m["tdMode"]), (want_sz, "market", None, "isolated"), ctx)
-            self.assertLessEqual(margin, avail * (1 + 1e-9), ctx)
+            self.assertLessEqual(margin, min(avail, cap) * (1 + 1e-9), ctx)
             self.assertLessEqual(lev, lv.core.COPY_MAX_LEV, ctx)
             self.assertTrue(any(c[1] == "/api/v5/account/set-leverage" and c[2]["lever"] == str(lev)
                                 and c[2]["mgnMode"] == "isolated" for c in self.ex.calls), ctx)

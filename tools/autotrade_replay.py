@@ -9,14 +9,14 @@
   за всеми ждущими сразу, каждый до lv.COPY_WAIT_MS от его сделки (+ задержка
   опроса): первая свеча, где цена открытия одного из них не хуже
   lv.COPY_CHASE от входа его трейдера, — вход рыночным ордером (цена +
-  проскальзывание, может выйти и за границу); позиций — до lv.MAX_OPEN
-  сразу, по одной на бумагу;
-- маржа изолированная: та же доля доступной маржи (капитал минус маржа
-  открытых позиций), какую он вложил в позицию от своего капитала (его плечо
-  и капитал — из его сделки), плечо — его, выше 10× — 10× (core.copy_size);
-  наша ликвидация — по марже позиции;
+  проскальзывание, может выйти и за границу); стойл — lv.MAX_OPEN по трети
+  капитала, в каждом одна позиция, по одной на бумагу;
+- маржа изолированная: та же доля стойла (трети капитала на входе), какую
+  он вложил в позицию от своего капитала (его плечо и капитал — из его
+  сделки), плечо — его, выше 10× — 10× (core.copy_size), не больше
+  доступной маржи; наша ликвидация — по марже позиции;
 - его следующие сделки по бумаге — на открытии свечи после каждой: долил —
-  доливаем в его пропорции, пока маржа всех позиций меньше 95 % капитала, закрыл часть — та же доля
+  доливаем в его пропорции, пока маржа позиции меньше 95 % её стойла, закрыл часть — та же доля
   (доливы и частичные закрытия — лимитом мейкера: по цене открытия свечи, без
   проскальзывания, комиссия мейкера), закрыл 90 %
   (core.COPY_CLOSE_PCT), всё или развернул — закрываем всё; его выход не
@@ -406,7 +406,7 @@ def read_live(live_dir: str, since: int) -> LiveLog | None:
                         continue
                     if isinstance(r, dict) and all(isinstance(r.get(k), int) and not isinstance(r.get(k), bool)
                                                    for k in ("at", "tid", "ts")) \
-                            and isinstance(r.get("code"), str) and r["at"] >= since:
+                            and isinstance(r.get("code"), str) and r["at"] >= since and r["tid"] > 0:   # 0 — сигнал с опроса Hyperliquid
                         rows.append(r)
         except OSError:
             pass
@@ -596,7 +596,7 @@ class Replay:
         хуже lv.COPY_CHASE от его входа, — вход (copy_wait); изолированная маржа —
         его доля капитала от нашей доступной, плечо — его, не выше 10×; его
         следующие сделки по бумаге — на открытии свечи после каждой: долил —
-        доливаем в его пропорции, закрыл часть — закрываем ту же долю,
+        доливаем в его пропорции (до 95 % стойла), закрыл часть — закрываем ту же долю,
         закрыл 90 % позиции и больше (core.COPY_CLOSE_PCT), закрыл всё или
         развернул — закрываем всё; его выход не попал в базу — выходим, как
         увидим; цена дошла до его ликвидации — выходим; до нашей — позиция
@@ -737,8 +737,9 @@ class Replay:
         touch) рыночным ордером: с проскальзыванием (slip) — может выйти и за
         границу (его вход ± lv.COPY_CHASE); трейдер уже не отобран или объём
         меньше минимума — пропуск. Размер — core.copy_size: изолированная
-        маржа — его доля капитала в позиции от нашей доступной маржи, плечо —
-        его (не выше 10×); его данных нет — 5 % доступной × 10×. Живой бот
+        маржа — его доля капитала в позиции от стойла (трети капитала; для
+        сигнала это весь депозит), плечо — его (не выше 10×); его данных нет —
+        5 % стойла × 10×; не больше доступной маржи. Живой бот
         входил по этому сигналу — маржа (% капитала) и плечо — как у него: он
         брал данные трейдера с Hyperliquid в тот момент, бэктест их не знает."""
         if sg["wallet"] not in self.leaders_at(t):
@@ -746,15 +747,17 @@ class Replay:
             return None
         ins, side = sg["ins"], sg["side"]
         avail, eq = self.avail(t), self.eq_now(t)
+        cap = eq / lv.MAX_OPEN   # стойло — треть капитала
         his = self.live.sizes.get(sg["tid"]) if self.live is not None else None
         if his is not None:
-            margin, lev = min(avail, eq * his[0] / 100), his[1]
+            margin, lev = eq * his[0] / 100, his[1]
             self.live_sizes += 1
         else:
-            margin, lev = core.copy_size(avail, abs(sg["after"]) / core.NANOS * sg["lev_px"], sg["lev"],
+            margin, lev = core.copy_size(cap, abs(sg["after"]) / core.NANOS * sg["lev_px"], sg["lev"],
                                          sg["acct"] / core.NANOS)
         if margin <= 0:
-            margin, lev = avail * lv.MARGIN_FRAC, lv.LEVERAGE
+            margin, lev = cap * lv.MARGIN_FRAC, lv.LEVERAGE
+        margin = min(margin, avail)
         n = margin * lev
         entry = o * (1 + side * self.slip(sg["inst"], t, n))
         sz = lv.contract_size(ins, n, entry)
@@ -768,7 +771,7 @@ class Replay:
                "his_prev": abs(sg["after"]), "his_max": sg["his_max"], "sz": sz, "coins": coins, "avg": entry,
                "entry_px": entry, "entry_t": t, "last_t": t, "fees": coins * entry * self.a.fee_taker / 100,
                "funding": 0.0, "realized": 0.0, "mae": 0.0, "notional": coins * entry,
-               "lev": lev, "margin": coins * entry / lev, "tid": sg["tid"],
+               "lev": lev, "margin": coins * entry / lev, "tid": sg["tid"], "slot_cap": cap,
                "margin_pct": round(coins * entry / lev / eq * 100, 3) if eq > 0 else 0.0}
         self.opens.append(cur)
         return cur
@@ -820,7 +823,7 @@ class Replay:
 
     def copy_event(self, cur: dict[str, Any], after: int, px: float, acct: int, t: int, was: int | None = None) -> dict[str, Any] | None:
         """Сделка трейдера по его бумаге: закрыл или развернул — выходим на
-        открытии свечи t; долил — доливаем в его пропорции (пока маржа позиций меньше 95 % капитала; сколько хватит
+        открытии свечи t; долил — доливаем в его пропорции (пока маржа позиции меньше 95 % её стойла; сколько хватит
         доступной маржи); закрыл часть — та же доля нашего. До этой сделки он уже был без позиции или в другую сторону
         (was) — его выход в базу не попал: выходим сейчас (живой бот вышел бы
         раньше — он сверяет позицию с Hyperliquid раз в 30 с)."""
@@ -845,8 +848,8 @@ class Replay:
         lot = lv.dec(ins.get("lotSz")) or Decimal(1)
         his, prev = abs(after), cur["his_prev"]
         target = (cur["sz"] * Decimal(his) / Decimal(prev) / lot).to_integral_value(rounding=ROUND_DOWN) * lot
-        if his > prev:   # долив — пока маржа всех позиций меньше core.COPY_ADD_MAX капитала
-            room = max(0.0, self.avail(t) - (1 - core.COPY_ADD_MAX) * self.eq_now(t))
+        if his > prev:   # долив — пока маржа позиции меньше core.COPY_ADD_MAX её стойла
+            room = max(0.0, min(core.COPY_ADD_MAX * cur["slot_cap"] - cur["margin"], self.avail(t)))
             target = min(target, cur["sz"] + lv.contract_size(ins, room * cur["lev"], c[1]))
         diff = target - cur["sz"]
         min_sz = lv.dec(ins.get("minSz")) or lot
@@ -1074,9 +1077,11 @@ def summary(a: argparse.Namespace, rp: Replay, since: int, now: int, cal: dict[s
         "verdict": verdict,
         "criteria": crit,
         "period": {"from": since, "to": now},
-        # Изолированная маржа: его доля капитала от доступной (до 100 %), плечо — его, не выше leverage.
+        # Изолированная маржа: его доля капитала от стойла (slot_pct % капитала), плечо — его, не выше leverage;
+        # доливы — до max_margin_pct % стойла.
         "sizing": {"deposit": a.deposit, "deposit_end": round(rp.equity, 2), "leverage": lv.LEVERAGE,
                    "max_margin_pct": core.COPY_ADD_MAX * 100, "max_open": lv.MAX_OPEN, "margin_mode": "isolated",
+                   "slot_pct": round(100 / lv.MAX_OPEN, 2),
                    "fee_taker_pct": a.fee_taker, "fee_maker_pct": a.fee_maker, "slippage_pct": a.slippage,
                    "impact_pct": a.impact},
         # Фандинг за все сделки, $: плюс — заплатили (уже в итогах).
@@ -1209,9 +1214,9 @@ def run(a: argparse.Namespace, fetch: Fetch | None = None, now_ms: int | None = 
         f"копирование трейдеров (за 30 дней до суток: {core.TRADER_MIN_TRADES}–{core.TRADER_MAX_TRADES} закрытий, "
         f"винрейт {core.TRADER_WINRATE} %, позиции не дольше {core.TRADER_MAX_HOLD_MS // core.DAY_MS} дней, торгуют от "
         f"{core.TRADER_MIN_AGE_DAYS} дней в {core.TRADER_MIN_DAYS} разных днях, без ликвидаций, плюсы ≥ "
-        f"{core.TRADER_MIN_PF:g} × минусы): до {lv.MAX_OPEN} позиций "
-        f"сразу, вход по рынку, когда цена не хуже {lv.COPY_CHASE * 100:g} % от его входа (ждём до {lv.COPY_WAIT_MS // core.HOUR_MS} ч за "
-        f"всеми), изолированная маржа — его доля капитала от доступной, плечо — его, не выше {lv.LEVERAGE}×, "
+        f"{core.TRADER_MIN_PF:g} × минусы): {lv.MAX_OPEN} стойла по трети капитала "
+        f"(в каждом одна позиция), вход по рынку, когда цена не хуже {lv.COPY_CHASE * 100:g} % от его входа (ждём до {lv.COPY_WAIT_MS // core.HOUR_MS} ч за "
+        f"всеми), изолированная маржа — его доля капитала от стойла, плечо — его, не выше {lv.LEVERAGE}×, "
         f"повтор его доливок и частичных закрытий лимитом мейкера, "
         f"закрыл {core.COPY_CLOSE_PCT} % — закрываем всё; он ликвидирован — выходим; держим, сколько держит он"
         + (f"; трейдеров в сутки — от {min(d[1] for d in rp.leader_days)} до {max(d[1] for d in rp.leader_days)}"

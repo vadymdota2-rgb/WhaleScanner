@@ -127,7 +127,7 @@ class ReplayBase(unittest.TestCase):
 
     def args(self, **kw) -> argparse.Namespace:
         a = rp.parser().parse_args(["--db", self.db, "--out", self.out, "--cache", self.cache, "--pause", "0",
-                                    "--deposit", "20000", "--max-mem-mb", "0",
+                                    "--deposit", "60000", "--max-mem-mb", "0",
                                     # цена ровно на его цене; проскальзывание — где проверяется
                                     "--slippage", "0", "--impact", "0"])
         for k, v in kw.items():
@@ -250,7 +250,7 @@ class InfraTest(ReplayBase):
                          ({"fee_taker": "оценка", "fee_maker": "оценка", "delay": "оценка", "slippage": "задано",
                            "impact": "задано"}, 0), "журналов живого бота нет — прежние оценки")
         self.assertEqual(set(s["sizing"]), {"deposit", "deposit_end", "leverage", "max_margin_pct", "fee_taker_pct", "fee_maker_pct", "slippage_pct",
-                                            "impact_pct", "max_open", "margin_mode"})
+                                            "impact_pct", "max_open", "margin_mode", "slot_pct"})
         self.assertEqual(s["venue"], {"name": "all", "coins": 4, "blocked": 0}, "без каталога бота — все USDT-SWAP")
         self.assertIn("Минутные свечи OKX; бумаги — все USDT-SWAP OKX (4, исключено OKX — 0)", r["text"])
         self.assertEqual(set(s["trades"][0]), {"coin", "side", "entry", "exit", "px_in", "px_out", "usd", "pct", "why", "mae", "held_h",
@@ -304,9 +304,11 @@ class CopyReplayTest(ReplayBase):
         self.assertEqual(r["summary"]["leaders"]["days"], [[self.day, 1]])
 
     def test_only_picked_several_at_once_by_share(self) -> None:
-        """Не отобран — нет; позиций — несколько сразу: BTC — его 25 % капитала
-        (маржа 10 000 из 40 000 при плече 10) — у нас 25 % от 20 000 = 5 000 $ ×
-        10; ETH другого трейдера — его 1,5 % — от оставшихся 15 000 = 225 $ × 10."""
+        """Не отобран — нет; позиций — несколько сразу, каждая в своём стойле:
+        BTC — его 25 % капитала (маржа 10 000 из 40 000 при плече 10) — у нас
+        25 % стойла (трети 60 000 = 20 000) = 5 000 $ × 10; ETH другого
+        трейдера — его 1,5 % — тоже от стойла, а не от остатка: трети капитала
+        после комиссии входа в BTC (59 975 / 3) — ~300 $ × 10."""
         rows = [*self.picked(), *self.picked("0xu"),
                 self.his("0xz", "ETH", T - 3 * MIN, 0, 1.0, "B", 3000.0),
                 self.his("0xt", "BTC", T, 0, 1.0, "B", 100_000.0, lev=10, acct=40_000.0),
@@ -318,7 +320,7 @@ class CopyReplayTest(ReplayBase):
         self.assertEqual(sorted(got), ["BTC", "ETH"])
         self.assertTrue(all(t.why == "открыта" for t in got.values()), "не вышли — держим до конца периода")
         self.assertAlmostEqual(got["BTC"].notional, 50_000.0)
-        self.assertAlmostEqual(got["ETH"].notional, 2_250.0, delta=30)
+        self.assertAlmostEqual(got["ETH"].notional, 2_997.0, delta=1)
         self.assertGreater(r["skips"]["not_leader"], 0)
 
     def test_no_look_ahead_in_selection(self) -> None:
@@ -368,10 +370,10 @@ class CopyReplayTest(ReplayBase):
         self.assertAlmostEqual(tr.pnl, 1.0 * (liq - 100_000.0) - 50.0, places=4)
 
     def test_add_capped_by_free_margin_and_short_liquidation_side(self) -> None:
-        """Шорт 0,5 BTC (его 25 % капитала): долил ×8 — у нас пока маржа меньше
-        95 % капитала (ещё 14 000 × 10 минус комиссия входа — как totalEq у OKX)
-        — 1,8976 BTC, маржа 18 976; цена растёт — ликвидация шорта выше входа
-        (~+9,5 %): +12 % — потеряна."""
+        """Шорт 0,5 BTC (его 25 % капитала): долил ×8 — у нас доливаем, пока
+        маржа позиции меньше 95 % её стойла (трети 60 000 = 20 000):
+        ещё 14 000 × 10 = 1,4 BTC — 1,9 BTC, маржа 19 000; цена растёт —
+        ликвидация шорта выше входа (~+9,5 %): +12 % — потеряна."""
         his = mock.patch.object(rp, "his_liq", lambda *_a: 0.0)   # его ликвидация неизвестна — проверяем нашу
         his.start()
         self.addCleanup(his.stop)
@@ -381,8 +383,8 @@ class CopyReplayTest(ReplayBase):
         r = self.go(rows, step_price(100_000, [(T + 60 * MIN, 0.12)]))
         [tr] = r["trades"]
         self.assertEqual((tr.side, tr.why, tr.exit_t), (-1, "ликвидация", T + 60 * MIN))
-        self.assertAlmostEqual(tr.notional, 189_760.0)
-        self.assertAlmostEqual(tr.exit_px, rp.core.liq_price(18_976.0, 100_000.0, 1.8976, -1))
+        self.assertAlmostEqual(tr.notional, 190_000.0)
+        self.assertAlmostEqual(tr.exit_px, rp.core.liq_price(19_000.0, 100_000.0, 1.9, -1))
 
     def test_one_position_per_coin_and_events_by_coin(self) -> None:
         """Два трейдера в один BTC — у нас одна позиция (по одной на бумагу);
@@ -448,8 +450,8 @@ class CopyReplayTest(ReplayBase):
         self.assertEqual([(t.coin, t.why, t.entry_t, t.entry_px) for t in r["trades"]],
                          [("ETH", "открыта", T + 60 * MIN, 3000.0), ("BTC", "открыта", T + 90 * MIN, 100_000.0)])
         self.assertEqual((r["skips"]["entered"], r["skips"].get("chase", 0)), (2, 0))
-        self.assertAlmostEqual(r["trades"][1].notional, 42_460.0,
-                               msg="BTC — 25 % от оставшихся 16 985 × 10 (комиссия входа в ETH — 15), вниз по шагу 0,01")
+        self.assertAlmostEqual(r["trades"][1].notional, 49_980.0,
+                               msg="BTC — 25 % стойла (трети 59 985 — после комиссии входа в ETH) × 10, вниз по шагу 0,01")
 
     def test_trader_out_while_waiting(self) -> None:
         rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 0.5, "B", 100_000.0),
@@ -727,7 +729,8 @@ class LiveAccuracyTest(ReplayBase):
                                      sig_tid=eth[0], margin_pct=10.0, lev=3)])
         r = self.go([*self.picked(), btc, eth, eth_out, sol], step_price(100_000, []), live_dir=live)
         [tr] = r["trades"]
-        self.assertEqual((tr.coin, tr.tid, tr.margin_pct, tr.notional), ("ETH", eth[0], 10.0, 6000.0))
+        self.assertEqual((tr.coin, tr.tid, tr.margin_pct), ("ETH", eth[0], 10.0))
+        self.assertAlmostEqual(tr.notional, 18_000.0, msg="маржа 10 % капитала 60 000 и плечо 3× — как у входа бота")
         self.assertEqual((r["skips"]["manual_same"], r["skips"]["off"], r["skips"]["entered"]), (1, 1, 1))
         s = r["summary"]
         self.assertEqual(s["calibration"]["live_sizes"], 1)
@@ -762,8 +765,8 @@ class RiskReplayTest(ReplayBase):
         плечо 20 (маржа 12,5 %) — у нас 12,5 % × 10 = 25 000 $."""
         r = self.go(self.copy(), step_price(100_000, []))
         self.assertAlmostEqual(r["trades"][0].notional, 50_000.0)
-        self.assertIn("изолированная маржа — его доля капитала от доступной, плечо — его, не выше 10×", r["text"])
-        self.assertIn("до 3 позиций сразу", r["text"])
+        self.assertIn("изолированная маржа — его доля капитала от стойла, плечо — его, не выше 10×", r["text"])
+        self.assertIn("3 стойла по трети капитала (в каждом одна позиция)", r["text"])
         self.assertEqual((r["summary"]["sizing"]["max_open"], r["summary"]["sizing"]["margin_mode"],
                           r["summary"]["sizing"]["max_margin_pct"]), (3, "isolated", 95.0))
         os.remove(self.db)
