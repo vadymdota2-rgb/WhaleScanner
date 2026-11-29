@@ -13,7 +13,7 @@ import re
 import sqlite3
 import urllib.parse
 import urllib.request
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -164,17 +164,45 @@ def trader_results(rows: Iterable[Any], until: int, since: int | None = None) ->
     return out
 
 
+def trader_rules(start: int) -> list[tuple[str, bool, Callable[[list[float]], bool]]]:
+    """Правила отбора трейдеров на сутки с началом start, по порядку:
+    [название, правило против «залётных», проверка итогов trader_results].
+    Сделок от TRADER_MIN_TRADES до TRADER_MAX_TRADES, винрейт от
+    TRADER_WINRATE (точно, без округления), позиции не дольше
+    TRADER_MAX_HOLD_MS; не «залётный»: первая сделка не позже
+    TRADER_MIN_AGE_DAYS до start, закрытия — в TRADER_MIN_DAYS разных днях,
+    ни одной ликвидации, плюсов не меньше TRADER_MIN_PF × минусов."""
+    return [(f"{TRADER_MIN_TRADES}–{TRADER_MAX_TRADES} закрытий", False, lambda r: TRADER_MIN_TRADES <= r[0] <= TRADER_MAX_TRADES),
+            (f"винрейт от {TRADER_WINRATE} %", False, lambda r: 100 * r[1] >= TRADER_WINRATE * r[0]),
+            (f"позиции не дольше {TRADER_MAX_HOLD_MS // HOUR_MS} ч", False, lambda r: r[3] <= TRADER_MAX_HOLD_MS),
+            (f"торгует от {TRADER_MIN_AGE_DAYS} дней", True, lambda r: r[4] <= start - TRADER_MIN_AGE_DAYS * DAY_MS),
+            (f"закрытия в {TRADER_MIN_DAYS} разных днях", True, lambda r: r[5] >= TRADER_MIN_DAYS),
+            ("без ликвидаций", True, lambda r: r[6] == 0),
+            (f"плюсов не меньше {TRADER_MIN_PF:g} × минусов", True, lambda r: r[7] >= TRADER_MIN_PF * r[8])]
+
+
 def pick_traders(res: dict[str, list[float]], start: int) -> dict[str, list[float]]:
-    """Отобранные из trader_results на сутки с началом start: сделок от
-    TRADER_MIN_TRADES до TRADER_MAX_TRADES, винрейт от TRADER_WINRATE
-    (точно, без округления), позиции не дольше TRADER_MAX_HOLD_MS; не
-    «залётный»: первая сделка не позже TRADER_MIN_AGE_DAYS до start,
-    закрытия — в TRADER_MIN_DAYS разных днях, ни одной ликвидации, плюсов
-    не меньше TRADER_MIN_PF × минусов."""
-    return {w: r for w, r in res.items()
-            if TRADER_MIN_TRADES <= r[0] <= TRADER_MAX_TRADES and 100 * r[1] >= TRADER_WINRATE * r[0]
-            and r[3] <= TRADER_MAX_HOLD_MS and r[4] <= start - TRADER_MIN_AGE_DAYS * DAY_MS
-            and r[5] >= TRADER_MIN_DAYS and r[6] == 0 and r[7] >= TRADER_MIN_PF * r[8]}
+    """Отобранные из trader_results на сутки с началом start — прошли все trader_rules."""
+    rules = trader_rules(start)
+    return {w: r for w, r in res.items() if all(ok(r) for _, _, ok in rules)}
+
+
+def trader_funnel(res: dict[str, list[float]], start: int) -> dict[str, list[list[Any]]]:
+    """Отбор по шагам — какое правило сколько отсеивает: steps — [правило,
+    сколько кошельков прошло его и все прежние], первая строка — все
+    кошельки, последняя — отобранные; without — [правило «залётных»,
+    сколько было бы отобрано без него одного]."""
+    rules = trader_rules(start)
+    rows = list(res.values())
+    steps: list[list[Any]] = [["все кошельки с закрытиями", len(rows)]]
+    for name, _, ok in rules:
+        rows = [r for r in rows if ok(r)]
+        steps.append([name, len(rows)])
+    good = [r for r in res.values() if all(ok(r) for _, anti, ok in rules if not anti)]
+    anti = [(name, ok) for name, is_anti, ok in rules if is_anti]
+    without = [[name, sum(all(ok(r) for j, (_, ok) in enumerate(anti) if j != i) for r in good)]
+               for i, (name, _) in enumerate(anti)]
+    return {"steps": steps, "without": without}
 
 
 COPY_CLOSE_PCT = 90   # трейдер закрыл 90 % позиции (от самой большой за копию) и больше — закрываем всё

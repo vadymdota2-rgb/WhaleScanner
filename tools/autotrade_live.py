@@ -1364,7 +1364,8 @@ class Trader:
             return
         self.leaders, self.leaders_day = core.pick_traders(res, start), day
         top = sorted(self.leaders.items(), key=lambda kv: (-kv[1][1] / kv[1][0], -kv[1][0]))[:30]
-        self.st["leaders"] = {"day": start, "count": len(self.leaders), "wallets": len(res),
+        funnel = core.trader_funnel(res, start)
+        self.st["leaders"] = {"day": start, "count": len(self.leaders), "wallets": len(res), "funnel": funnel,
                               "top": [{"wallet": w, "trades": int(r[0]), "wins": int(r[1]), "pnl": round(r[2], 2),
                                        "hold_h": round(r[3] / core.HOUR_MS, 1)} for w, r in top]}
         self.event(f"трейдеры на сутки: {len(self.leaders)} из {len(res)} кошельков (за {core.LEADER_DAYS} дней: "
@@ -1372,6 +1373,8 @@ class Trader:
                    f"позиции не дольше {core.TRADER_MAX_HOLD_MS // core.HOUR_MS} ч; не «залётные»: торгуют от "
                    f"{core.TRADER_MIN_AGE_DAYS} дней, закрытия в {core.TRADER_MIN_DAYS} разных днях, без ликвидаций, "
                    f"плюсов не меньше {core.TRADER_MIN_PF:g} × минусов)")
+        self.event("отбор по шагам: " + " → ".join(f"{n} {k}" for n, k in funnel["steps"])
+                   + "; если снять одно правило «залётных»: " + ", ".join(f"без «{n}» — {k}" for n, k in funnel["without"]))
 
     def _skip(self, code: str, why: str) -> str:
         """Причина пропуска: текст — вкладке, код — в счётчик за сутки."""
