@@ -16,7 +16,7 @@
   и капитал — из его сделки), плечо — его, выше 10× — 10× (core.copy_size);
   наша ликвидация — по марже позиции;
 - его следующие сделки по бумаге — на открытии свечи после каждой: долил —
-  доливаем в его пропорции (сколько хватит доступной маржи), закрыл часть — та же доля, закрыл 90 %
+  доливаем в его пропорции, пока маржа всех позиций меньше 95 % капитала, закрыл часть — та же доля, закрыл 90 %
   (core.COPY_CLOSE_PCT), всё или развернул — закрываем всё; его выход не
   попал в базу (следующая его сделка — уже с нуля) — выходим на ней; цена
   дошла до его ликвидации — выходим по рынку; до нашей — позиция потеряна
@@ -652,7 +652,7 @@ class Replay:
 
     def copy_event(self, cur: dict[str, Any], after: int, px: float, acct: int, t: int, was: int | None = None) -> dict[str, Any] | None:
         """Сделка трейдера по его бумаге: закрыл или развернул — выходим на
-        открытии свечи t; долил — доливаем в его пропорции (сколько хватит
+        открытии свечи t; долил — доливаем в его пропорции (пока маржа позиций меньше 95 % капитала; сколько хватит
         доступной маржи); закрыл часть — та же доля нашего. До этой сделки он уже был без позиции или в другую сторону
         (was) — его выход в базу не попал: выходим сейчас (живой бот вышел бы
         раньше — он сверяет позицию с Hyperliquid раз в 30 с)."""
@@ -677,8 +677,9 @@ class Replay:
         lot = lv.dec(ins.get("lotSz")) or Decimal(1)
         his, prev = abs(after), cur["his_prev"]
         target = (cur["sz"] * Decimal(his) / Decimal(prev) / lot).to_integral_value(rounding=ROUND_DOWN) * lot
-        if his > prev:   # долив — сколько хватит доступной маржи при плече позиции
-            target = min(target, cur["sz"] + lv.contract_size(ins, self.avail() * cur["lev"], c[1]))
+        if his > prev:   # долив — пока маржа всех позиций меньше core.COPY_ADD_MAX капитала
+            room = max(0.0, self.avail() - (1 - core.COPY_ADD_MAX) * self.equity)
+            target = min(target, cur["sz"] + lv.contract_size(ins, room * cur["lev"], c[1]))
         diff = target - cur["sz"]
         min_sz = lv.dec(ins.get("minSz")) or lot
         if abs(diff) < max(lot, min_sz) or abs(diff) < cur["sz"] * Decimal(repr(lv.COPY_MIN_STEP)):
@@ -882,7 +883,7 @@ def summary(a: argparse.Namespace, rp: Replay, since: int, now: int) -> dict[str
         "period": {"from": since, "to": now},
         # Изолированная маржа: его доля капитала от доступной (до 100 %), плечо — его, не выше leverage.
         "sizing": {"deposit": a.deposit, "deposit_end": round(rp.equity, 2), "leverage": lv.LEVERAGE,
-                   "max_margin_pct": 100.0, "max_open": lv.MAX_OPEN, "margin_mode": "isolated",
+                   "max_margin_pct": core.COPY_ADD_MAX * 100, "max_open": lv.MAX_OPEN, "margin_mode": "isolated",
                    "fee_taker_pct": a.fee_taker, "slippage_pct": a.slippage,
                    "impact_pct": a.impact},
         # Фандинг за все сделки, $: плюс — заплатили (уже в итогах).

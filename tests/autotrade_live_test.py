@@ -1311,10 +1311,10 @@ class DefaultsTest(Base):
                  "COPY_POLL_SEC", "COPY_WAIT_MS", "FRESH_MS", "MATCH_TOL", "COPY_MAX_HOLD_MS", "HOLD_WHY", "OPENS_KEEP")
         got = {x.id: ast.literal_eval(n.value) if isinstance(n.value, ast.Constant) else ast.unparse(n.value)
                for n in tree.body if isinstance(n, ast.Assign) for x in n.targets if isinstance(x, ast.Name) and x.id in names}
-        self.assertEqual(got, {"MAX_OPEN": 10, "OPENS_KEEP": 12, "COPY_CHASE": 0.002, "COPY_MIN_STEP": 0.05,
+        self.assertEqual(got, {"MAX_OPEN": 3, "OPENS_KEEP": 12, "COPY_CHASE": 0.002, "COPY_MIN_STEP": 0.05,
                                "MAX_SLIP": 0.005, "LEVERAGE": "core.COPY_MAX_LEV", "MARGIN_FRAC": 0.05, "COPY_POLL_SEC": 30,
                                "COPY_WAIT_MS": "2 * 3600000", "FRESH_MS": "10 * 60000", "MATCH_TOL": 0.1},
-                         "копирование трейдеров: до 10 позиций, изолированная маржа (предела маржи нет), плечо — его, "
+                         "копирование трейдеров: до 3 позиций, изолированная маржа (предела маржи нет), плечо — его, "
                          "не выше 10×, вход по рынку не хуже 0,2 %, ждём 2 часа; выхода по времени нет")
         self.assertEqual(lv.core.COPY_MAX_LEV, 10)
         with open(lv.core.__file__, encoding="utf-8") as f:
@@ -1324,7 +1324,8 @@ class DefaultsTest(Base):
         self.assertEqual(rules, {"LEADER_DAYS": "30", "TRADER_MIN_TRADES": "5", "TRADER_MAX_TRADES": "200",
                                  "TRADER_WINRATE": "80", "TRADER_MAX_HOLD_MS": "7 * 24 * 3600000", "TRADER_MIN_AGE_DAYS": "14",
                                  "TRADER_MIN_DAYS": "2", "TRADER_MIN_PF": "2.0",
-                                 "COPY_CLOSE_PCT": "90", "COPY_MMR": "0.005", "COPY_MAX_LEV": "10"})
+                                 "COPY_CLOSE_PCT": "90", "COPY_MMR": "0.005", "COPY_MAX_LEV": "10",
+                                 "COPY_ADD_MAX": "0.95"})
         for gone in ("FILTERS", "LEADERS_ONLY", "WHALE_EXIT", "COPY", "TP", "CHASE", "MA_REQUIRED", "MIN_WHALE_USD",
                      "COIN_PAUSE_MS", "LOSS_STREAK", "SIGNAL_MS", "WINDOW_MS"):
             self.assertFalse(hasattr(lv, gone), f"{gone}: прежней стратегии в коде нет")
@@ -1587,10 +1588,10 @@ class CopyTest(Base):
         cut = self.market_orders()[-1]
         self.assertEqual((cut["side"], cut["sz"], cut.get("reduceOnly")), ("sell", "20", True))
 
-    def test_second_position_from_remaining_margin_up_to_ten(self) -> None:
+    def test_second_position_from_remaining_margin_up_to_three(self) -> None:
         """Другой трейдер, а у нас уже позиция — открываем вторую от маржи,
         что осталась доступной (капитал минус изолированная маржа первой);
-        так — до 10 позиций сразу, по одной на бумагу."""
+        так — до 3 позиций сразу, по одной на бумагу."""
         tr = self.go()
         self.picked("0xu")
         self.opened(tr)   # 0xt: 25 % от 20 000 — маржа 5 000 $, 50 контрактов
@@ -1613,25 +1614,28 @@ class CopyTest(Base):
         for i in range(12):
             self.his("0xu", f"C{i}", 0, 10.0, "B", 10.0, lev=1)
             self.step(tr)
-        self.assertEqual(len(self.state()["opens"]), 10, "не больше 10 позиций")
+        self.assertEqual(len(self.state()["opens"]), 3, "не больше 3 позиций")
         self.assertEqual(self.state()["last_skip"]["code"], "own_open")
 
     def test_add_from_db_by_proportion_and_margin_limit(self) -> None:
-        """Доливка из базы — в его пропорции; доступной маржи не хватает — сколько
-        хватит; цены OKX нет — повтор позже."""
+        """Доливка из базы — в его пропорции; маржа всех позиций — не больше 95 %
+        капитала (дальше не усредняем); цены OKX нет — повтор позже."""
         tr = self.go()
         self.his("0xt", "BTC", 0, 0.5, "B", 100_000.0, ago=MIN)
         tr.step()
         self.his("0xt", "BTC", 0.5, 0.25, "B", 100_000.0)
         self.step(tr)
         self.assertEqual(self.market_orders()[-1]["sz"], "25", "× 1,5")
-        self.ex.eq = 8_000.0   # доступно 8 000 − 7 500 (маржа 75 контрактов при 10×) = 500 $ → 5 контрактов
+        self.ex.eq = 10_000.0   # занято 7 500 (75 контрактов при 10×), до 95 % — ещё 2 000 $ → 20 контрактов
         self.his("0xt", "BTC", 0.75, 0.75, "B", 100_000.0)
         with mock.patch.object(tr.okx, "ticker", side_effect=lv.OkxError("50001", "занято")):
             self.step(tr)
         self.assertEqual(len(self.market_orders()), 2, "цены нет — ждём")
         self.step(tr, 2 * MIN)
-        self.assertEqual((self.market_orders()[-1]["sz"], self.open()["size"]), ("5", 80.0), "× 2 — но сколько хватит маржи")
+        self.assertEqual((self.market_orders()[-1]["sz"], self.open()["size"]), ("20", 95.0), "× 2 — но до 95 % капитала")
+        self.his("0xt", "BTC", 1.5, 1.5, "B", 100_000.0)   # занято 9 500 = 95 % — дальше не усредняем
+        self.step(tr, 2 * MIN)
+        self.assertEqual((len(self.market_orders()), self.open()["size"]), (3, 95.0))
 
     def test_several_at_once_and_only_picked(self) -> None:
         """У обоих отобранных цена годная — входим в обе (по одной за шаг, после

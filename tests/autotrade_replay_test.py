@@ -360,8 +360,8 @@ class CopyReplayTest(ReplayBase):
         self.assertAlmostEqual(tr.pnl, 1.0 * (liq - 100_000.0) - 50.0, places=4)
 
     def test_add_capped_by_free_margin_and_short_liquidation_side(self) -> None:
-        """Шорт 0,5 BTC (его 25 % капитала): долил ×8 — у нас сколько хватит
-        доступной маржи (15 000 × 10 = 1,5 BTC) — 2 BTC, маржа 20 000; цена
+        """Шорт 0,5 BTC (его 25 % капитала): долил ×8 — у нас пока маржа меньше
+        95 % капитала (ещё 14 000 × 10 = 1,4 BTC) — 1,9 BTC, маржа 19 000; цена
         растёт — ликвидация шорта выше входа (~+9,5 %): +12 % — потеряна."""
         his = mock.patch.object(rp, "his_liq", lambda *_a: 0.0)   # его ликвидация неизвестна — проверяем нашу
         his.start()
@@ -372,8 +372,8 @@ class CopyReplayTest(ReplayBase):
         r = self.go(rows, step_price(100_000, [(T + 60 * MIN, 0.12)]))
         [tr] = r["trades"]
         self.assertEqual((tr.side, tr.why, tr.exit_t), (-1, "ликвидация", T + 60 * MIN))
-        self.assertAlmostEqual(tr.notional, 200_000.0)
-        self.assertAlmostEqual(tr.exit_px, rp.core.liq_price(20_000.0, 100_000.0, 2.0, -1))
+        self.assertAlmostEqual(tr.notional, 190_000.0)
+        self.assertAlmostEqual(tr.exit_px, rp.core.liq_price(19_000.0, 100_000.0, 1.9, -1))
 
     def test_one_position_per_coin_and_events_by_coin(self) -> None:
         """Два трейдера в один BTC — у нас одна позиция (по одной на бумагу);
@@ -663,8 +663,9 @@ class RiskReplayTest(ReplayBase):
         r = self.go(self.copy(), step_price(100_000, []))
         self.assertAlmostEqual(r["trades"][0].notional, 50_000.0)
         self.assertIn("изолированная маржа — его доля капитала от доступной, плечо — его, не выше 10×", r["text"])
-        self.assertIn("до 10 позиций сразу", r["text"])
-        self.assertEqual((r["summary"]["sizing"]["max_open"], r["summary"]["sizing"]["margin_mode"]), (10, "isolated"))
+        self.assertIn("до 3 позиций сразу", r["text"])
+        self.assertEqual((r["summary"]["sizing"]["max_open"], r["summary"]["sizing"]["margin_mode"],
+                          r["summary"]["sizing"]["max_margin_pct"]), (3, "isolated", 95.0))
         os.remove(self.db)
         rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 0.5, "B", 100_000.0, lev=20),
                 self.his("0xt", "BTC", T + 60 * MIN, 0.5, 0.5, "A", 100_000.0)]
