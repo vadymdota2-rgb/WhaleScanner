@@ -83,6 +83,8 @@ class FakeOkx:
             return ok([{"totalEq": str(self.eq)}])
         if p == "/api/v5/account/positions":
             return ok(self.pos)
+        if p == "/api/v5/account/trade-fee":   # у OKX минус — плата
+            return ok([{"instType": q["instType"], "taker": "", "maker": "", "takerU": "-0.0005", "makerU": "-0.0002"}])
         if p == "/api/v5/account/set-leverage":
             self.lever[b["instId"]] = int(b["lever"])
             return ok([{"lever": b["lever"]}])
@@ -115,6 +117,11 @@ class FakeOkx:
                         o["pnl"] = str(round(float(b["sz"]) * (px - float(p["avgPx"])) * (1 if b["side"] == "sell" else -1)
                                              * float(self.instr[b["instId"]]["ctVal"]), 6))
                         p["pos"] = str(sign * left)
+                        p["closed_pnl"] = float(p.get("closed_pnl", 0)) + float(o["pnl"])
+                        if abs(left) <= 1e-12:   # закрыта целиком — в истории позиций (итог всей позиции)
+                            self.history.insert(0, {"instId": b["instId"], "type": "2", "uTime": str(T0 + 1),
+                                                    "realizedPnl": str(p["closed_pnl"]), "closeAvgPx": str(px),
+                                                    "fee": "0", "fundingFee": "0"})
                 self.pos = [p for p in self.pos if abs(float(p["pos"])) > 1e-12]
             elif kind == "market" and any(
                     p["instId"] == b["instId"] and p.get("posSide", "net") == b.get("posSide", "net")
@@ -407,6 +414,35 @@ class TradeTest(Base):
         self.assertEqual((last["side"], last["ordType"], last.get("reduceOnly")), ("sell", "market", True))
         self.assertEqual(self.trades()[-1]["why"], "трейдер вышел")
 
+    def test_journal_for_backtest_decisions_switch_and_fees(self) -> None:
+        """Для сверки бэктеста: решение по каждому сигналу — в decisions.jsonl
+        (то же решение по тому же сигналу — один раз); «Старт»/«Стоп» по
+        времени — в state.on_log (только переключения, порча — без неё);
+        комиссии счёта OKX — в state.fee_rate, % (плюс — платим)."""
+        tr = self.go(on=False)
+        t_off = self.now
+        self.opened(tr)
+        self.on()
+        self.step(tr, 1000)
+        self.step(tr, 1000)
+        st = self.state()
+        self.assertEqual(st["on_log"], [[t_off, False], [t_off + 1000, True]])
+        self.assertEqual((st["fee_rate"]["taker"], st["fee_rate"]["maker"], st["fee_rate"]["inst_type"]), (0.05, 0.02, "SWAP"))
+        self.his("0xt", "STX", 0, 1000.0, "B", 0.5, ago=MIN)
+        self.ex.pos.append({"instId": "STX-USDT-SWAP", "pos": "5", "posSide": "net", "avgPx": "0.5"})   # ручная
+        for _ in range(3):
+            self.step(tr, 1000)
+        with open(os.path.join(self.dir, "live", "decisions.jsonl"), encoding="utf-8") as f:
+            got = [json.loads(x) for x in f]
+        self.assertEqual([(d["coin"], d["code"]) for d in got], [("BTC", "entered"), ("STX", "manual_same")])
+        self.assertEqual({k for d in got for k in d}, {"at", "tid", "ts", "wallet", "coin", "side", "code"})
+        self.assertEqual(got[0]["tid"], self.open()["sig_tid"])
+        self.assertGreaterEqual(got[0]["at"], got[0]["ts"])
+        st["on_log"] = [[1, True], "x", [2, "да"], [float("nan"), False]]
+        with open(os.path.join(self.dir, "live", "state.json"), "w", encoding="utf-8") as f:
+            json.dump(st, f)
+        self.assertEqual(self.trader().st["on_log"], [[1, True]])
+
     def test_same_instrument_as_manual_is_skipped(self) -> None:
         """Ручная позиция на той же бумаге: сделка бота смешалась бы с ней
         (в режиме net — вычлась бы)."""
@@ -578,7 +614,9 @@ class ExitTest(Base):
 
     def test_exit_order_still_filling_waits(self) -> None:
         """Ордер выхода ещё исполняется (висит) — второй не идёт; исполнился —
-        сделка записана с итогом частичных и выхода."""
+        ждём историю позиций OKX до 5 минут; её нет — сделка записана по нашим
+        ордерам: итог выхода и частичных закрытий с комиссиями входа,
+        подстроек и выхода."""
         tr = self.go()
         self.opened(tr)
         real = tr.okx.order
@@ -587,9 +625,12 @@ class ExitTest(Base):
             got = real(body)
             if body["clOrdId"].startswith("wtex"):
                 self.ex.orders[-1].update(state="live", accFillSz="0")
+                self.ex.history.clear()
             return got
 
         tr.okx.order = order  # type: ignore[method-assign]
+        tr.st["opens"][0]["copy"].update(realized=5.0, fees=-1.0)   # частичное закрытие и комиссии подстроек
+        tr.st["opens"][0]["fee_in"] = -2.0                            # комиссия входа
         self.out(tr)
         self.step(tr)
         self.step(tr, 61_000)
@@ -597,7 +638,32 @@ class ExitTest(Base):
         ex = next(o for o in self.ex.orders if str(o.get("clOrdId", "")).startswith("wtex"))
         ex.update(state="filled", accFillSz="50", avgPx="100000", pnl="12", fee="-3")
         self.step(tr, 61_000)
-        self.assertEqual((self.open(), self.trades()[-1]["pnl"], self.trades()[-1]["fee"]), (None, 12.0, -3.0))
+        self.assertIsNotNone(self.open(), "истории ещё нет — ждём")
+        self.step(tr, 5 * MIN)
+        # 12 выхода + 5 частичного − комиссии: 3 выхода, 1 подстроек, 2 входа.
+        self.assertEqual((self.open(), self.trades()[-1]["pnl"], self.trades()[-1]["fee"]), (None, 11.0, -6.0))
+
+    def test_exit_result_from_okx_position_history(self) -> None:
+        """Итог сделки — как у биржи: из истории позиций OKX (с комиссиями
+        входа, доливов, выхода и фандингом), а не только PnL ордеров; в записи —
+        сигнал трейдера (его сделка), наша маржа и плечо — для сверки с бэктестом."""
+        tr = self.go()
+        self.opened(tr)
+        real = tr.okx.order
+
+        def order(body):
+            got = real(body)
+            if body["clOrdId"].startswith("wtex"):
+                self.ex.history[0].update(realizedPnl="-7.5", fee="-2", fundingFee="-0.5")
+            return got
+
+        tr.okx.order = order  # type: ignore[method-assign]
+        self.out(tr)
+        self.step(tr)
+        [t] = self.trades()
+        self.assertEqual((t["pnl"], t["fee"], t["funding"], t["why"]), (-7.5, -2.0, -0.5, "трейдер вышел"))
+        self.assertEqual((t["sig_tid"], t["margin_pct"], t["lev"]), (5011, 25.0, 10))
+        self.assertGreater(t["sig_ts"], 0)
 
     def test_crash_before_record_keeps_copy(self) -> None:
         """Служба упала между ордером входа и его проверкой: после перезапуска

@@ -33,6 +33,14 @@
 исключённые OKX бумаги), и там же сверка с его настоящими сделками за
 период. Ход — в progress.json. Итог — summary.json и report.txt.
 
+Точность — по журналам живого бота (--live-dir, calibrate и LiveLog):
+комиссии — как у счёта OKX, задержка решения и проскальзывание входа —
+измеренные на его сигналах и сделках; чего бэктест знать не может, — как
+было у бота: «Стоп» (on_log), пропуски по внешним причинам (ручная позиция,
+отказ OKX, закрытый ключу рынок…) и маржа с плечом его входа (данные
+Hyperliquid на тот момент). Сверка — по сигналу трейдера (tid): совпадение
+решений, сделок и итога в % (reconcile, accuracy).
+
     python3 tools/autotrade_replay.py --db ~/WhaleScanner/hyperliquid.db --since-days 30
 """
 from __future__ import annotations
@@ -362,6 +370,112 @@ def account(live_dir: str) -> tuple[dict[str, dict[str, Any]] | None, set[str], 
     return venue, blocked, name
 
 
+# Причины пропуска у живого бота, которых бэктест знать не может (окружение,
+# а не правила): их решение по сигналу повторяется, а не считается заново.
+ENV_CODES = frozenset({"manual_same", "blocked", "market", "rejected", "unverified", "own_unknown", "entering",
+                       "unconfirmed", "no_inst", "no_price", "bad_params", "limit_miss", "no_equity", "other"})
+
+
+@dataclass
+class LiveLog:
+    """Журналы живого бота за период (read_live): сделки, решение по каждому
+    сигналу (tid → «entered» или код пропуска), когда он его увидел,
+    «Старт»/«Стоп», комиссии счёта, маржа и плечо его входов."""
+    trades: list[dict[str, Any]]
+    decided: dict[int, str]
+    seen: dict[int, int]                     # tid → задержка, мс: увидел сигнал минус его сделка
+    on_log: list[tuple[int, bool]]
+    fee: tuple[float, float] | None          # тейкер, мейкер, %
+    sizes: dict[int, tuple[float, int]]      # tid → (маржа % капитала, плечо)
+
+
+def read_live(live_dir: str, since: int) -> LiveLog | None:
+    """Журналы живого бота (decisions.jsonl с прежней частью .1,
+    state.json, trades.jsonl) с момента since; каталога нет — None.
+    Испорченные строки — без них."""
+    if not live_dir:
+        return None
+    rows: list[dict[str, Any]] = []
+    for name in ("decisions.jsonl.1", "decisions.jsonl"):
+        try:
+            with open(os.path.join(live_dir, name), encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        r = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(r, dict) and all(isinstance(r.get(k), int) and not isinstance(r.get(k), bool)
+                                                   for k in ("at", "tid", "ts")) \
+                            and isinstance(r.get("code"), str) and r["at"] >= since:
+                        rows.append(r)
+        except OSError:
+            pass
+    decided: dict[int, str] = {}
+    seen: dict[int, int] = {}
+    for r in sorted(rows, key=lambda x: x["at"]):
+        tid = r["tid"]
+        if decided.get(tid) != "entered":
+            decided[tid] = r["code"]
+        seen.setdefault(tid, r["at"] - r["ts"])
+    on_log: list[tuple[int, bool]] = []
+    fee: tuple[float, float] | None = None
+    try:
+        with open(os.path.join(live_dir, "state.json"), encoding="utf-8") as f:
+            st = json.load(f)
+        if isinstance(st, dict):
+            on_log = sorted((int(x[0]), x[1]) for x in st.get("on_log") or []
+                            if isinstance(x, list) and len(x) == 2 and lv.num(x[0]) > 0 and isinstance(x[1], bool))
+            fr = st.get("fee_rate")
+            if isinstance(fr, dict) and all(abs(lv.num(fr.get(k), 99.0)) < 1 for k in ("taker", "maker")):
+                fee = (lv.num(fr["taker"]), lv.num(fr["maker"]))
+    except (OSError, ValueError, TypeError):
+        pass
+    trades = live_trades(live_dir, since)
+    sizes = {int(t["sig_tid"]): (float(t["margin_pct"]), int(t["lev"])) for t in trades
+             if isinstance(t.get("sig_tid"), int) and lv.num(t.get("margin_pct")) > 0 and 1 <= lv.num(t.get("lev")) <= 125}
+    return LiveLog(trades, decided, seen, on_log, fee, sizes)
+
+
+def median(xs: Sequence[float]) -> float:
+    s = sorted(xs)
+    n = len(s)
+    return (s[n // 2] + s[(n - 1) // 2]) / 2 if n else 0.0
+
+
+def calibrate(a: argparse.Namespace, lg: LiveLog | None, prices: Prices) -> dict[str, Any]:
+    """Затраты и задержка — как у живого бота, если не заданы явно:
+    комиссии — его счёта OKX; задержка решения — медиана «увидел сигнал минус
+    его сделка» (от 5 сигналов); проскальзывание входа — медиана его цены
+    входа против открытия минутной свечи (от 3 сделок; влияние размера тогда
+    уже в нём — --impact 0). Нет данных — прежние оценки."""
+    src: dict[str, str] = {}
+
+    def pick(name: str, live: float | None, default: float) -> None:
+        if getattr(a, name) is not None:
+            src[name] = "задано"
+        elif live is not None:
+            setattr(a, name, live)
+            src[name] = "живой бот"
+        else:
+            setattr(a, name, default)
+            src[name] = "оценка"
+
+    fee = lg.fee if lg is not None else None
+    pick("fee_taker", fee[0] if fee else None, 0.05)
+    pick("fee_maker", fee[1] if fee else None, 0.02)
+    delays = [d / 1000 for d in (lg.seen.values() if lg is not None else []) if 0 <= d <= lv.COPY_WAIT_MS]
+    pick("delay", round(median(delays), 1) if len(delays) >= 5 else None, 5)
+    slips: list[float] = []
+    for L in lg.trades if lg is not None else []:
+        c = prices.candle(f"{str(L['inst']).split('-', 1)[0]}-USDT-SWAP", int(L["opened"]))
+        if c is not None:
+            slips.append(L["side"] * (float(L["px_in"]) / c[1] - 1) * 100)
+    pick("slippage", round(min(1.0, max(0.0, median(slips))), 4) if len(slips) >= 3 else None, 0.05)
+    pick("impact", 0.0 if src["slippage"] == "живой бот" else None, 0.5)
+    return {"fee_taker_pct": a.fee_taker, "fee_maker_pct": a.fee_maker, "delay_s": a.delay, "slippage_pct": a.slippage,
+            "impact_pct": a.impact, "source": src, "samples": {"delay": len(delays), "slippage": len(slips)}}
+
+
 def his_liq(pos: int, px: float, acct: int, side: int) -> float:
     """Его цена ликвидации (оценка: кросс-маржа Hyperliquid, весь его капитал
     за позицию) — по позиции, цене и капиталу из его сделки; капитала нет — 0."""
@@ -403,6 +517,8 @@ class Trade:
     wallet: str         # трейдер
     fees: float         # $ комиссий входа, подстроек и выхода (уже в pnl)
     funding: float = 0.0  # $ фандинга: плюс — заплатили, минус — получили (уже в pnl)
+    tid: int = 0          # его сделка-сигнал (для сверки с живым ботом)
+    margin_pct: float = 0.0   # наша маржа на входе, % капитала
 
     @property
     def open(self) -> bool:
@@ -414,7 +530,8 @@ class Replay:
 
     def __init__(self, a: argparse.Namespace, prices: Prices, instr: dict[str, dict[str, Any]],
                  progress: Callable[[dict[str, Any]], None], mark: Prices | None = None, funding: Funding | None = None,
-                 venue: dict[str, dict[str, Any]] | None = None, blocked: set[str] | None = None) -> None:
+                 venue: dict[str, dict[str, Any]] | None = None, blocked: set[str] | None = None,
+                 live: LiveLog | None = None) -> None:
         self.a, self.px, self.instr, self.progress = a, prices, instr, progress
         self.mark, self.funding = mark, funding   # маркировочная цена (ликвидация) и ставки фандинга
         self.venue, self.blocked = venue, blocked or set()   # бумаги счёта живого бота (account)
@@ -428,10 +545,37 @@ class Replay:
         self.leaders: dict[str, list[float]] = {}   # трейдеры на текущие сутки (как живой бот)
         self.leaders_day = -1
         self.leader_days: list[list[int]] = []      # [начало суток, сколько трейдеров] — для отчёта
+        self.live = live                            # журналы живого бота (read_live) — то, чего бэктест не знает
+        self.decided: dict[int, str] = {}           # сигнал (tid) → «entered» или код пропуска — для сверки
+        self.live_sizes = 0                         # входов с маржой и плечом живого бота
 
-    def avail(self) -> float:
-        """Доступная маржа: капитал (с итогом закрытых сделок) минус маржа открытых копий."""
-        return max(0.0, self.equity - float(sum(c["margin"] for c in self.opens)))
+    def skip(self, code: str, tid: int = 0) -> None:
+        """Пропуск сигнала: счётчик и решение по сигналу (для сверки)."""
+        self.skips[code] += 1
+        if tid:
+            self.decided[tid] = code
+
+    def is_off(self, t: int) -> bool:
+        """Живой бот был выключен («Стоп») в момент t (state.on_log); до
+        первой записи — неизвестно: считаем включённым."""
+        log = self.live.on_log if self.live is not None else []
+        i = bisect.bisect_right(log, (t, True)) - 1
+        return i >= 0 and not log[i][1]
+
+    def eq_now(self, t: int) -> float:
+        """Капитал в момент t, как totalEq у OKX: закрытые сделки плюс у
+        открытых — частичные итоги, комиссии, фандинг и нереализованный итог
+        по цене открытия свечи t."""
+        e = self.equity
+        for c in self.opens:
+            k = self.px.candle(c["inst"], t)
+            px = k[1] if k is not None else c["avg"]
+            e += c["realized"] - c["fees"] - c["funding"] + c["coins"] * c["side"] * (px - c["avg"])
+        return e
+
+    def avail(self, t: int) -> float:
+        """Доступная маржа в момент t (как у живого бота): капитал минус маржа открытых копий."""
+        return max(0.0, self.eq_now(t) - float(sum(c["margin"] for c in self.opens)))
 
     def leaders_at(self, now: int) -> dict[str, list[float]]:
         """Отобранные трейдеры на сутки момента now — по их сделкам за
@@ -466,13 +610,13 @@ class Replay:
                 "FROM hl_fills WHERE ts >= ? AND ts <= ? ORDER BY ts, tid", (since, until))
             done, last_note, last_save = 0, 0.0, time.time()
             while batch := rows.fetchmany(5000):
-                for _tid, wallet, coin, code, ts, start, sz, side, px, lev, acct in batch:
+                for tid, wallet, coin, code, ts, start, sz, side, px, lev, acct in batch:
                     done += 1
                     was = start if start is not None else 0 if code in (core.OPEN_LONG, core.OPEN_SHORT) else None
                     after = core.position_after(was, sz, side)
                     if after is None or was is None:
                         continue
-                    t_ev = -(-(int(ts) + self.a.delay * 1000) // BAR_MS) * BAR_MS   # свеча, когда бот это увидит
+                    t_ev = -(-(int(ts) + int(self.a.delay * 1000)) // BAR_MS) * BAR_MS   # свеча, когда бот это увидит
                     if pending and len(self.opens) < lv.MAX_OPEN:
                         self.copy_wait(pending, t_ev)   # цена дошла раньше этой сделки — вход
                     key = (str(wallet), str(coin))
@@ -486,12 +630,13 @@ class Replay:
                         sg["his_max"] = max(sg["his_max"], abs(after))
                         if after == 0 or (after > 0) != (sg["side"] > 0) or core.copy_closed(after, sg["his_max"]):
                             del pending[key]
-                            self.skips["whale_out"] += 1
+                            self.skip("whale_out", sg["tid"])
                         else:
                             sg.update(after=after, lev_px=lv.num(px), acct=int(lv.num(acct)), lev=lv.num(lev))
                     if after == 0 or (was != 0 and (was > 0) == (after > 0)):
                         continue   # не новая позиция
-                    sig = self.copy_signal(key[0], key[1], after, lv.num(px), int(lv.num(acct)), t_ev, int(ts), lv.num(lev))
+                    sig = self.copy_signal(key[0], key[1], after, lv.num(px), int(lv.num(acct)), t_ev, int(ts), lv.num(lev),
+                                           int(tid))
                     if sig is not None:
                         pending[key] = sig
                 if time.time() - last_note > 2:
@@ -513,15 +658,20 @@ class Replay:
                        "requests": self.requests()})
 
     def copy_signal(self, wallet: str, coin: str, after: int, px: float, acct: int, t: int, ts: int,
-                    lev: float = 0.0) -> dict[str, Any] | None:
-        """Новая позиция трейдера (его сделка в ts, бот видит её на свече t) —
-        ждущий сигнал с его точкой входа px; не отобран, бумаги нет на OKX или
+                    lev: float = 0.0, tid: int = 0) -> dict[str, Any] | None:
+        """Новая позиция трейдера (его сделка tid в ts, бот видит её на свече
+        t) — ждущий сигнал с его точкой входа px; не отобран, живой бот
+        пропустил его по внешней причине (ENV_CODES), бумаги нет на OKX или
         другой актив — причина пропуска в skips."""
         def skip(code: str) -> None:
-            self.skips[code] += 1
+            self.skip(code, tid)
 
         if wallet not in self.leaders_at(t):
             skip("not_leader")
+            return None
+        env = self.live.decided.get(tid) if self.live is not None else None
+        if env in ENV_CODES:
+            skip(str(env))   # чего бэктест знать не может (ручная позиция, отказ OKX…) — как у бота
             return None
         base, scale = core.okx_candidate(coin)
         inst = f"{base}-USDT-SWAP"   # цены — по USDT-SWAP; на европейском счёте контракт — его XPERP (venue)
@@ -539,7 +689,7 @@ class Replay:
             return None
         return {"wallet": wallet, "coin": coin, "inst": inst, "ins": ins, "side": side, "after": after, "lev_px": px,
                 "acct": acct, "lev": lev, "ts": ts, "t": t, "lim": px / scale * (1 + side * lv.COPY_CHASE),
-                "his_max": abs(after), "scale": scale}
+                "his_max": abs(after), "scale": scale, "tid": tid}
 
     def copy_wait(self, pending: dict[tuple[str, str], dict[str, Any]], until: int) -> None:
         """Ждущие сигналы — по свечам до until (не включая), пока есть место
@@ -547,7 +697,9 @@ class Replay:
         где цена дошла до границы lv.COPY_CHASE от входа его трейдера (лонг —
         не выше, шорт — не ниже; touch), — вход на ней (copy_open); бумага уже
         занята своей позицией — сигнал ждёт её выхода. Сигнал старше
-        lv.COPY_WAIT_MS от его сделки без такой цены — пропуск «chase»."""
+        lv.COPY_WAIT_MS от его сделки без такой цены — пропуск «chase»;
+        живой бот в это время был выключен («Стоп», is_off) — свечи не в счёт,
+        окно вышло так — пропуск «off»."""
         while pending and len(self.opens) < lv.MAX_OPEN:
             held = {c["inst"] for c in self.opens}
             best: tuple[int, tuple[str, str], float] | None = None
@@ -555,10 +707,14 @@ class Replay:
                 if sg["inst"] in held:
                     if until > sg["ts"] + lv.COPY_WAIT_MS:
                         del pending[key]   # окно вышло, а бумага всё это время была занята
-                        self.skips["own_same"] += 1
+                        self.skip("own_same", sg["tid"])
                     continue
                 t, end = max(sg["t"], self.free_at), min(until, sg["ts"] + lv.COPY_WAIT_MS + 1)
                 while t < end and (best is None or t < best[0]):
+                    if self.is_off(t):
+                        sg["off"] = True
+                        t += BAR_MS
+                        continue
                     c = self.px.candle(sg["inst"], t)
                     got = touch(c, sg["side"], sg["lim"]) if c is not None else None
                     if got is not None:
@@ -570,7 +726,8 @@ class Replay:
                     continue
                 if t > sg["ts"] + lv.COPY_WAIT_MS:
                     del pending[key]   # окно вышло: цена не дошла или всё это время была своя позиция
-                    self.skips["own_open" if self.free_at > sg["ts"] + lv.COPY_WAIT_MS else "chase"] += 1
+                    self.skip("own_open" if self.free_at > sg["ts"] + lv.COPY_WAIT_MS
+                              else "off" if sg.get("off") else "chase", sg["tid"])
             if best is None:
                 return
             self.copy_open(pending.pop(best[1]), best[0], best[2])
@@ -581,29 +738,38 @@ class Replay:
         границу (его вход ± lv.COPY_CHASE); трейдер уже не отобран или объём
         меньше минимума — пропуск. Размер — core.copy_size: изолированная
         маржа — его доля капитала в позиции от нашей доступной маржи, плечо —
-        его (не выше 10×); его данных нет — 5 % доступной × 10×."""
+        его (не выше 10×); его данных нет — 5 % доступной × 10×. Живой бот
+        входил по этому сигналу — маржа (% капитала) и плечо — как у него: он
+        брал данные трейдера с Hyperliquid в тот момент, бэктест их не знает."""
         if sg["wallet"] not in self.leaders_at(t):
-            self.skips["not_leader"] += 1
+            self.skip("not_leader", sg["tid"])
             return None
         ins, side = sg["ins"], sg["side"]
-        avail = self.avail()
-        margin, lev = core.copy_size(avail, abs(sg["after"]) / core.NANOS * sg["lev_px"], sg["lev"], sg["acct"] / core.NANOS)
+        avail, eq = self.avail(t), self.eq_now(t)
+        his = self.live.sizes.get(sg["tid"]) if self.live is not None else None
+        if his is not None:
+            margin, lev = min(avail, eq * his[0] / 100), his[1]
+            self.live_sizes += 1
+        else:
+            margin, lev = core.copy_size(avail, abs(sg["after"]) / core.NANOS * sg["lev_px"], sg["lev"],
+                                         sg["acct"] / core.NANOS)
         if margin <= 0:
             margin, lev = avail * lv.MARGIN_FRAC, lv.LEVERAGE
         n = margin * lev
         entry = o * (1 + side * self.slip(sg["inst"], t, n))
         sz = lv.contract_size(ins, n, entry)
         if avail <= 0 or sz <= 0:
-            self.skips["min_size"] += 1
+            self.skip("min_size", sg["tid"])
             return None
         coins = float(sz) * coin_per_contract(ins, entry)
-        self.skips["entered"] += 1
+        self.skip("entered", sg["tid"])
         cur = {"wallet": sg["wallet"], "coin": sg["coin"], "inst": sg["inst"], "ins": ins, "side": side, "scale": sg["scale"],
                "his_liq": his_liq(sg["after"], sg["lev_px"], sg["acct"], side) / sg["scale"],
                "his_prev": abs(sg["after"]), "his_max": sg["his_max"], "sz": sz, "coins": coins, "avg": entry,
                "entry_px": entry, "entry_t": t, "last_t": t, "fees": coins * entry * self.a.fee_taker / 100,
                "funding": 0.0, "realized": 0.0, "mae": 0.0, "notional": coins * entry,
-               "lev": lev, "margin": coins * entry / lev}
+               "lev": lev, "margin": coins * entry / lev, "tid": sg["tid"],
+               "margin_pct": round(coins * entry / lev / eq * 100, 3) if eq > 0 else 0.0}
         self.opens.append(cur)
         return cur
 
@@ -660,7 +826,7 @@ class Replay:
         раньше — он сверяет позицию с Hyperliquid раз в 30 с)."""
         if was is not None and (was == 0 or (was > 0) != (cur["side"] > 0)):
             self.copy_close(cur, t, "трейдер вышел")
-            self.skips["missed_exit"] += 1
+            self.skip("missed_exit")
             return None
         cur["his_max"] = max(cur["his_max"], abs(after))
         out = after == 0 or (after > 0) != (cur["side"] > 0) or core.copy_closed(after, cur["his_max"])
@@ -680,7 +846,7 @@ class Replay:
         his, prev = abs(after), cur["his_prev"]
         target = (cur["sz"] * Decimal(his) / Decimal(prev) / lot).to_integral_value(rounding=ROUND_DOWN) * lot
         if his > prev:   # долив — пока маржа всех позиций меньше core.COPY_ADD_MAX капитала
-            room = max(0.0, self.avail() - (1 - core.COPY_ADD_MAX) * self.equity)
+            room = max(0.0, self.avail(t) - (1 - core.COPY_ADD_MAX) * self.eq_now(t))
             target = min(target, cur["sz"] + lv.contract_size(ins, room * cur["lev"], c[1]))
         diff = target - cur["sz"]
         min_sz = lv.dec(ins.get("minSz")) or lot
@@ -726,7 +892,7 @@ class Replay:
             cur["fees"] += cur["coins"] * px * self.a.fee_taker / 100
         pnl = cur["realized"] + cur["coins"] * side * (px - cur["avg"]) - cur["fees"] - cur["funding"]
         self.trades.append(Trade(cur["coin"], side, cur["entry_t"], t, cur["entry_px"], px, cur["notional"], pnl,
-                                 why, cur["mae"], cur["wallet"], cur["fees"], cur["funding"]))
+                                 why, cur["mae"], cur["wallet"], cur["fees"], cur["funding"], cur["tid"], cur["margin_pct"]))
         if cur in self.opens:
             self.opens.remove(cur)
         if why != "открыта":
@@ -797,21 +963,32 @@ def live_trades(live_dir: str, since: int) -> list[dict[str, Any]]:
     return sorted(out, key=lambda r: r["opened"])
 
 
-def reconcile(live: Sequence[dict[str, Any]], model: Sequence[Trade], now: int) -> dict[str, Any]:
-    """Сверка бэктеста с настоящими сделками бота за тот же период: пара — та
-    же бумага, сторона и трейдер, вход бэктеста не
-    дальше lv.COPY_WAIT_MS от входа бота — ближайший. Разницы — в % (размер
-    у бэктеста свой): вход и выход (плюс — бэктест получил цену лучше бота),
-    итог сделки (п. п. от номинала: бэктест минус бот). Сделки только у
-    бэктеста — с первого входа бота (бот мог быть выключен «Стопом»)."""
+def reconcile(live: Sequence[dict[str, Any]], model: Sequence[Trade], now: int,
+              live_dec: dict[int, str] | None = None, model_dec: dict[int, str] | None = None) -> dict[str, Any]:
+    """Сверка бэктеста с настоящими сделками бота за тот же период: пара —
+    тот же сигнал трейдера (его сделка tid), если он записан; у прежних
+    записей — та же бумага, сторона и трейдер, вход бэктеста не дальше
+    lv.COPY_WAIT_MS от входа бота — ближайший. Разницы — в %: вход и выход
+    (плюс — бэктест получил цену лучше бота), итог сделки (п. п. от номинала:
+    бэктест минус бот). Сделки только у бэктеста — с первого входа бота.
+    Точность (accuracy): решения — по сигналам из журнала бота, где решили
+    оба (вошли или нет — одинаково); сделки — сколько сделок бота есть и в
+    бэктесте; итог — насколько сумма итогов пар (п. п.) у бэктеста близка к
+    боту (100 — равна)."""
     closed = [t for t in model if not t.open]
     used: set[int] = set()
     pairs: list[tuple[dict[str, Any], Trade | None]] = []
     for L in live:
         base = str(L["inst"]).split("-", 1)[0]
+        sig = L.get("sig_tid") if isinstance(L.get("sig_tid"), int) else None
         best: tuple[int, int] | None = None
         for i, R in enumerate(closed):
             if i in used or R.side != L["side"] or R.wallet != L["wallet"] or core.okx_candidate(R.coin)[0] != base:
+                continue
+            if sig is not None and R.tid:
+                if R.tid == sig:
+                    best = (0, i)
+                    break
                 continue
             d = abs(R.entry_t - int(L["opened"]))
             if d <= lv.COPY_WAIT_MS and (best is None or d < best[0]):
@@ -837,7 +1014,22 @@ def reconcile(live: Sequence[dict[str, Any]], model: Sequence[Trade], now: int) 
              "live_why": str(L.get("why", "")),
              **({"model_in": R.entry_t, "model_px_in": R.entry_px, "model_px_out": R.exit_px, "model_pct": round(r_pct(R), 3),
                  "model_why": R.why} if R is not None else {})} for L, R in pairs[-30:]]
+    ld, md = live_dec or {}, model_dec or {}
+    common = [t for t in ld if t in md]
+    same = sum((ld[t] == "entered") == (md[t] == "entered") for t in common)
+    sum_l, sum_m = sum(pct(L) for L, _R in both), sum(r_pct(R) for _L, R in both)
+    scale = sum(abs(pct(L)) for L, _R in both)
+    accuracy = {
+        "decisions": len(common), "decisions_same": same,
+        "decisions_pct": round(100 * same / len(common), 1) if common else None,
+        "trades_pct": round(100 * len(both) / len(live), 1) if live else None,
+        "pnl_live_pct": round(sum_l, 3), "pnl_model_pct": round(sum_m, 3),
+        "pnl_pct": round(max(0.0, 100 - abs(sum_m - sum_l) / scale * 100), 1) if scale > 0 else None,
+        "entry_abs_pct": avg([abs(L["px_in"] - R.entry_px) / L["px_in"] * 100 for L, R in both]),
+        "exit_abs_pct": avg([abs(R.exit_px - L["px_out"]) / L["px_out"] * 100 for L, R in both]),
+    }
     return {
+        "accuracy": accuracy,
         "from": start, "live": len(live), "matched": len(both), "live_only": len(live) - len(both), "model_only": len(only),
         "entry_delay_min": avg([(R.entry_t - int(L["opened"])) / 60_000 for L, R in both]),
         "entry_diff_pct": avg([L["side"] * (L["px_in"] - R.entry_px) / L["px_in"] * 100 for L, R in both]),
@@ -848,7 +1040,7 @@ def reconcile(live: Sequence[dict[str, Any]], model: Sequence[Trade], now: int) 
     }
 
 
-def summary(a: argparse.Namespace, rp: Replay, since: int, now: int) -> dict[str, Any]:
+def summary(a: argparse.Namespace, rp: Replay, since: int, now: int, cal: dict[str, Any] | None = None) -> dict[str, Any]:
     trades = rp.trades
     cut = since + (now - since) * 3 // 4
     first, last = [t for t in trades if t.entry_t < cut], [t for t in trades if t.entry_t >= cut]
@@ -912,7 +1104,10 @@ def summary(a: argparse.Namespace, rp: Replay, since: int, now: int) -> dict[str
         "trades": [row(t) for t in sorted(trades, key=lambda x: x.entry_t)[-100:]],
         # Открытая позиция модели (не дошла до выхода к концу данных — это «сейчас»).
         "active": [row(t) for t in trades if t.open],
-        **({"check": reconcile(live_trades(a.live_dir, since), trades, now)} if a.live_dir else {}),
+        # Затраты и задержка: заданы, как у живого бота (calibrate) или оценка.
+        **({"calibration": {**cal, "live_sizes": rp.live_sizes}} if cal is not None else {}),
+        **({"check": reconcile(rp.live.trades if rp.live is not None else [], trades, now,
+                               rp.live.decided if rp.live is not None else None, rp.decided)} if a.live_dir else {}),
     }
 
 
@@ -920,11 +1115,18 @@ VENUES = {"eea": "как у счёта: европейский OKX, бессро
           "all": "все USDT-SWAP OKX"}
 
 
+def pct_or(x: float | None) -> str:
+    return "—" if x is None else f"{x:g} %"
+
+
 def check_line(c: dict[str, Any]) -> str:
     """Сверка с живым ботом строкой отчёта."""
+    acc = c.get("accuracy") or {}
+    head = (f"Точность бэктеста: решения {pct_or(acc.get('decisions_pct'))} (сигналов {acc.get('decisions', 0)}), "
+            f"сделки {pct_or(acc.get('trades_pct'))}, итог {pct_or(acc.get('pnl_pct'))}\n")
     if not c["live"]:
-        return "Сверка с живым ботом: его сделок за период нет"
-    return (f"Сверка с живым ботом (с {datetime.fromtimestamp(c['from'] / 1000, tz=timezone.utc):%Y-%m-%d}): его сделок "
+        return head + "Сверка с живым ботом: его сделок за период нет"
+    return head + (f"Сверка с живым ботом (с {datetime.fromtimestamp(c['from'] / 1000, tz=timezone.utc):%Y-%m-%d}): его сделок "
             f"{c['live']}, совпали {c['matched']}, только у бота {c['live_only']}, только у бэктеста {c['model_only']}; "
             f"вход бэктеста позже на {c['entry_delay_min']:+.1f} мин, цена входа {c['entry_diff_pct']:+.3f} %, выхода "
             f"{c['exit_diff_pct']:+.3f} % (плюс — бэктест лучше), итог сделки {c['pct_diff']:+.3f} п. п.")
@@ -940,13 +1142,18 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-mem-mb", type=int, default=1200, help="предел памяти, МБ (0 — без предела)")
     ap.add_argument("--since-days", type=int, default=30, help="сколько последних дней повторить")
     ap.add_argument("--deposit", type=float, default=1000, help="капитал на начало, $")
-    ap.add_argument("--delay", type=int, default=5, help="задержка решения после сделки трейдера, с (опрос базы)")
-    ap.add_argument("--slippage", type=float, default=0.05, help="проскальзывание рыночного ордера, %%")
-    ap.add_argument("--impact", type=float, default=0.5,
-                    help="влияние размера: + столько %% × √(объём / оборот минуты), не больше столько %%")
+    ap.add_argument("--delay", type=float, default=None,
+                    help="задержка решения после сделки трейдера, с (нет — как у живого бота, иначе 5)")
+    ap.add_argument("--slippage", type=float, default=None,
+                    help="проскальзывание рыночного ордера, %% (нет — как у живого бота, иначе 0,05)")
+    ap.add_argument("--impact", type=float, default=None,
+                    help="влияние размера: + столько %% × √(объём / оборот минуты) (нет — 0 при проскальзывании "
+                         "живого бота, иначе 0,5)")
     ap.add_argument("--live-dir", default="", help="каталог живого бота: бумаги счёта и сверка с его сделками")
-    ap.add_argument("--fee-taker", type=float, default=0.05, help="комиссия тейкера OKX (вход и выход по рынку), %%")
-    ap.add_argument("--fee-maker", type=float, default=0.02, help="комиссия мейкера OKX (доливы и частичные закрытия лимитом), %%")
+    ap.add_argument("--fee-taker", type=float, default=None,
+                    help="комиссия тейкера OKX (вход и выход по рынку), %% (нет — как у счёта живого бота, иначе 0,05)")
+    ap.add_argument("--fee-maker", type=float, default=None,
+                    help="комиссия мейкера OKX (доливы и частичные закрытия лимитом), %% (нет — как у счёта, иначе 0,02)")
     return ap
 
 
@@ -978,14 +1185,16 @@ def run(a: argparse.Namespace, fetch: Fetch | None = None, now_ms: int | None = 
     since = now - a.since_days * core.DAY_MS
     instr = instruments(f, a.offline, a.cache)
     venue, blocked, venue_name = account(a.live_dir)
+    lg = read_live(a.live_dir, since)
+    cal = calibrate(a, lg, prices)
     rp = Replay(a, prices, instr, progress, mark=mark, funding=Funding(a.cache, f, limiter, a.offline, since),
-                venue=venue, blocked=blocked)
+                venue=venue, blocked=blocked, live=lg)
     rp.venue_name = venue_name
     try:
         rp.run(since, now)
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
-    s = summary(a, rp, since, now)
+    s = summary(a, rp, since, now, cal)
 
     def fmt(ms: float) -> str:
         return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
@@ -1009,7 +1218,10 @@ def run(a: argparse.Namespace, fetch: Fetch | None = None, now_ms: int | None = 
            if rp.leader_days else ""),
         f"Минутные свечи OKX; бумаги — {VENUES[venue_name]} ({s['venue']['coins']}, исключено OKX — "
         f"{s['venue']['blocked']}); ликвидация — по маркировочной цене; фандинг — {s['funding']:+.2f} $; "
-        f"проскальзывание {a.slippage} % + до {a.impact} % по размеру к обороту минуты",
+        f"проскальзывание {a.slippage} % + до {a.impact} % по размеру к обороту минуты; комиссии {a.fee_taker} / "
+        f"{a.fee_maker} %, задержка решения {a.delay} с ("
+        + ", ".join(f"{k} — {v}" for k, v in cal["source"].items()) + ")"
+        + (f"; входов с маржой живого бота — {rp.live_sizes}" if rp.live_sizes else ""),
         "Весь период: " + line(s["full"]) + f"; комиссии {s['full']['fees']:.2f} $ "
         f"(до них {s['full']['net'] + s['full']['fees']:+.2f} $); половины периода: "
         f"{s['halves'][0]:+.2f} / {s['halves'][1]:+.2f} $",

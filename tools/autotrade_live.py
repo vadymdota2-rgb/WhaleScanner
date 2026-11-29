@@ -129,6 +129,8 @@ MARGIN_FRAC = 0.05
 LEVERAGE = core.COPY_MAX_LEV   # плечо — его, но не выше 10×
 MAX_OPEN = 3     # позиций бота сразу — до 3 (правило владельца 29.11.2026: маржа нужна и на доливы), по одной на бумагу
 OPENS_KEEP = 12  # записей своих позиций при загрузке — не больше (порча файла — не больше)
+ON_LOG_KEEP = 200            # «Старт»/«Стоп» по времени — последние 200 переключений
+FEE_TTL = 86_400             # комиссии счёта OKX — раз в сутки
 FILL_TOL = 0.05            # цена исполнения входа — не дальше 5 % от цены на решении
 ADOPT_TOL = 0.5            # подхват позиции: средняя цена — не дальше 50 % от рынка
 MISS_WAIT_MS = 60_000      # ордер входа не исполнился — этот сигнал снова не раньше чем через минуту
@@ -373,6 +375,22 @@ class Okx:
     def history(self, inst: str) -> list[dict[str, Any]]:
         """Последние ордера по бумаге (за 7 дней) — чтобы узнать свои по метке clOrdId."""
         return self.call("GET", "/api/v5/trade/orders-history", {"instType": inst_type(inst), "instId": inst, "limit": "50"})
+
+    def trade_fee(self, inst_type: str) -> tuple[float, float] | None:
+        """Комиссии счёта (тейкер, мейкер), % от объёма: плюс — платим,
+        минус — получаем (скидка мейкеру); у USDT-контрактов — поля …U. Нет
+        или мусор — None."""
+        d = self.call("GET", "/api/v5/account/trade-fee", {"instType": inst_type})
+        r = d[0] if d else {}
+
+        def pct(*keys: str) -> float | None:
+            for k in keys:
+                v = r.get(k)
+                if v not in (None, "") and abs(num(v, 1.0)) < 0.01:
+                    return round(-num(v) * 100, 6)   # у OKX минус — плата
+            return None
+        taker, maker = pct("takerU", "taker"), pct("makerU", "maker")
+        return (taker, maker) if taker is not None and maker is not None else None
 
     def closed(self, inst: str) -> list[dict[str, Any]]:
         return self.call("GET", "/api/v5/account/positions-history", {"instType": inst_type(inst), "instId": inst})
@@ -745,6 +763,7 @@ class Janitor:
         tr.st["market_block"] = {k: v for k, v in mb.items() if isinstance(v, dict) and ms - num(v.get("at")) < MARKET_PAUSE_MS} \
             if isinstance(mb, dict) else {}
         self.rotate(os.path.join(tr.dir, "live.log"))
+        self.rotate(os.path.join(tr.dir, "decisions.jsonl"))
         busy = bts is not None and bts.proc is not None   # идёт пересчёт — его лог и кеш не трогаем
         if not busy:
             self.rotate(os.path.join(self.dir, "last_run.log"))
@@ -824,6 +843,8 @@ class Trader:
         # каждого своя точка входа; цена проверяется на каждом шаге.
         self.watch: dict[tuple[str, int, str], dict[str, Any]] = {}
         self.miss_wait: dict[tuple[str, int, str], int] = {}   # ордер входа не исполнился — до этого времени не повторять
+        self._decided: dict[int, str] = {}   # сигнал (tid) → последнее решение в decisions.jsonl
+        self._fee_at = 0.0                   # комиссии счёта — запрошены (time.time())
         self.leaders: dict[str, list[float]] = {}   # трейдеры на сутки: кошелёк → итоги core.trader_results
         self.leaders_day = -1                       # сутки (UTC), на которые отобраны
 
@@ -862,6 +883,12 @@ class Trader:
         st["opens"] = opens[:OPENS_KEEP]
         if not isinstance(st.get("entering"), dict):
             st.pop("entering", None)
+        # «Старт»/«Стоп» по времени — для бэктеста: [мс, включён]; порча — без неё.
+        st["on_log"] = [x for x in st.get("on_log") or [] if isinstance(x, list) and len(x) == 2
+                        and num(x[0]) > 0 and isinstance(x[1], bool)][-ON_LOG_KEEP:] \
+            if isinstance(st.get("on_log"), list) else []
+        if not isinstance(st.get("fee_rate"), dict):
+            st.pop("fee_rate", None)
         st["error"] = st["error"] if isinstance(st.get("error"), str) else ""
         return st
 
@@ -951,6 +978,16 @@ class Trader:
             self.instruments()   # каталог (и catalog.json для бэктеста) — и когда модуль выключен
         except OkxError as e:
             self.event(f"каталог бумаг OKX недоступен — {e}")
+        if time.time() - self._fee_at >= FEE_TTL:
+            self._fee_at = time.time()
+            kind = "FUTURES" if self.xperp else "SWAP"
+            try:
+                fee = self.okx.trade_fee(kind)
+            except OkxError as e:
+                fee = None
+                self.event(f"комиссии счёта OKX не получены — {e}")
+            if fee is not None:   # для бэктеста: те же комиссии, что у счёта
+                self.st["fee_rate"] = {"taker": fee[0], "maker": fee[1], "inst_type": kind, "at": self.clock()}
         held = {str(p.get("instId")) for p in self.positions}
         if self.st.get("own_unknown"):
             self.st["own_unknown"] = {k: v for k, v in self.st["own_unknown"].items() if k in held}
@@ -997,17 +1034,52 @@ class Trader:
             return
         if self.clock() - num(op.get("opened")) < 60_000:
             return  # биржа ещё не показала только что открытую позицию
-        hist = [h for h in self.okx.closed(op["inst"]) if num(h.get("uTime")) >= num(op.get("opened"))]
+        hist = self._history(op)
         if not hist and self.clock() - num(op.get("gone_at"), self.clock()) < 300_000:
             op.setdefault("gone_at", self.clock())  # позиции нет, а истории ещё нет — подождать до 5 минут
             return
-        self._record_close(op, hist[0] if hist else {})
+        if hist:
+            self._record_close(op, hist[0])
+            return
+        # Истории нет и через 5 минут: были наши ордера выхода — итог по ним.
+        calc = self._exit_fills(op) if isinstance(op.get("exit"), dict) and op["exit"].get("ids") else None
+        self._record_close(op, calc[1] if calc is not None else {})
+
+    def _history(self, op: dict[str, Any]) -> list[dict[str, Any]]:
+        """История позиции OKX после нашего входа — сначала полные закрытия
+        (2 — закрыта, 3 — ликвидация, 5 — ADL): у них итог всей позиции."""
+        hist = [h for h in self.okx.closed(op["inst"]) if num(h.get("uTime")) >= num(op.get("opened"))]
+        return sorted(hist, key=lambda h: str(h.get("type")) not in ("2", "3", "5"))
+
+    def _close_done(self, op: dict[str, Any], calc: dict[str, Any]) -> None:
+        """Наш выход исполнен целиком: итог — из истории позиций OKX (с
+        комиссиями и фандингом, как считает биржа); её ещё нет — ждём до 5
+        минут, потом — по нашим ордерам (комиссии — да, фандинга — нет). На
+        бумаге осталась ручная часть владельца (позиция общая) — история
+        смешала бы её с нашей: итог — по нашим ордерам сразу."""
+        try:
+            shared = any(p.get("instId") == op["inst"] and self._side_of(p) == op["side"] for p in self.okx.positions())
+            hist = [] if shared else self._history(op)
+        except OkxError:
+            shared, hist = False, []
+        if shared:
+            self._record_close(op, calc)
+            return
+        if hist:
+            self._record_close(op, hist[0])
+            return
+        ex = op["exit"]
+        ex.setdefault("filled", self.clock())
+        if self.clock() - num(ex["filled"]) >= 300_000:
+            self._record_close(op, calc)
+        else:
+            self.save()
 
     def _record_close(self, op: dict[str, Any], h: dict[str, Any]) -> None:
         """Сделка закрыта: запись в trades.jsonl — один раз (позиция сразу
         убрана из состояния)."""
-        pnl = num(h.get("realizedPnl"), num(h.get("pnl")))
-        trade = {"coin": op["coin"], "inst": op["inst"], "side": op["side"], "opened": op["opened"],
+        pnl = num(h.get("realizedPnl"), num(h.get("pnl")))   # с комиссиями и фандингом
+        trade: dict[str, Any] = {"coin": op["coin"], "inst": op["inst"], "side": op["side"], "opened": op["opened"],
                  "closed": int(num(h.get("uTime"), self.clock())) or self.clock(), "px_in": op["px"],
                  "px_out": num(h.get("closeAvgPx")), "size": op["size"], "pnl": round(pnl, 4), "fee": num(h.get("fee")),
                  "funding": num(h.get("fundingFee")), "notional": op["notional"],
@@ -1016,7 +1088,9 @@ class Trader:
                  # позиция пропала сама (закрыта руками) — «закрыта».
                  "why": "ликвидация" if str(h.get("type")) in ("3", "4")
                  else "трейдер вышел" if isinstance(op.get("exit"), dict) else "закрыта",
-                 **({"wallet": op["wallet"]} if isinstance(op.get("wallet"), str) and op["wallet"] else {})}
+                 **({"wallet": op["wallet"]} if isinstance(op.get("wallet"), str) and op["wallet"] else {}),
+                 # для сверки с бэктестом: его сделка-сигнал, наша маржа и плечо
+                 **{k: op[k] for k in ("sig_tid", "sig_ts", "margin_pct", "lev") if k in op}}
         with open(os.path.join(self.dir, "trades.jsonl"), "a", encoding="utf-8") as f:
             f.write(json.dumps(trade, ensure_ascii=False) + "\n")
         self.st["opens"] = [o for o in self.st["opens"] if (o["inst"], o["side"]) != (op["inst"], op["side"])]
@@ -1060,7 +1134,7 @@ class Trader:
                 return  # прежний ордер выхода ещё исполняется
             remaining = size_of(op.get("size")) - got[0]
             if remaining <= 0:
-                self._record_close(op, got[1])
+                self._close_done(op, got[1])
                 return
             live = [p for p in self.positions if p.get("instId") == op["inst"] and self._side_of(p) == op["side"]]
             if not live:
@@ -1088,7 +1162,7 @@ class Trader:
             self.event(f"{op['inst']}: закрыть по рынку не вышло — {e}; повтор через минуту")
             return
         if got is not None and got[0] >= size_of(op.get("size")):
-            self._record_close(op, got[1])
+            self._close_done(op, got[1])
 
     def _copy_gone(self, cp: dict[str, Any], coin: str, side: int) -> int:
         """Трейдер уже закрыл, развернул или закрыл COPY_CLOSE_PCT % позиции
@@ -1309,7 +1383,7 @@ class Trader:
             op["px"] = (float(cur) * num(op["px"]) + float(q) * px) / size
         else:
             cp["realized"] = num(cp.get("realized")) + num(o.get("pnl"))
-            cp["fees"] = num(cp.get("fees")) + num(o.get("fee"))
+        cp["fees"] = num(cp.get("fees")) + num(o.get("fee"))   # у OKX минус — плата; и доливы, и убавки
         op["notional"] = round(num(op["notional"]) * size / float(cur), 2)
         op["size"] = size
         self.event(f"{op['inst']}: вслед за трейдером {'долили' if add else 'закрыли часть'} {fmt_dec(q)} по {px:.6g} — "
@@ -1319,7 +1393,8 @@ class Trader:
 
     def _exit_fills(self, op: dict[str, Any]) -> tuple[Decimal, dict[str, Any]] | None:
         """Ордера выхода по рынку: сколько исполнено и итог для записи
-        (средняя цена, PnL и комиссии — суммой). Какой-то ещё исполняется — None."""
+        (средняя цена; PnL — с комиссиями входа, подстроек и выхода, без
+        фандинга). Какой-то ещё исполняется — None."""
         done, val, pnl, fee, last = Decimal(0), 0.0, 0.0, 0.0, 0.0
         for cl in op["exit"].get("ids", []):
             try:
@@ -1337,9 +1412,10 @@ class Trader:
             fee += num(o.get("fee"))
             last = max(last, num(o.get("fillTime")) or num(o.get("uTime")))
         cp: dict[str, Any] = op["copy"] if isinstance(op.get("copy"), dict) else {}
+        fees = fee + num(cp.get("fees")) + num(op.get("fee_in"))   # у OKX минус — плата
         return done, {"uTime": last or None, "closeAvgPx": val / float(done) if done > 0 else 0.0,
                       # частичные закрытия вслед за трейдером — в итог сделки
-                      "realizedPnl": pnl + num(cp.get("realized")), "fee": fee + num(cp.get("fees"))}
+                      "realizedPnl": pnl + num(cp.get("realized")) + fees, "fee": fees}
 
     # вход
     def _ps(self, side: int) -> dict[str, Any]:
@@ -1407,6 +1483,24 @@ class Trader:
         bucket = skips.setdefault(str(hour), {})
         bucket[code] = int(num(bucket.get(code))) + 1
         self.st["skips"] = skips
+
+    def decide(self, s: dict[str, Any], code: str) -> None:
+        """Журнал решений по сигналам (decisions.jsonl) — для сверки с
+        бэктестом: сигнал (его сделка tid), когда бот его увидел и что решил;
+        то же решение по тому же сигналу — один раз."""
+        tid = int(num(s["copy"].get("tid")))
+        if self._decided.get(tid) == code:
+            return
+        if len(self._decided) >= 20_000:
+            self._decided.clear()
+        self._decided[tid] = code
+        line = {"at": self.clock(), "tid": tid, "ts": int(s["ts"]), "wallet": str(s.get("wallet", "")),
+                "coin": s["coin"], "side": s["side"], "code": code}
+        try:
+            with open(os.path.join(self.dir, "decisions.jsonl"), "a", encoding="utf-8") as f:
+                f.write(json.dumps(line, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
 
     def try_enter(self, s: dict[str, Any]) -> str:
         """Вход по сигналу копирования; возвращает причину пропуска ('' — вошли)."""
@@ -1582,7 +1676,9 @@ class Trader:
               "opened": int(num(o.get("fillTime")) or num(o.get("uTime")) or self.clock()), "px": fill_px, "size": float(got),
               "notional": round(float(got) * ct * (1 if in_usd else fill_px), 2),
               "in_id": str(o.get("ordId") or ""), "margin_pct": round(num(e.get("margin_frac"), MARGIN_FRAC) * 100, 2),
-              "lev": int(num(e.get("lev"), LEVERAGE)) or LEVERAGE, "td": "isolated",
+              "lev": int(num(e.get("lev"), LEVERAGE)) or LEVERAGE, "td": "isolated", "fee_in": num(o.get("fee")),
+              **({"sig_tid": int(num(e["copy"].get("tid"))), "sig_ts": int(num(e["copy"].get("ts")))}
+                 if isinstance(e.get("copy"), dict) else {}),
               **({"copy": {**e["copy"], "our_prev": float(got)}} if isinstance(e.get("copy"), dict) else {}),
               **({"wallet": e["wallet"]} if isinstance(e.get("wallet"), str) and e["wallet"] else {})}
         self.st["opens"] = [*(x for x in self.st["opens"] if x["inst"] != inst), op]
@@ -1685,7 +1781,10 @@ class Trader:
         now = self.clock()
         self.watch = {k: s for k, s in self.watch.items() if now - s["ts"] <= COPY_WAIT_MS}
         self.miss_wait = {k: t for k, t in self.miss_wait.items() if t > now}
-        if not self.is_on():
+        on = self.is_on()
+        if not self.st["on_log"] or self.st["on_log"][-1][1] is not on:
+            self.st["on_log"] = [*self.st["on_log"][-(ON_LOG_KEEP - 1):], [now, on]]   # для бэктеста
+        if not on:
             self.save()
             return
         self.refresh_leaders()
@@ -1695,6 +1794,7 @@ class Trader:
                 continue   # ордер входа только что не исполнился — не долбить ордерами каждые 5 с
             self.skip_code = "other"
             why = self.try_enter(s)
+            self.decide(s, "entered" if not why else self.skip_code)
             if not why:
                 # Вошли — этот сигнал снят, остальные ждут (позиций — до MAX_OPEN);
                 # следующий вход — после сверки счёта (доступная маржа уже меньше).
