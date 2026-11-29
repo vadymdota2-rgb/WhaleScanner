@@ -126,7 +126,9 @@ class ScaleTest(unittest.TestCase):
         with open(os.path.join(out, "summary.json"), encoding="utf-8") as f:
             s = json.load(f)
         self.assertEqual((len(s["halves"]), "variants" in s), (2, False), "один расчёт — по текущим правилам")
-        self.assertGreater(s["full"]["trades"], 10, "трейдеры отобраны, повтор копирует")
+        # Трейдеры отобраны, повтор копирует: на полной базе — десятки сделок,
+        # на уменьшенной (мутационный прогон, AUTOTRADE_SCALE_ROWS) — хотя бы одна.
+        self.assertGreater(s["full"]["trades"], 10 if n >= 100_000 else 0, "трейдеры отобраны, повтор копирует")
 
 if __name__ == "__main__":
     r = unittest.main(exit=False, verbosity=1).result
