@@ -941,6 +941,10 @@ class Trader:
         self.positions = self.okx.positions()
         self.equity = self.okx.equity()
         self.last_sync = time.time()
+        try:
+            self.instruments()   # каталог (и catalog.json для бэктеста) — и когда модуль выключен
+        except OkxError as e:
+            self.event(f"каталог бумаг OKX недоступен — {e}")
         held = {str(p.get("instId")) for p in self.positions}
         if self.st.get("own_unknown"):
             self.st["own_unknown"] = {k: v for k, v in self.st["own_unknown"].items() if k in held}

@@ -813,6 +813,19 @@ class EeaTest(Base):
         self.assertEqual((t["inst"], t["pnl"], t["why"]), (self.X, 77.0, "закрыта"))
         self.assertEqual((lv.inst_type(self.X), lv.inst_type("BTC-USDT-SWAP")), ("FUTURES", "SWAP"))
 
+    def test_catalog_written_even_when_module_is_off(self) -> None:
+        """Каталог бумаг счёта (для бэктеста) — при сверке счёта, и когда модуль
+        выключен «Стопом»; OKX не отдал каталог — запись в журнал, шаг идёт."""
+        self.xperp()
+        tr = self.go(on=False)
+        self.step(tr)
+        with open(os.path.join(tr.dir, "catalog.json"), encoding="utf-8") as f:
+            self.assertEqual(list(json.load(f)["xperp"]), ["BTC"])
+        tr.instr = {}
+        with mock.patch.object(tr.okx, "instruments", side_effect=lv.OkxError("50001", "сбой")):
+            self.step(tr)
+        self.assertTrue(any("каталог бумаг OKX недоступен" in e for e in self.state()["events"]))
+
     def test_global_account_without_xperp_keeps_usdt_swap(self) -> None:
         tr = self.go()
         self.assertEqual(tr.inst_for("BTC"), "BTC-USDT-SWAP")

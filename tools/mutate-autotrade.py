@@ -199,6 +199,7 @@ MUTS = [
     ("        if self.limit_mb() < BT_NEED_MB:", "        if False:", "бэктест — только при достаточной памяти службы"),
     ('"--live-dir", os.path.join(self.dir, "live")]', ']', "бэктест — бумаги счёта и сверка с ботом"),
     ('                self._save_catalog()\n', '', "бумаги счёта — для бэктеста"),
+    ('            self.instruments()   # каталог (и catalog.json для бэктеста) — и когда модуль выключен\n', '            pass\n', "каталог для бэктеста — и при выключенном модуле"),
     ("            proc.terminate()\n", "", "«Стоп» прерывает пересчёт"),
     ("            except subprocess.TimeoutExpired:\n                pass\n        proc.kill()", "            except subprocess.TimeoutExpired:\n                pass\n            return\n        proc.kill()",
      "не вышел по «Стоп» — kill"),
