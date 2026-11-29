@@ -104,16 +104,16 @@ cp -r ~/WalletTracker/tests "$T/wt/"
 (cd "$T/ws/tools" && python3 - <<'EOF'
 import autotrade_live as lv
 want = {"MATCH_TOL": 0.10, "FRESH_MS": 600_000, "COPY_WAIT_MS": 7_200_000, "MARGIN_FRAC": 0.05, "LEVERAGE": 10,
-        "MAX_OPEN": 1, "ENTRY_WAIT_MS": 60_000, "MAX_SLIP": 0.005, "COPY_CHASE": 0.002, "COPY_MAX_MARGIN": 0.9,
-        "COPY_MIN_STEP": 0.05, "COPY_POLL_SEC": 30}
+        "MAX_OPEN": 1, "ENTRY_WAIT_MS": 60_000, "MAX_SLIP": 0.005, "COPY_CHASE": 0.002, "COPY_MAX_MARGIN": 0.2,
+        "COPY_MIN_STEP": 0.05, "COPY_POLL_SEC": 30, "COPY_MAX_HOLD_MS": 86_400_000}
 gone = [k for k in ("FILTERS", "LEADERS_ONLY", "WHALE_EXIT", "COPY", "TP", "CHASE", "MA_REQUIRED", "MIN_WHALE_USD",
                     "COIN_PAUSE_MS", "LOSS_STREAK", "SIGNAL_MS", "WINDOW_MS") if hasattr(lv, k)]
 gone += [k for k in ("STOP_PCT", "Rating", "Window", "ma_ok", "fixed_stop", "MA_BARS", "margin_share") if hasattr(lv.core, k)]
 assert not gone, f"прежних стратегий в коде быть не должно: {gone}"
 bad = {k: (getattr(lv, k), v) for k, v in want.items() if getattr(lv, k) != v}
 c = lv.core
-if c.COPY_MMR != 0.005 or c.COPY_CLOSE_PCT != 90:
-    bad["размер копии — по ликвидации, закрыл 90 % — всё"] = (c.COPY_MMR, c.COPY_CLOSE_PCT, 0.005, 90)
+if c.COPY_MMR != 0.005 or c.COPY_CLOSE_PCT != 90 or c.COPY_RISK != 0.2:
+    bad["размер копии — риск 20 % при его ликвидации, закрыл 90 % — всё"] = (c.COPY_MMR, c.COPY_CLOSE_PCT, c.COPY_RISK)
 lead = (c.LEADER_DAYS, c.TRADER_MIN_TRADES, c.TRADER_MAX_TRADES, c.TRADER_WINRATE, c.TRADER_MAX_HOLD_MS)
 if lead != (30, 5, 200, 100, 86_400_000):
     bad["отбор трейдеров"] = (lead, (30, 5, 200, 100, 86_400_000))
@@ -131,8 +131,10 @@ EOF
 сторону по рынку не хуже 0,2 % от его цены входа (IOC с этой границей; цена
 дальше — ждём до 2 часов за всеми трейдерами сразу, входим в первую
 бумагу, где цена дошла), без фильтров; плечо
-10×, размер — чтобы ликвидация совпала с его (маржа не больше 90 %); его
-доливки — до совпадения ликвидации, частичные закрытия — в той же доле
+10×, размер — при его ликвидации теряем не больше 20 % капитала (маржа не
+больше 20 %; 29.11.2026 — было «ликвидация как у него, маржа до 90 %»: в
+бэктесте одна ликвидация сняла 95 % капитала); держим дольше суток —
+выходим; его доливки — до того же риска, частичные закрытия — в той же доле
 (разница от 5 %), закрыл 90 % и больше, закрыл всё или развернул —
 закрываем всё по рынку; зеркало — по времени: раз в 30
 секунд его позиция прямо с Hyperliquid (только по трейдеру открытой
@@ -178,7 +180,7 @@ print("пропуски за сутки:", dict(sorted(tot.items(), key=lambda k
 print("\n".join(st.get("events", [])[-25:]))
 PY
 D=~/WalletTracker/autotrade_data
-tail -n 15 "$D/live/trades.jsonl" 2>/dev/null   # закрытые сделки: why — трейдер вышел / закрыта (руками, ликвидация)
+tail -n 15 "$D/live/trades.jsonl" 2>/dev/null   # закрытые сделки: why — трейдер вышел / дольше суток / закрыта (руками, ликвидация)
 journalctl -u whale-autotrade --since "-6 hour" --no-pager | grep -v -iE 'key|secret|pass' \
   | grep -iE 'сбой|ошибк|не принят|отказ|traceback|error' | tail -n 20
 ```
@@ -186,7 +188,8 @@ journalctl -u whale-autotrade --since "-6 hour" --no-pager | grep -v -iE 'key|se
 Пропуски по кодам (вкладка показывает их по-русски): `chase` — цена хуже
 его входа больше чем на 0,2 % (сигнал ждёт до 2 часов); `whale_out` — трейдер
 уже закрыл, развернулся или закрыл 90 %; `own_open` — у бота уже позиция;
-`own_same` / `manual_same` — на бумаге своя / ваша позиция; `market` —
+`manual_same` — на бумаге ваша позиция; в бэктесте `missed_exit` — его
+выход не попал в базу (вышли на его следующей сделке); `market` —
 ключу закрыт рынок; `blocked` — OKX не даёт торговать бумагой; `unverified`,
 `own_unknown`, `entering`, `unconfirmed` — бот ждёт сверку счёта;
 `limit_miss` — цена ушла, IOC не исполнился; `no_inst`, `other_asset`,

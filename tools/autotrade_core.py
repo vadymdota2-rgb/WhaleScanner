@@ -156,6 +156,10 @@ def copy_closed(his: int, peak: int) -> bool:
 
 
 COPY_MMR = 0.005   # поддерживающая маржа OKX (оценка; у бумаг 0,4–1 %) — в расчёте нашей ликвидации
+# Риск копии (правило владельца после ликвидации в бэктесте, 29.11.2026): дошла
+# цена до ЕГО ликвидации — мы теряем не больше этой доли капитала (раньше —
+# весь капитал: наша ликвидация совпадала с его, маржа до 90 %).
+COPY_RISK = 0.2
 
 
 def his_leverage(pos: int, px: float, acct_nanos: int) -> float | None:
@@ -175,12 +179,15 @@ def liq_price(equity: float, price: float, coins: float, side: int) -> float:
     return (price - side * equity / coins) / (1 - side * COPY_MMR)
 
 
-def copy_notional(equity: float, price: float, side: int, liq: float, his_lev: float | None, cap_lev: float) -> float:
-    """Размер копии в $ — чтобы наша ликвидация (кросс, весь капитал на
-    одну позицию) совпала с его: по его цене ликвидации liq; её нет или она
-    не с той стороны — по его фактическому плечу his_lev (капитал × плечо);
-    не больше капитал × cap_lev (наше плечо 10× и запас на комиссию). Ничего
-    не известно — 0."""
+def copy_notional(equity: float, price: float, side: int, liq: float, his_lev: float | None, cap_lev: float,
+                  risk: float | None = None) -> float:
+    """Размер копии в $: цена дошла до его ликвидации — мы теряем risk
+    капитала (risk = 1 — наша ликвидация совпала бы с его: кросс, весь
+    капитал на одну позицию). По его цене ликвидации liq; её нет или она не
+    с той стороны — по его фактическому плечу his_lev (капитал × плечо × risk);
+    не больше капитал × cap_lev (предел маржи × наше плечо 10×). Ничего не
+    известно — 0. risk не задан — COPY_RISK."""
+    risk = COPY_RISK if risk is None else risk
     n = 0.0
     if liq > 0 and math.isfinite(price) and price > 0:
         d = side * (price - liq * (1 - side * COPY_MMR))
@@ -188,7 +195,7 @@ def copy_notional(equity: float, price: float, side: int, liq: float, his_lev: f
             n = equity * price / d
     if n <= 0 and his_lev is not None and math.isfinite(his_lev) and his_lev > 0:
         n = equity * his_lev
-    return min(n, equity * cap_lev) if n > 0 else 0.0
+    return min(n * risk, equity * cap_lev) if n > 0 else 0.0
 
 
 def safe_name(name: str) -> str:

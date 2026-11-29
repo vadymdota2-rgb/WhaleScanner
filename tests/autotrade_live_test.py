@@ -177,7 +177,14 @@ class Base(unittest.TestCase):
     открыл позицию — сигнал копирования; Hyperliquid (поддельный) по
     умолчанию не отвечает состоянием счёта — размер по его фактическому
     плечу: 0,5 BTC по 100 000 при капитале 20 000 — 2,5× от нашего капитала
-    20 000 — 50 000 $ = 50 контрактов."""
+    20 000 — 50 000 $ = 50 контрактов.
+
+    Механика ордеров и повтора — при прежнем размере (RISK, MARGIN: при его
+    ликвидации теряем весь капитал, маржа до 90 %) — так числа сценариев
+    наглядны; нынешний размер (риск 20 %, маржа 20 %) и выход через сутки —
+    RiskTest."""
+
+    RISK, MARGIN = 1.0, 0.9
 
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -195,6 +202,10 @@ class Base(unittest.TestCase):
         sleep = mock.patch.object(lv.time, "sleep", lambda _s: None)
         sleep.start()
         self.addCleanup(sleep.stop)
+        for obj, name, val in ((lv.core, "COPY_RISK", self.RISK), (lv, "COPY_MAX_MARGIN", self.MARGIN)):
+            p = mock.patch.object(obj, name, val)
+            p.start()
+            self.addCleanup(p.stop)
 
     def on(self, value: bool = True) -> None:
         with open(os.path.join(self.dir, "switch.json"), "w") as f:
@@ -838,11 +849,22 @@ class RejectTest(Base):
                "copy": {"wallet": "0xt", "his0": 10**12, "ts": self.now, "tid": 0, "px": 0.5, "acct": 0}}
         tr.st["opens"], tr.positions = [], []
         self.assertIn("OKX не даёт торговать", tr.try_enter(stx))
+        self.now += 3_600_000   # и через час (не 15-минутная пауза) — всё ещё исключена
+        self.assertIn("OKX не даёт торговать", tr.try_enter({**stx, "ts": self.now}))
         self.now += 7 * 86_400_000   # неделя прошла — снова пробуем
         self.ex.reject.clear()
         self.assertEqual(tr.try_enter({**stx, "ts": self.now}), "")
         tries = [c for c in self.ex.calls if c[:2] == ("POST", "/api/v5/trade/order") and c[2].get("instId") == "STX-USDT-SWAP"]
         self.assertEqual(len(tries), 2, "за неделю — ни одного ордера по исключённой бумаге")
+
+    def test_every_instrument_refusal_code_excludes(self) -> None:
+        """Каждый отказ OKX по самой бумаге (BLOCK_CODES) — исключение на неделю."""
+        for code in sorted(lv.BLOCK_CODES):
+            self.reset()
+            self.ex.reject["STX-USDT-SWAP"] = code
+            self.two()
+            self.assertTrue(self.state()["blocked"]["STX-USDT-SWAP"]["permanent"], code)
+        self.assertEqual(lv.BLOCK_CODES, {"51001", "51155", "51156", "51010"})
 
     def test_key_closed_market_pauses_market_not_instruments(self) -> None:
         """OKX отклоняет каждый ордер 50124 («ключу не разрешена торговля на
@@ -993,6 +1015,17 @@ class RecoverTest(Base):
         self.assertFalse(any(o.get("instId") == "ETH-USDT-SWAP" and o.get("clOrdId", "").startswith("wt")
                              for o in self.ex.orders))
 
+    def test_just_opened_not_checked_in_history(self) -> None:
+        """Только что открытая (меньше минуты) и биржа ещё не показала позицию —
+        не «закрыта»: историю позиций даже не спрашиваем."""
+        tr = self.go()
+        self.opened(tr)
+        self.ex.pos = []
+        self.step(tr, dt=30_000)   # исполнение — в T0: прошло 30 с
+        self.assertFalse([c for c in self.ex.calls if c[1] == "/api/v5/account/positions-history"])
+        self.assertIsNotNone(self.open())
+        self.assertEqual(self.trades(), [])
+
     def test_restart_keeps_records_and_drops_garbage(self) -> None:
         """Перезапуск: записи своих позиций — как были; порча (повтор бумаги,
         мусор, нет полей) — забыта; больше OPENS_KEEP — не бывает; поля
@@ -1008,8 +1041,8 @@ class RecoverTest(Base):
         with open(os.path.join(self.dir, "live", "state.json"), "w", encoding="utf-8") as f:
             json.dump(bad, f)
         tr2 = self.trader()
-        self.assertEqual(len(tr2.st["opens"]), lv.OPENS_KEEP)
-        self.assertEqual(tr2.st["opens"][0]["inst"], "BTC-USDT-SWAP")
+        self.assertEqual([o["inst"] for o in tr2.st["opens"]], ["BTC-USDT-SWAP", "C0-USDT-SWAP", "C1-USDT-SWAP"],
+                         "повтор бумаги — одна запись; больше трёх — нет")
         for k in ("open", "rules", "entered", "pause_until", "stops_row"):
             self.assertNotIn(k, tr2.st, k)
 
@@ -1227,25 +1260,69 @@ class DefaultsTest(Base):
         with open(lv.__file__, encoding="utf-8") as f:
             tree = ast.parse(f.read())
         names = ("MAX_OPEN", "COPY_MAX_MARGIN", "COPY_CHASE", "COPY_MIN_STEP", "MAX_SLIP", "LEVERAGE", "MARGIN_FRAC",
-                 "COPY_POLL_SEC", "COPY_WAIT_MS", "FRESH_MS", "MATCH_TOL")
+                 "COPY_POLL_SEC", "COPY_WAIT_MS", "FRESH_MS", "MATCH_TOL", "COPY_MAX_HOLD_MS")
         got = {x.id: ast.literal_eval(n.value) if isinstance(n.value, ast.Constant) else ast.unparse(n.value)
                for n in tree.body if isinstance(n, ast.Assign) for x in n.targets if isinstance(x, ast.Name) and x.id in names}
-        self.assertEqual(got, {"MAX_OPEN": 1, "COPY_MAX_MARGIN": 0.9, "COPY_CHASE": 0.002, "COPY_MIN_STEP": 0.05,
+        self.assertEqual(got, {"MAX_OPEN": 1, "COPY_MAX_MARGIN": 0.2, "COPY_CHASE": 0.002, "COPY_MIN_STEP": 0.05,
                                "MAX_SLIP": 0.005, "LEVERAGE": 10, "MARGIN_FRAC": 0.05, "COPY_POLL_SEC": 30,
-                               "COPY_WAIT_MS": "2 * 3600000", "FRESH_MS": "10 * 60000", "MATCH_TOL": 0.1},
-                         "копирование трейдеров: одна позиция, плечо 10×, вход не хуже 0,2 %, ждём 2 часа")
+                               "COPY_WAIT_MS": "2 * 3600000", "FRESH_MS": "10 * 60000", "MATCH_TOL": 0.1,
+                               "COPY_MAX_HOLD_MS": "24 * 3600000"},
+                         "копирование трейдеров: одна позиция, плечо 10×, маржа до 20 %, вход не хуже 0,2 %, ждём 2 часа, "
+                         "держим не дольше суток")
         with open(lv.core.__file__, encoding="utf-8") as f:
             core_tree = ast.parse(f.read())
         rules = {x.id: ast.unparse(n.value) for n in core_tree.body if isinstance(n, ast.Assign) for x in n.targets
                  if isinstance(x, ast.Name) and (x.id.startswith(("LEADER_", "TRADER_", "COPY_")))}
         self.assertEqual(rules, {"LEADER_DAYS": "30", "TRADER_MIN_TRADES": "5", "TRADER_MAX_TRADES": "200",
                                  "TRADER_WINRATE": "100", "TRADER_MAX_HOLD_MS": "24 * 3600000",
-                                 "COPY_CLOSE_PCT": "90", "COPY_MMR": "0.005"})
+                                 "COPY_CLOSE_PCT": "90", "COPY_MMR": "0.005", "COPY_RISK": "0.2"})
         for gone in ("FILTERS", "LEADERS_ONLY", "WHALE_EXIT", "COPY", "TP", "CHASE", "MA_REQUIRED", "MIN_WHALE_USD",
                      "COIN_PAUSE_MS", "LOSS_STREAK", "SIGNAL_MS", "WINDOW_MS"):
             self.assertFalse(hasattr(lv, gone), f"{gone}: прежней стратегии в коде нет")
         for gone in ("STOP_PCT", "Rating", "Window", "ma_ok", "fixed_stop", "MA_BARS"):
             self.assertFalse(hasattr(lv.core, gone), gone)
+
+
+class RiskTest(Base):
+    """Нынешний размер копии (правило владельца 29.11.2026 после ликвидации в
+    бэктесте): при его ликвидации теряем не больше 20 % капитала, маржа — не
+    больше 20 %; держим дольше суток — выходим."""
+
+    RISK, MARGIN = 0.2, 0.2
+
+    def test_size_risk_at_his_liquidation_and_margin_cap(self) -> None:
+        """Его плечо 2,5× (0,5 BTC по 100 000 при капитале 20 000): прежде —
+        50 000 $ (наша ликвидация = его), теперь × 0,2 = 10 000 $ — 10
+        контрактов; его плечо 20× — 400 000 × 0,2 = 80 000 $, но маржа не
+        больше 20 % при 10× — 40 000 $."""
+        tr = self.go()
+        self.opened(tr)
+        [m] = self.market_orders()
+        self.assertEqual(m["sz"], "10")
+        self.assertAlmostEqual(lv.core.copy_notional(20_000, 100_000.0, 1, 0.0, 20.0, 10 * self.MARGIN), 40_000.0)
+        self.assertAlmostEqual(lv.core.copy_notional(20_000, 100_000.0, 1, 0.0, 2.5, 10 * self.MARGIN), 10_000.0)
+        # По его цене ликвидации: до неё 10 % — при ней теряем ≈ 20 % капитала.
+        n = lv.core.copy_notional(20_000, 100_000.0, 1, 90_000.0, None, 9.0)
+        self.assertAlmostEqual(n * 0.1 / 20_000, 0.2, delta=0.01)
+        self.assertEqual(lv.core.copy_notional(20_000, 100_000.0, 1, 0.0, None, 9.0), 0.0, "ничего не известно — 0")
+        self.assertAlmostEqual(lv.core.copy_notional(20_000, 100_000.0, 1, 0.0, 2.5, 9.0, risk=1.0), 50_000.0)
+
+    def test_held_longer_than_a_day_exits(self) -> None:
+        """Сутки без его выхода — закрываем по рынку («дольше суток»); раньше — держим."""
+        tr = self.go()
+        self.opened(tr)
+        self.now += 23 * 3_600_000
+        self.step(tr)
+        self.assertIsNotNone(self.open(), "23 часа — держим")
+        self.assertFalse(any(o.get("reduceOnly") for o in self.market_orders()))
+        self.now += 2 * 3_600_000
+        self.step(tr)
+        last = self.market_orders()[-1]
+        self.assertEqual((last["side"], last.get("reduceOnly")), ("sell", True), "закрываем по рынку")
+        self.assertTrue(any(lv.HOLD_WHY in e for e in self.state()["events"]))
+        [t] = self.trades()
+        self.assertEqual(t["why"], "дольше суток")
+        self.assertIsNone(self.open())
 
 
 class CopyTest(Base):
