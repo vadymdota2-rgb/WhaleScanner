@@ -104,7 +104,7 @@ cp -r ~/WalletTracker/tests "$T/wt/"
 (cd "$T/ws/tools" && python3 - <<'EOF'
 import autotrade_live as lv
 want = {"MATCH_TOL": 0.10, "FRESH_MS": 600_000, "COPY_WAIT_MS": 7_200_000, "MARGIN_FRAC": 0.05, "LEVERAGE": 10,
-        "MAX_OPEN": 1, "ENTRY_WAIT_MS": 60_000, "MAX_SLIP": 0.005, "COPY_CHASE": 0.002, "COPY_MAX_MARGIN": 0.2,
+        "MAX_OPEN": 1, "ENTRY_WAIT_MS": 60_000, "MAX_SLIP": 0.005, "COPY_CHASE": 0.005, "COPY_MAX_MARGIN": 0.2,
         "COPY_MIN_STEP": 0.05, "COPY_POLL_SEC": 30}
 gone = [k for k in ("COPY_MAX_HOLD_MS", "HOLD_WHY", "FILTERS", "LEADERS_ONLY", "WHALE_EXIT", "COPY", "TP", "CHASE", "MA_REQUIRED", "MIN_WHALE_USD",
                     "COIN_PAUSE_MS", "LOSS_STREAK", "SIGNAL_MS", "WINDOW_MS") if hasattr(lv, k)]
@@ -130,7 +130,7 @@ EOF
 14 дней, закрытия в 2 разных днях, без ликвидаций, плюсы ≥ 2 × минусы), и каждую позицию
 закрывает полностью в течение 7 дней (сейчас нет открытой старше 7 дней); одна
 позиция бота за раз; трейдер открыл новую позицию — вход сразу в его
-сторону по рынку не хуже 0,2 % от его цены входа (IOC с этой границей; цена
+сторону рыночным ордером, когда цена не хуже 0,5 % от его цены входа (цена
 дальше — ждём до 2 часов за всеми трейдерами сразу, входим в первую
 бумагу, где цена дошла), без фильтров; плечо
 10×, размер — при его ликвидации теряем не больше 20 % капитала (маржа не
@@ -188,13 +188,13 @@ journalctl -u whale-autotrade --since "-6 hour" --no-pager | grep -v -iE 'key|se
 ```
 
 Пропуски по кодам (вкладка показывает их по-русски): `chase` — цена хуже
-его входа больше чем на 0,2 % (сигнал ждёт до 2 часов); `whale_out` — трейдер
+его входа больше чем на 0,5 % (сигнал ждёт до 2 часов); `whale_out` — трейдер
 уже закрыл, развернулся или закрыл 90 %; `own_open` — у бота уже позиция;
 `manual_same` — на бумаге ваша позиция; в бэктесте `missed_exit` — его
 выход не попал в базу (вышли на его следующей сделке); `market` —
 ключу закрыт рынок; `blocked` — OKX не даёт торговать бумагой; `unverified`,
 `own_unknown`, `entering`, `unconfirmed` — бот ждёт сверку счёта;
-`limit_miss` — цена ушла, IOC не исполнился; `no_inst`, `other_asset`,
+`limit_miss` — рыночный ордер входа не исполнился (биржа сняла без сделки); `no_inst`, `other_asset`,
 `no_price`, `bad_params`, `min_size`, `tick`, `no_equity` — бумага или счёт
 не подходят.
 

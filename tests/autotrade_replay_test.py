@@ -262,7 +262,7 @@ class InfraTest(ReplayBase):
                                                "wallet"})
         self.assertEqual([w["key"] for w in s["by_wallet"]], ["0xt"])
         self.assertIn("копирование трейдеров", r["text"])
-        self.assertIn("вход не хуже 0.2 % от его входа (ждём до 2 ч за всеми)", r["text"])
+        self.assertIn("вход по рынку, когда цена не хуже 0.5 % от его входа (ждём до 2 ч за всеми)", r["text"])
         with open(os.path.join(self.out, "progress.json"), encoding="utf-8") as f:
             self.assertEqual(json.load(f)["stage"], "готово")
         with open(os.path.join(self.out, "summary.json"), encoding="utf-8") as f:
@@ -400,23 +400,24 @@ class CopyReplayTest(ReplayBase):
         self.assertEqual((tr.why, tr.exit_t), ("трейдер вышел", -(-(T + 90 * MIN + 5_000) // rp.BAR_MS) * rp.BAR_MS))
         self.assertAlmostEqual(tr.fees, (0.5 + 0.5 + 0.85 + 0.15) * 100_000 * 0.0005, places=4)
 
-    def test_entry_not_worse_than_his_by_0_2_pct(self) -> None:
-        """Цена +0,25 % от его входа — ждём; через 6 минут ровно +0,2 % —
-        входим на открытии этой свечи."""
+    def test_entry_not_worse_than_his_by_0_5_pct(self) -> None:
+        """Цена +0,55 % от его входа — ждём; через 2 минуты ровно +0,5 % —
+        входим по рынку на открытии этой свечи."""
         t0 = -(-(T + 5_000) // rp.BAR_MS) * rp.BAR_MS
         rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 0.5, "B", 100_000.0),
                 self.his("0xt", "BTC", T + 60 * MIN, 0.5, 0.5, "A", 100_000.0)]
-        r = self.go(rows, step_price(100_000, [(T, 0.0025), (t0 + 2 * rp.BAR_MS, 0.002)]))
+        r = self.go(rows, step_price(100_000, [(T, 0.0055), (t0 + 2 * rp.BAR_MS, 0.005)]))
         [tr] = r["trades"]
-        self.assertEqual((tr.entry_t, tr.entry_px), (t0 + 2 * rp.BAR_MS, 100_200.0))
+        self.assertEqual(tr.entry_t, t0 + 2 * rp.BAR_MS)
+        self.assertAlmostEqual(tr.entry_px, 100_500.0, places=6)
 
     def test_price_never_back(self) -> None:
         rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 0.5, "B", 100_000.0)]
-        r = self.go(rows, step_price(100_000, [(T, 0.004), (T + 125 * MIN, 0.0)]))   # вернулась — но позже 2 часов
+        r = self.go(rows, step_price(100_000, [(T, 0.008), (T + 125 * MIN, 0.0)]))   # вернулась — но позже 2 часов
         self.assertEqual((r["trades"], r["skips"]["chase"], r["skips"].get("entered", 0)), ([], 1, 0))
 
     def test_waits_up_to_two_hours_and_first_acceptable_wins(self) -> None:
-        """Ждём за всеми сразу до 2 часов: BTC (его вход 100 000) — цена +0,4 %
+        """Ждём за всеми сразу до 2 часов: BTC (его вход 100 000) — цена +0,8 %
         весь час; ETH другого трейдера через 20 минут — цена годная через 40
         минут после его сделки — входим в ETH (раньше), BTC снят; цена BTC
         вернулась потом — уже не наша."""
@@ -425,8 +426,8 @@ class CopyReplayTest(ReplayBase):
 
         def price(c: str, ts: int) -> float:
             if c == "BTC":
-                return 100_400.0 if ts < T + 90 * MIN else 100_000.0
-            return 3015.0 if ts < T + 60 * MIN else 3000.0
+                return 100_800.0 if ts < T + 90 * MIN else 100_000.0
+            return 3030.0 if ts < T + 60 * MIN else 3000.0
         r = self.go(rows, price)
         [tr] = r["trades"]
         self.assertEqual((tr.coin, tr.why, tr.entry_t, tr.entry_px), ("ETH", "открыта", T + 60 * MIN, 3000.0))
@@ -435,16 +436,17 @@ class CopyReplayTest(ReplayBase):
     def test_trader_out_while_waiting(self) -> None:
         rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 0.5, "B", 100_000.0),
                 self.his("0xt", "BTC", T + 2 * MIN, 0.5, 0.5, "A", 100_000.0)]
-        r = self.go(rows, step_price(100_000, [(T, 0.004), (T + 8 * MIN, 0.0)]))
+        r = self.go(rows, step_price(100_000, [(T, 0.008), (T + 8 * MIN, 0.0)]))
         self.assertEqual((r["trades"], r["skips"]["whale_out"], r["skips"].get("entered", 0)), ([], 1, 0))
 
-    def test_short_entry_capped_at_his_minus_0_2_pct(self) -> None:
-        """Шорт: цена ниже его входа на 0,2 % — можно, с проскальзыванием —
-        не ниже границы 99 800."""
+    def test_short_market_entry_slips_past_the_bound(self) -> None:
+        """Шорт: цена ниже его входа на 0,5 % — можно; вход по рынку — с
+        проскальзыванием 0,05 % и за границей 99 500 (рыночный ордер без
+        потолка): 99 500 × 0,9995."""
         rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 0.5, "A", 100_000.0)]
-        r = self.go(rows, step_price(100_000, [(T, -0.002)]), slippage=0.05)
+        r = self.go(rows, step_price(100_000, [(T, -0.005)]), slippage=0.05)
         [tr] = r["trades"]
-        self.assertAlmostEqual(tr.entry_px, 99_800.0)
+        self.assertAlmostEqual(tr.entry_px, 99_500.0 * 0.9995)
 
     def test_flip_exits_and_small_change_ignored(self) -> None:
         rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 0.5, "B", 100_000.0),
@@ -477,16 +479,17 @@ class AccuracyTest(ReplayBase):
 
     def test_limit_touched_inside_a_candle_enters_at_the_limit(self) -> None:
         """Открытие свечи хуже границы, но внутри свечи цена дошла до неё —
-        IOC с границей исполнился бы: вход по границе (100 200), не по открытию
-        и не позже; не дошла (минимум выше границы) — ждём."""
+        бот (цена — каждые 5 с) вошёл бы по рынку: вход по границе (100 500),
+        не по открытию и не позже; не дошла (минимум выше границы) — ждём."""
         at = T + 7 * MIN
         rows = self.open_close()
-        r = self.go(rows, lambda c, t: 100_400.0, market={"low": lambda c, t: 100_150.0 if t == at else 100_400.0})
+        r = self.go(rows, lambda c, t: 100_800.0, market={"low": lambda c, t: 100_450.0 if t == at else 100_800.0})
         [tr] = r["trades"]
-        self.assertEqual((tr.entry_t, tr.entry_px), (at, 100_200.0))
+        self.assertEqual(tr.entry_t, at)
+        self.assertAlmostEqual(tr.entry_px, 100_500.0, places=6)
         os.remove(self.db)
         self.cache += "-2"   # другие свечи — свой кеш
-        r = self.go(rows, lambda c, t: 100_400.0, market={"low": lambda c, t: 100_201.0})
+        r = self.go(rows, lambda c, t: 100_800.0, market={"low": lambda c, t: 100_501.0})
         self.assertEqual((r["trades"], r["skips"]["whale_out"]), ([], 1), "граница не достигнута — входа нет")
         self.assertEqual(rp.touch([0, 100.0, 100.5, 99.0, 100.0], -1, 100.6), None, "шорт: максимум ниже границы — нет")
         self.assertEqual(rp.touch([0, 100.0, 100.7, 99.0, 100.0], -1, 100.6), 100.6)
@@ -554,7 +557,7 @@ class AccuracyTest(ReplayBase):
     def test_slippage_grows_with_size_against_candle_turnover(self) -> None:
         """Проскальзывание по размеру: оборот минуты равен нашему выходу —
         выход хуже на --impact (0,5 %); оборот в 10 000 раз больше — на 0,5 % ×
-        √0,0001 = 0,005 %. Вход — не хуже границы IOC."""
+        √0,0001 = 0,005 %. Вход — по рынку: проскальзывание и на входе, без потолка."""
         for vol, k in ((49_000.0, 1.0), (500_000_000.0, 0.01)):
             if os.path.exists(self.db):
                 os.remove(self.db)
@@ -564,7 +567,7 @@ class AccuracyTest(ReplayBase):
             coins = tr.notional / tr.entry_px
             self.assertAlmostEqual(tr.exit_px, 100_000.0 * (1 - 0.005 * min(1.0, (coins * 100_000 / vol) ** 0.5)), places=4)
             self.assertAlmostEqual(100_000.0 - tr.exit_px, 500.0 * k, delta=2.0 * k)
-            self.assertLessEqual(tr.entry_px, 100_200.0)
+            self.assertAlmostEqual(tr.entry_px - 100_000.0, 500.0 * k, delta=2.0 * k)
 
     def test_account_instruments_and_blocked(self) -> None:
         """Каталог живого бота (европейский OKX): торгуются только его XPERP —

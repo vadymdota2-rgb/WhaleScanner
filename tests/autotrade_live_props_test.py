@@ -88,7 +88,7 @@ class PropsTest(Base):
             self.his("0xt", "BTC", 0, his_sz, "B" if side > 0 else "A", ref, ago=MIN, acct=acct)
             self.on(on)
             tr.step()
-            iocs = [o for o in self.ex.orders if o["ordType"] == "ioc"]
+            iocs = [o for o in self.ex.orders if str(o.get("clOrdId", "")).startswith("wtin")]   # входы — по рынку
             n = lv.core.copy_notional(self.ex.eq, price, side, liq, lv.core.his_leverage(int(his_sz * 1e9), ref, int(acct * 1e9)),
                                       lv.LEVERAGE * lv.COPY_MAX_MARGIN) if self.ex.eq > 0 else 0.0
             notional = n or self.ex.eq * lv.MARGIN_FRAC * lv.LEVERAGE
@@ -104,17 +104,15 @@ class PropsTest(Base):
             entered += 1
             shared += manual == "other"
             m = iocs[0]
-            self.assertEqual((Decimal(m["sz"]), Decimal(m["px"])), (want_sz, lim), ctx)
+            self.assertEqual((Decimal(m["sz"]), m["ordType"], m.get("px")), (want_sz, "market", None), ctx)
             self.assertLessEqual(notional, self.ex.eq * lv.LEVERAGE * lv.COPY_MAX_MARGIN * (1 + 1e-9), ctx)
             self.assertTrue(any(c[1] == "/api/v5/account/set-leverage" and c[2]["lever"] == "10" for c in self.ex.calls), ctx)
-            if (price > float(lim)) if side > 0 else (price < float(lim)):
-                self.assertEqual(self.state()["opens"], [], ctx)   # граница на шаге внутрь — IOC снят
-                continue
+            self.assertEqual(len(self.state()["opens"]), 1, ctx)   # рыночный — исполнен
             if liq and n and n < self.ex.eq * lv.LEVERAGE * lv.COPY_MAX_MARGIN:
                 by_liq += 1
                 coins = float(want_sz) * (float(ct_val) / price if ct_usd else float(ct_val))
                 ours = lv.core.liq_price(self.ex.eq, price, coins, side)
-                self.assertGreaterEqual(side * (price - ours), side * (price - liq) - 1e-9 * price,
+                self.assertGreaterEqual(side * (price - ours), side * (price - liq) - 1e-8 * price,   # погрешность дробей (1e-9 — мало для цены 0,02)
                                         f"{ctx}: наша ликвидация {ours} ближе его {liq}")
         self.assertGreater(entered, PROPS // 10)
         self.assertGreater(shared, 0, "ни одного входа при ручной позиции — генератор не проверяет правило")
