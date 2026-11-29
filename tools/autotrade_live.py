@@ -135,7 +135,8 @@ MAX_OPEN = 3     # стойл — 3 по трети капитала (прави
 SCAN_SEC = 60    # отобранные трейдеры — с Hyperliquid по кругу, один кошелёк в минуту
 SCAN_DEXES = ("", "xyz")   # площадки кошелька за один опрос: основная и HIP-3 xyz (акции, золото…)
 OPENS_KEEP = 12  # записей своих позиций при загрузке — не больше (порча файла — не больше)
-ON_LOG_KEEP = 200            # «Старт»/«Стоп» по времени — последние 200 переключений
+ON_LOG_KEEP = 1000           # «Старт»/«Стоп» по времени — последние 1000 переключений
+DOWN_MS = 60_000             # служба не работала дольше минуты (сигнала жизни нет) — в on_log как «Стоп»
 FEE_TTL = 86_400             # комиссии счёта OKX — раз в сутки
 FILL_TOL = 0.05            # цена исполнения входа — не дальше 5 % от цены на решении
 ADOPT_TOL = 0.5            # подхват позиции: средняя цена — не дальше 50 % от рынка
@@ -781,6 +782,11 @@ class Trader:
         os.makedirs(self.dir, exist_ok=True)
         self._log = log or (lambda s: print(s, flush=True))
         self.st = self._load()
+        # Служба не работала дольше DOWN_MS (сбой, сервер) — для бэктеста это
+        # «Стоп» с последнего сигнала жизни: опроса по кругу тогда не было.
+        hb, ol = int(num(self.st.get("heartbeat"))), self.st["on_log"]
+        if ol and ol[-1][1] and hb > ol[-1][0] and self.clock() - hb > DOWN_MS:
+            self.st["on_log"] = [*ol[-(ON_LOG_KEEP - 1):], [hb, False]]
         self.instr: dict[str, dict[str, Any]] = {}
         self.instr_at = 0.0
         self.xperp: dict[str, str] = {}   # бумага → европейский бессрочный (XPERP), где он есть
@@ -798,9 +804,11 @@ class Trader:
         self.watch: dict[tuple[str, int, str], dict[str, Any]] = {}
         self.miss_wait: dict[tuple[str, int, str], int] = {}   # ордер входа не исполнился — до этого времени не повторять
         self._decided: dict[tuple[int, str, int, str], str] = {}   # сигнал → последнее решение в decisions.jsonl
-        self.scan_at = 0                     # опрос отобранных по кругу: когда был последний (мс)
-        self.scan_i = 0                      # чей черёд (номер в отсортированном списке отобранных)
-        self.scan_pos: dict[str, dict[str, Decimal]] = {}   # кошелёк → позиции с прошлого опроса
+        self.scan_m = -1                     # опрос по кругу: минута последнего (по часам)
+        # Кошелёк → его позиции с прошлого опроса (в state.json: перезапуск не
+        # теряет позиции, открытые между опросами).
+        self.scan_pos: dict[str, dict[str, Decimal]] = {
+            w: {c: Decimal(v) for c, v in p.items()} for w, p in self.st["scan_pos"].items()}
         self.scan_out: list[tuple[str, int, str]] = []       # ждущие сигналы, чей трейдер уже вышел (снять)
         self._fee_at = 0.0                   # комиссии счёта — запрошены (time.time())
         self.leaders: dict[str, list[float]] = {}   # трейдеры на сутки: кошелёк → итоги core.trader_results
@@ -860,11 +868,13 @@ class Trader:
             if isinstance(st.get("on_log"), list) else []
         if not isinstance(st.get("fee_rate"), dict):
             st.pop("fee_rate", None)
+        st["scan_pos"] = scan_base(st.get("scan_pos"))
         st["error"] = st["error"] if isinstance(st.get("error"), str) else ""
         return st
 
     def save(self) -> None:
         # Во вкладку (wt_autotrade.live): счёт, позиции на нём и сигнал жизни.
+        self.st["scan_pos"] = {w: {c: str(v) for c, v in p.items()} for w, p in self.scan_pos.items()}
         self.st.update(heartbeat=self.clock(), simulated=self.okx.simulated, equity=self.equity,
                        positions=[{k: p.get(k) for k in ("instId", "upl")} for p in self.positions])
         tmp = os.path.join(self.dir, "state.json.tmp")
@@ -1237,7 +1247,9 @@ class Trader:
     def scan(self) -> list[dict[str, Any]]:
         """Отобранные трейдеры — прямо с Hyperliquid по кругу: один кошелёк
         раз в SCAN_SEC, по порядку (круг — столько минут, сколько трейдеров, без
-        ускорения; правило владельца 29.11.2026). Это единственный источник
+        ускорения; правило владельца 29.11.2026); по часам: в минуту m —
+        отобранный номер m mod N (перезапуск не сдвигает круг, бэктест
+        считает визиты так же — Replay.visit_at). Это единственный источник
         входов: база бота — только для отбора и бэктеста. Кошелёк — основная
         площадка и HIP-3 (SCAN_DEXES: акции, золото… — xyz:…). Позиция, которой
         с его прошлого опроса не было (или она развернулась), — сигнал: точка
@@ -1246,11 +1258,11 @@ class Trader:
         дальше, позиции кошелька — как были."""
         now = self.clock()
         wallets = sorted(self.leaders)
-        if not wallets or now - self.scan_at < SCAN_SEC * 1000:
+        m = now // (SCAN_SEC * 1000) if SCAN_SEC > 0 else self.scan_m + 1   # 0 — на каждом вызове (сценарии тестов)
+        if not wallets or m == self.scan_m:
             return []
-        self.scan_at = now
-        w = wallets[self.scan_i % len(wallets)]
-        self.scan_i = (self.scan_i + 1) % len(wallets)
+        self.scan_m = m
+        w = wallets[m % len(wallets)]
         for k in [k for k in self.scan_pos if k not in self.leaders]:
             del self.scan_pos[k]   # не отобран больше — его позиции не нужны
         pos: dict[str, tuple[Decimal, float, float, float, float]] = {}
@@ -1829,6 +1841,25 @@ class Trader:
                                     "code": self.skip_code}
             self.count_skip(s, self.skip_code)
         self.save()
+
+
+def scan_base(raw: object) -> dict[str, dict[str, str]]:
+    """Позиции отобранных с прошлого опроса из state.json: {кошелёк: {бумага:
+    размер}}; порча (не те типы, размер не число или абсурд) — без неё."""
+    out: dict[str, dict[str, str]] = {}
+    for w, p in raw.items() if isinstance(raw, dict) else ():
+        if not (isinstance(w, str) and isinstance(p, dict)):
+            continue
+        ok: dict[str, str] = {}
+        for c, v in p.items():
+            try:
+                d = Decimal(v) if isinstance(c, str) and isinstance(v, str) else None
+            except ArithmeticError:
+                d = None
+            if d is not None and d.is_finite() and abs(d) <= DEC_MAX:
+                ok[c] = str(d)
+        out[w] = ok
+    return out
 
 
 def mtimes(paths: list[str]) -> list[float]:

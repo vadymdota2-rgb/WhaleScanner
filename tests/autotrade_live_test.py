@@ -1737,7 +1737,8 @@ class CopyTest(Base):
             for _ in range(9):
                 self.step(tr, 20_000)
             self.assertEqual([c["user"] for c in self.hl_calls][::2], ["0xt", "0xu", "0xv", "0xt", "0xu"], "по кругу, по порядку")
-            self.assertEqual(self.state()["scan"], {"at": self.now, "wallet": "0xu", "wallets": 3, "ok": True})
+            self.assertEqual(self.state()["scan"], {"at": self.now // MIN * MIN, "wallet": "0xu", "wallets": 3, "ok": True},
+                             "по часам: в минуту m — номер m mod 3")
             self.assertEqual((self.market_orders(), tr.watch), ([], {}), "позиции первого опроса — не сигнал")
             book["0xu"] = [("BTC", "0.5", "0", "10", "5000")]   # открыл BTC: 25 % капитала при 10×
             self.ex.last["BTC-USDT-SWAP"] = 100_800.0             # цена хуже 0,2 % — ждём
@@ -1769,6 +1770,51 @@ class CopyTest(Base):
             for _ in range(3):
                 self.step(tr, 20_000)
         self.assertEqual(self.state()["scan"]["ok"], False, "сбой Hyperliquid — следующий кошелёк, ничего не сломано")
+
+    def test_scan_by_clock_survives_restart(self) -> None:
+        """Круг — по часам: в минуту m — отобранный номер m mod N, перезапуск
+        его не сдвигает (бэктест считает визиты так же). Позиции с прошлого
+        опроса — в state.json: открытая между опросами позиция после
+        перезапуска — сигнал, а не «первый опрос»; порча записи — без неё.
+        Служба не работала дольше минуты — в on_log «Стоп» с её последнего
+        сигнала жизни (бэктест: визитов тогда не было)."""
+        lap = lv.Trader.scan
+        tr = self.go()
+        tr.scan = lap.__get__(tr)  # type: ignore[method-assign]
+        tr.scan_pos = {}
+        self.picked("0xu")
+        book = {"0xt": [], "0xu": []}
+        self.hl_orders = lambda payload: self.state_hl(*book.get(payload["user"], []), acct="20000") \
+            if not payload.get("dex") else self.state_hl()
+        with mock.patch.object(lv, "SCAN_SEC", 60):
+            self.now = self.now // MIN * MIN + MIN   # минута m — нечётная или чётная: номер m mod 2
+            self.step(tr, 1000)
+            self.step(tr, MIN)
+            self.assertEqual(self.state()["scan_pos"], {"0xt": {}, "0xu": {}}, "оба опрошены — пусто")
+            book["0xt"] = [("BTC", "0.5", "0", "10", "5000")]   # открыл между опросами
+            first = self.hl_calls[0]["user"]
+            self.ex.last["BTC-USDT-SWAP"] = 100_800.0   # цена хуже — сигнал ждёт
+            tr2 = lv.Trader(lv.Okx("KEY-x", "SECRET-very-private", "PASS-x", False, self.ex), lv.Signals(self.db), self.dir,
+                            clock=lambda: self.now, log=self.logs.append, hl=self.hl)   # перезапуск: позиции — из state.json
+            self.assertEqual(tr2.scan_pos, {"0xt": {}, "0xu": {}})
+            calls = len(self.hl_calls)
+            self.step(tr2, MIN)
+            self.assertEqual(self.hl_calls[calls]["user"], first, "после перезапуска — тот же круг по часам")
+            while ("BTC", 1, "0xt") not in tr2.watch and len(self.hl_calls) < calls + 8:
+                self.step(tr2, MIN)
+            self.assertIn(("BTC", 1, "0xt"), tr2.watch, "позиция, открытая до перезапуска, — сигнал")
+        st = self.state()
+        st["scan_pos"] = {"0xt": {"BTC": "nan", "ETH": "-1.5", "X": 2}, "0xu": "мусор", "7": {}}
+        st["on_log"] = [[st["heartbeat"] - 5 * MIN, True]]
+        with open(os.path.join(self.dir, "live", "state.json"), "w", encoding="utf-8") as f:
+            json.dump(st, f)
+        hb = st["heartbeat"]
+        self.now = hb + 2 * MIN
+        tr3 = self.trader()
+        self.assertEqual(tr3.st["scan_pos"], {"0xt": {"ETH": "-1.5"}, "7": {}})
+        self.assertEqual(tr3.st["on_log"][-2:], [[hb - 5 * MIN, True], [hb, False]], "простой 2 мин — «Стоп» с сигнала жизни")
+        self.now = hb + 30_000
+        self.assertEqual(self.trader().st["on_log"], [[hb - 5 * MIN, True]], "перезапуск за 30 с — не простой")
 
     def test_add_from_db_by_proportion_and_margin_limit(self) -> None:
         """Доливка из базы — в его пропорции; маржа позиции — не больше 95 %
