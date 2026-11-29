@@ -665,6 +665,22 @@ class RiskReplayTest(ReplayBase):
         self.assertTrue(0.15 < -tr.pnl / 20_000 < 0.21, tr.pnl)
         self.assertEqual(rp.his_liq(10**9, 100_000.0, 0, 1), 0.0, "капитала нет — его ликвидация неизвестна")
 
+    def test_his_liquidation_moves_with_his_adds(self) -> None:
+        """Его ликвидация — по его позиции после каждой сделки: 0,5 BTC при
+        капитале 20 000 — ≈ 60 300 (цена −7 % — далеко); долил до 3,5 BTC —
+        ≈ 94 760: цена −7 % — он ликвидирован, мы выходим."""
+        rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 0.5, "B", 100_000.0),
+                self.his("0xt", "BTC", T + 30 * MIN, 0.5, 3.0, "B", 100_000.0),
+                self.his("0xt", "BTC", T + 90 * MIN, 3.5, 3.5, "A", 93_000.0)]
+        r = self.go(rows, step_price(100_000, [(T + 60 * MIN, -0.07)]))
+        [tr] = r["trades"]
+        want = rp.core.liq_price(20_000.0, 100_000.0, 3.5, 1)
+        self.assertAlmostEqual(want, 94_760.0, delta=5)
+        self.assertEqual((tr.why, tr.exit_t, tr.exit_px), ("трейдер ликвидирован", T + 60 * MIN, want))
+        os.remove(self.db)
+        r = self.go(rows[:-2] + rows[-1:], step_price(100_000, [(T + 60 * MIN, -0.07)]))
+        self.assertEqual(r["trades"][0].why, "трейдер вышел", "без долива его ликвидация далеко — держим до его выхода")
+
     def test_held_longer_than_a_day_exits(self) -> None:
         """Он не закрывает больше суток — выходим на свече, где сутки истекли."""
         rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 0.5, "B", 100_000.0),

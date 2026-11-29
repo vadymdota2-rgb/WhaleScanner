@@ -227,6 +227,7 @@ RP_MUTS = [
     ('if side * ((lo if side > 0 else h) - x) <= 0), None)', 'if False), None)', "повтор копии: наша ликвидация"),
     ('if side * ((lo if side > 0 else h) - x) <= 0), None)', 'if ((lo if side > 0 else h) - x) <= 0), None)', "повтор копии: ликвидация шорта — выше"),
     ('((his, "трейдер ликвидирован"), (liq, "ликвидация"))', '((liq, "ликвидация"),)', "повтор: он ликвидирован — выходим"),
+    ('        cur["his_liq"] = his_liq(after, px, acct, cur["side"]) / cur["scale"]\n', '', "повтор: его ликвидация — после каждой его сделки"),
     ('        if cur is None or now <= cur["entry_t"] + lv.COPY_MAX_HOLD_MS:\n            return cur', '        if True:\n            return cur', "повтор: держим не дольше суток"),
     ('        if was is not None and (was == 0 or (was > 0) != (cur["side"] > 0)):', '        if False:', "повтор: его выход не попал в базу — выходим, как увидим"),
     ('and (was == 0 or (was > 0) != (cur["side"] > 0)):', 'and ((was > 0) != (cur["side"] > 0)):', "повтор: пропущенный выход — он был без позиции"),
