@@ -26,6 +26,11 @@ ENV = {**os.environ, "AUTOTRADE_PROPS": "400", "AUTOTRADE_FUZZ": "400", "AUTOTRA
 EQUIV: set[str] = {"повтор: свеча — по началу"}
 
 MUTS = [
+    ('        if td_of(op) == "isolated" and not hl[4] and hl[2] > 0', '        if not hl[4] and hl[2] > 0', "маржа вслед за ним — только изолированная"),
+    ('            self._copy_margin(op, hl[2] / (float(abs(szi)) * hl[5]))', '            pass', "маржа вслед за ним — докладываем"),
+    ('                margin = max(0.0, num(lv_.get("rawUsd")) + float(szi) * entry)', '                margin = max(0.0, num(pos.get("marginUsed")))', "его маржа — внесённая (rawUsd), без итога позиции"),
+    ('        add = min(his_ratio * ours - have, self.slot_room(op))', '        add = his_ratio * ours - have', "маржа вслед за ним — до 95 % стойла"),
+    ('        if not (add >= MARGIN_ADD_MIN_USD and add >= have * COPY_MIN_STEP):', '        if not add >= MARGIN_ADD_MIN_USD:', "маржа вслед за ним — мелочь не гоняем"),
     ('        return max(0.0, min(core.copy_add_max(op.get("td") == "cross") * cap - used, self.available()))', '        return max(0.0, min(core.copy_add_max(False) * cap - used, self.available()))', "кросс — доливы до половины стойла"),
     # Вход: ордер, граница, размер
     ("MATCH_TOL = 0.10", "MATCH_TOL = 0.02", "другой актив — расхождение цен больше 10 %"),
@@ -103,7 +108,7 @@ MUTS = [
     ('        td = "cross" if cross else "isolated"', '        td = "cross"', "вход — изолированная маржа у изолированного трейдера"),
     ('        td = "cross" if cross else "isolated"', '        td = "isolated"', "вход — кросс у кросс-трейдера"),
     ('"tdMode": td, "side": "buy" if s["side"] > 0 else "sell",', '"tdMode": "isolated", "side": "buy" if s["side"] > 0 else "sell",', "вход — ордер в режиме трейдера"),
-    ('                                isinstance(lv_, dict) and lv_.get("type") == "cross")', '                                False)', "его режим маржи — с Hyperliquid"),
+    ('                                margin, isinstance(lv_, dict) and lv_.get("type") == "cross")', '                                margin, False)', "его режим маржи — с Hyperliquid"),
     ('    return "isolated" if op.get("td") == "isolated" else "cross"', '    return "cross"', "ордера позиции — в её режиме маржи"),
     ('"lever": str(lever), "mgnMode": mode,', '"lever": str(lever), "mgnMode": "isolated",', "плечо — в режиме маржи позиции"),
     ('            if self.lever_set.get(f"{inst}:{ps}:{td}") != lev:', '            if self.lever_set.get(f"{inst}:{ps}:{td}") is None:', "плечо — заново, если у сигнала другое"),
@@ -123,7 +128,7 @@ MUTS = [
     ('            self.watch[self.wkey(s)] = s\n', '            pass\n', "опрос: новая позиция — сигнал"),
     ('                self.scan_out.append(wk)', '                pass', "опрос: вышел, пока ждали цену, — сигнал снят"),
     ('SCAN_DEXES = ("", "xyz")', 'SCAN_DEXES = ("",)', "опрос: и площадка xyz (акции, золото)"),
-    ('                                max(0.0, num(pos.get("marginUsed"))),', '                                0.0,', "его маржа — с Hyperliquid"),
+    ('            margin = max(0.0, num(pos.get("marginUsed")))', '            margin = 0.0', "его маржа — с Hyperliquid"),
     ('        return out, max(0.0, num(got["marginSummary"].get("accountValue")))', '        return out, 0.0', "его капитал — с Hyperliquid"),
     ('max(0.0, num(lv_.get("value"))) if isinstance(lv_, dict) else 0.0,', '0.0,', "его плечо — с Hyperliquid"),
     ('"td": "isolated" if p.get("mgnMode") == "isolated" else "cross",', '"td": "cross",', "подхват — режим маржи позиции"),

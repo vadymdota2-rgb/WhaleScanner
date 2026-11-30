@@ -95,6 +95,11 @@ class FakeOkx:
             return ok(self.pos)
         if p == "/api/v5/account/trade-fee":   # у OKX минус — плата
             return ok([{"instType": q["instType"], "taker": "", "maker": "", "takerU": "-0.0005", "makerU": "-0.0002"}])
+        if p == "/api/v5/account/position/margin-balance":
+            for x in self.pos:
+                if x["instId"] == b["instId"] and x.get("posSide", "net") == b["posSide"] and "margin" in x:
+                    x["margin"] = str(float(x["margin"]) + float(b["amt"]))
+            return ok([{"instId": b["instId"], "amt": b["amt"], "type": b["type"]}])
         if p == "/api/v5/account/set-leverage":
             self.lever[b["instId"]] = int(b["lever"])
             return ok([{"lever": b["lever"]}])
@@ -352,11 +357,13 @@ class Base(unittest.TestCase):
 
     def state_hl(self, *pos: tuple[str, ...], acct: str = "10000", px: str = "100000") -> dict:
         """Ответ Hyperliquid clearinghouseState: позиции (бумага, szi[, цена
-        ликвидации[, плечо, маржа позиции]]), их средняя цена входа и капитал."""
+        ликвидации[, плечо, маржа позиции[, rawUsd изолированной]]]), их
+        средняя цена входа и капитал."""
         return {"marginSummary": {"accountValue": acct},
                 "assetPositions": [{"type": "oneWay", "position": {
                     "coin": p[0], "szi": p[1], "entryPx": px, "liquidationPx": p[2] if len(p) > 2 else None,
-                    **({"leverage": {"type": "isolated", "value": int(p[3])}, "marginUsed": p[4]} if len(p) > 4 else {})}}
+                    **({"leverage": {"type": "isolated", "value": int(p[3]), **({"rawUsd": p[5]} if len(p) > 5 else {})},
+                        "marginUsed": p[4]} if len(p) > 4 else {})}}
                     for p in pos]}
 
     def reset(self) -> None:
@@ -1691,6 +1698,42 @@ class CopyTest(Base):
         self.step(tr)
         cut = self.market_orders()[-1]
         self.assertEqual((cut["side"], cut["sz"], cut.get("reduceOnly")), ("sell", "20", True))
+
+    def test_isolated_margin_top_up_followed(self) -> None:
+        """Изолированная: он доложил маржу в позицию (размер тот же) — и мы
+        (правило владельца 30.11.2026): его маржа 10 000 на 50 000 (20 %) — у
+        нас 4 000 на 20 000; стала 15 000 (30 %; по rawUsd — без текущего
+        итога позиции, marginUsed с ним не в счёт) — докладываем 2 000 $ до
+        30 % от нашей; разница меньше 5 % нашей маржи — не гоняем; больше
+        95 % стойла — не докладываем (до 19 000); кросс — не докладываем."""
+        tr = self.go()
+        self.his("0xt", "BTC", 0, 0.5, "B", 100_000.0, ago=MIN)
+        self.hl_orders = self.state_hl(("BTC", "0.5", "81000", "5", "10000"), acct="50000")
+        tr.step()
+        self.assertEqual(self.market_orders()[0]["sz"], "20")
+
+        def adds() -> list[dict]:
+            return [c[2] for c in self.ex.calls if c[1] == "/api/v5/account/position/margin-balance"]
+        self.hl_orders = self.state_hl(("BTC", "0.5", "70000", "5", "99999", "-35000"), acct="50000")
+        self.step(tr)
+        self.assertEqual(adds(), [{"instId": "BTC-USDT-SWAP", "posSide": "net", "type": "add", "amt": "2000.00"}])
+        self.assertTrue(any("доложил маржу в позицию — докладываем и мы 2000.00 $" in e for e in self.state()["events"]))
+        self.hl_orders = self.state_hl(("BTC", "0.5", "70000", "5", "99999", "-34750"), acct="50000")   # 30,5 % — мелочь
+        self.step(tr)
+        self.assertEqual(len(adds()), 1)
+        self.hl_orders = self.state_hl(("BTC", "0.5", "1", "5", "99999", "50000"), acct="50000")   # 200 % — до 95 % стойла
+        self.step(tr)
+        self.assertEqual(adds()[-1]["amt"], "13000.00")
+        self.step(tr)
+        self.assertEqual(len(adds()), 2, "стойло — 95 %: дальше не докладываем")
+        self.reset()
+        tr = self.go()
+        self.cross.add("0xt")
+        self.his("0xt", "BTC", 0, 1.0, "B", 100_000.0, ago=MIN)
+        tr.step()
+        self.hl_orders = self.state_hl(("BTC", "1.0", "1", "5", "99999", "50000"), acct="20000")
+        self.step(tr)
+        self.assertEqual(adds(), [], "кросс — маржу держит весь счёт")
 
     def test_second_position_from_remaining_margin_up_to_three(self) -> None:
         """Три стойла по трети капитала (правило владельца 29.11.2026):

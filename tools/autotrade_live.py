@@ -47,7 +47,9 @@
 - дальше — всё как он: долил — доливаем в его пропорции, пока маржа позиции
   меньше 95 % её стойла (кросс — половины: core.copy_add_max; дальше не
   усредняем), закрыл
-  часть — закрываем ту же долю; доливы и частичные закрытия — лимитным
+  часть — закрываем ту же долю; изолированная — он доложил маржу в позицию
+  (без изменения размера), и мы докладываем до той же доли маржи от
+  позиции (_copy_margin; до 95 % стойла); доливы и частичные закрытия — лимитным
   ордером мейкера (post_only) по своей стороне стакана (покупка — по лучшей
   цене покупателя, продажа — продавца): комиссия меньше; не исполнился за
   MAKER_WAIT_MS — снимаем и ставим заново по новой цене, пока не исполнится
@@ -118,6 +120,7 @@ NANOS = core.NANOS
 # Копирование трейдеров (правила владельца 28.11.2026, ночь — в начале файла).
 COPY_CHASE = 0.002       # вход по рынку, когда цена не хуже 0,2 % от его цены входа (владелец вернул 0,2 % с 0,5 %)
 COPY_MIN_STEP = 0.05     # подстройка объёма — от 5 % позиции (мелочь не гоняем ордерами)
+MARGIN_ADD_MIN_USD = 1.0   # доложить маржу вслед за трейдером — от 1 $ (и от COPY_MIN_STEP нашей маржи)
 # Доливы и частичные закрытия — лимитом мейкера по своей стороне стакана; не
 # исполнился за это время — снять и выставить заново по новой цене.
 MAKER_WAIT_MS = 20_000
@@ -379,6 +382,11 @@ class Okx:
         self.call("POST", "/api/v5/account/set-leverage",
                   body={"instId": inst, "lever": str(lever), "mgnMode": mode,
                         **({"posSide": pos_side} if pos_side and mode == "isolated" else {})})
+
+    def add_margin(self, inst: str, pos_side: str, amt: float) -> None:
+        """Доложить маржу в изолированную позицию (posSide: long/short или net)."""
+        self.call("POST", "/api/v5/account/position/margin-balance",
+                  body={"instId": inst, "posSide": pos_side, "type": "add", "amt": f"{amt:.2f}"})
 
     def order(self, body: dict[str, Any]) -> str:
         d = self.call("POST", "/api/v5/trade/order", body=body)
@@ -1204,7 +1212,38 @@ class Trader:
             return (f"трейдер {cp['wallet'][:10]}… {'закрыл' if szi == 0 else 'развернул'} {coin} (по Hyperliquid) — "
                     "выходим вместе с ним")
         cp["his_now"] = int(abs(szi) * core.NANOS)
+        if td_of(op) == "isolated" and not hl[4] and hl[2] > 0 and hl[5] > 0:
+            self._copy_margin(op, hl[2] / (float(abs(szi)) * hl[5]))
         return ""
+
+    def _copy_margin(self, op: dict[str, Any], his_ratio: float) -> None:
+        """Изолированная: он доложил маржу в позицию (правило владельца
+        30.11.2026: «повторяем») — его маржа сейчас his_ratio от его позиции
+        (по его цене входа); у нас меньше этой доли от нашей — докладываем
+        разницу (запрос OKX margin-balance), пока маржа позиции меньше 95 %
+        её стойла (slot_room); разница меньше MARGIN_ADD_MIN_USD и
+        COPY_MIN_STEP нашей маржи — не гоняем. Сбой — в журнал, повтор на
+        следующем опросе."""
+        live = [p for p in self.positions if p.get("instId") == op["inst"] and self._side_of(p) == op["side"]]
+        if not live or not math.isfinite(his_ratio) or his_ratio <= 0:
+            return
+        p = live[0]
+        ins = self.instruments().get(op["inst"], {})
+        ct = num(ins.get("ctVal")) * num(ins.get("ctMult"), 1.0)
+        px = num(p.get("avgPx"))
+        ours = abs(num(p.get("pos"))) * ct * (1.0 if str(ins.get("ctValCcy", "")).upper() in ("USD", "USDC", "USDT") else px)
+        have = max(0.0, num(p.get("margin")))
+        add = min(his_ratio * ours - have, self.slot_room(op))
+        if not (add >= MARGIN_ADD_MIN_USD and add >= have * COPY_MIN_STEP):
+            return
+        try:
+            self.okx.add_margin(op["inst"], self._ps(op["side"]).get("posSide", "net"), add)
+        except OkxError as e:
+            self.event(f"{op['inst']}: доложить маржу не вышло — {e}; повтор на следующем опросе")
+            return
+        p["margin"] = str(have + add)
+        self.event(f"{op['inst']}: трейдер {op['copy']['wallet'][:10]}… доложил маржу в позицию — докладываем и мы "
+                   f"{add:.2f} $ (его маржа — {his_ratio * 100:.1f} % позиции)")
 
     def _hl_state(self, wallet: str, dex: str = "") -> tuple[dict[str, tuple[Decimal, float, float, float, bool]], float] | None:
         """Позиции кошелька прямо с Hyperliquid (основная площадка или HIP-3
@@ -1232,21 +1271,25 @@ class Trader:
             if not szi.is_finite() or abs(szi) > DEC_MAX:
                 return None   # бесконечность или абсурд (больше 10^15 монет) — мусор
             lv_ = pos.get("leverage")
-            out[pos["coin"]] = (szi, max(0.0, num(pos.get("entryPx"))),
-                                max(0.0, num(lv_.get("value"))) if isinstance(lv_, dict) else 0.0,
-                                max(0.0, num(pos.get("marginUsed"))),
-                                isinstance(lv_, dict) and lv_.get("type") == "cross")
+            entry = max(0.0, num(pos.get("entryPx")))
+            margin = max(0.0, num(pos.get("marginUsed")))
+            if isinstance(lv_, dict) and lv_.get("type") == "isolated" and lv_.get("rawUsd") is not None:
+                # Изолированная: внесённая маржа — rawUsd + szi × вход (без текущего
+                # итога позиции; marginUsed — вместе с ним, гуляет с ценой).
+                margin = max(0.0, num(lv_.get("rawUsd")) + float(szi) * entry)
+            out[pos["coin"]] = (szi, entry, max(0.0, num(lv_.get("value"))) if isinstance(lv_, dict) else 0.0,
+                                margin, isinstance(lv_, dict) and lv_.get("type") == "cross")
         return out, max(0.0, num(got["marginSummary"].get("accountValue")))
 
-    def _hl_pos(self, wallet: str, coin: str) -> tuple[Decimal, float, float, float, bool] | None:
+    def _hl_pos(self, wallet: str, coin: str) -> tuple[Decimal, float, float, float, bool, float] | None:
         """Позиция кошелька по бумаге прямо с Hyperliquid: (размер со знаком,
-        плечо, маржа позиции $, капитал $ — 0, если чего-то нет, кросс ли);
-        сбой — None."""
+        плечо, маржа позиции $, капитал $ — 0, если чего-то нет, кросс ли,
+        его средняя цена входа); сбой — None."""
         got = self._hl_state(wallet, coin.split(":", 1)[0] if ":" in coin else "")
         if got is None:
             return None
         p = got[0].get(coin)
-        return (p[0], p[2], p[3], got[1], p[4]) if p is not None else (Decimal(0), 0.0, 0.0, got[1], False)
+        return (p[0], p[2], p[3], got[1], p[4], p[1]) if p is not None else (Decimal(0), 0.0, 0.0, got[1], False, 0.0)
 
     def scan(self) -> list[dict[str, Any]]:
         """Отобранные трейдеры — прямо с Hyperliquid по кругу: один кошелёк
