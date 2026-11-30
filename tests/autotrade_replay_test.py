@@ -50,6 +50,8 @@ class FakeMarket:
         if body["okx"] == "/api/v5/public/instruments":
             return INSTR
         p = body["params"]
+        if body["okx"] == "/api/v5/market/history-candles" and p.get("bar") != "1m":
+            return []   # бэктест просит только минутные свечи
         if body["okx"] == "/api/v5/public/funding-rate-history":
             after = int(p.get("after") or NOW)
             rows = sorted(((t, x) for t, x in self.funding if t < after), reverse=True)[:int(p["limit"])]
@@ -246,6 +248,7 @@ class InfraTest(ReplayBase):
                                                "wallet"})
         self.assertEqual([w["key"] for w in s["by_wallet"]], ["0xt"])
         self.assertEqual(s["skips"], {"entered": 1})
+        self.assertEqual((s["full"]["fees"], s["full"]["net"]), (50.25, 449.75), "комиссии входа и выхода тейкера")
         for text in ("Бэктест: копия всех сделок отобранных трейдеров по их ценам",
                      "каждая его новая позиция — наша, по его цене в момент его сделки, позиций — сколько угодно, "
                      "каждая — в своём стойле (треть капитала); маржа — кросс: его капитал — наше стойло (плечо не выше 10×)",
@@ -341,6 +344,21 @@ class CopyAllTest(ReplayBase):
         long, short = r["trades"]
         self.assertEqual((long.side, long.exit_t, long.exit_px), (1, T + 20 * MIN, 99_000.0))
         self.assertEqual((short.side, short.entry_t, short.entry_px, short.why), (-1, T + 20 * MIN, 99_000.0, "открыта"))
+
+    def test_ninety_percent_of_his_peak_and_short_partial(self) -> None:
+        """90 % — от самой большой его позиции за копию: долил до 1,0 и
+        закрыл до 0,1 — закрываем всё. Шорт: закрыл половину — закрываем
+        половину (по модулю), а не всё."""
+        rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 0.5, "B", 100_000.0),
+                self.his("0xt", "BTC", T + 10 * MIN, 0.5, 0.5, "B", 100_000.0),
+                self.his("0xt", "BTC", T + 20 * MIN, 1.0, 0.9, "A", 101_000.0)]
+        [tr] = self.go(rows, step_price(100_000, []))["trades"]
+        self.assertEqual((tr.why, tr.exit_t, tr.exit_px), ("трейдер вышел", T + 20 * MIN, 101_000.0))
+        rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 0.5, "A", 100_000.0),
+                self.his("0xt", "BTC", T + 10 * MIN, -0.5, 0.25, "B", 99_000.0),
+                self.his("0xt", "BTC", T + 20 * MIN, -0.25, 0.25, "B", 98_000.0)]
+        [tr] = self.go(rows, step_price(100_000, []))["trades"]
+        self.assertEqual((tr.side, tr.exit_t, tr.exit_px), (-1, T + 20 * MIN, 98_000.0))
 
     def test_his_liquidation_and_missed_exit(self) -> None:
         """Его ликвидация (сделка с кодом 6) — выходим по её цене: «трейдер
