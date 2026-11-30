@@ -81,11 +81,18 @@ TRADER_MAX_HOLD_MS = 7 * 24 * 3_600_000
 TRADER_MIN_AGE_DAYS = 14
 TRADER_MIN_DAYS = 2
 TRADER_MIN_PF = 2.0
-# Не спасает позицию пополнениями (правило владельца 30.11.2026): его капитал
-# на Hyperliquid вырос больше чем на TRADER_DEPOSIT_PCT % от капитала при
+# Не спасает позиции пополнениями (правило владельца 30.11.2026): его капитал
+# на Hyperliquid вырос на TRADER_DEPOSIT_PCT % и больше от капитала при
 # открытии позиции, пока эта позиция в убытке, — он докладывал деньги (копия
-# так не может: стойло не пополняется).
+# так не может: стойло не пополняется). «Пара — ок»: таких позиций за 30 дней
+# — не больше TRADER_MAX_DEPOSITS.
 TRADER_DEPOSIT_PCT = 25
+TRADER_MAX_DEPOSITS = 2
+# Доливы в убыточную позицию (усреднение): «пара доливов — ок, 10 —
+# фильтруем» — в одной позиции не больше TRADER_MAX_LOSS_ADDS (сделки одного
+# долива в пределах LOSS_ADD_GAP_MS — один долив).
+TRADER_MAX_LOSS_ADDS = 3
+LOSS_ADD_GAP_MS = 60_000
 
 
 def size_nanos(sz: Any) -> int | None:
@@ -121,10 +128,13 @@ def trader_results(rows: Iterable[Any], until: int, since: int | None = None) ->
     start_pos, размер, сторона[, цена, его капитал нано]) по кошельку, бумаге
     и времени → {кошелёк: [сделок, плюсовых, итог $, самая долгая позиция мс,
     первая сделка мс, дней с закрытиями, ликвидаций, сумма плюсов $, сумма
-    минусов $, пополнений в убытке]}. Пополнение в убытке — сделка по
-    открытой позиции, когда она в убытке (по цене этой сделки от его средней),
-    а его капитал больше капитала при её открытии на TRADER_DEPOSIT_PCT % и
-    больше. Длительность — от
+    минусов $, позиций с пополнением в убытке, наибольшее число доливов в
+    убыток в одной позиции]}. Пополнение в убытке — сделка по открытой
+    позиции, когда она в убытке (по цене этой сделки от его средней), а его
+    капитал больше капитала при её открытии на TRADER_DEPOSIT_PCT % и больше
+    (позиция считается один раз). Долив в убыток — увеличение позиции по
+    цене хуже его средней; сделки ближе LOSS_ADD_GAP_MS к прошлому доливу —
+    тот же долив. Длительность — от
     сделки, открывшей позицию (было 0), до сделки, после которой 0 или
     разворот; открытая к until — до until; была уже в начале окна since
     (первая сделка по бумаге — с ненулевой позиции до неё) — держится как
@@ -139,19 +149,21 @@ def trader_results(rows: Iterable[Any], until: int, since: int | None = None) ->
     opened: int | None = None
     fresh = False   # первая сделка кошелька по бумаге в окне
     avg, acct0 = 0.0, 0.0   # его средняя цена позиции и капитал при её открытии (0 — неизвестны)
+    dep, adds, last_add = False, 0, -LOSS_ADD_GAP_MS   # в этой позиции: пополнял ли, доливов в убыток, время последнего
 
     def hold(r: list[float], till: int) -> None:
         if opened is not None and pos:
             r[3] = max(r[3], till - opened)
 
     for wallet, coin, ts, code, flat, nanos, start, sz, side, *more in rows:
-        r = out.setdefault(str(wallet), [0, 0, 0.0, 0, int(ts), 0, 0, 0.0, 0.0, 0])
+        r = out.setdefault(str(wallet), [0, 0, 0.0, 0, int(ts), 0, 0, 0.0, 0.0, 0, 0])
         r[4] = min(r[4], int(ts))
         px, acct = (_num(more[0]), _num(more[1]) / NANOS) if len(more) >= 2 else (0.0, 0.0)
         if (str(wallet), str(coin)) != key:
             if key is not None:
                 hold(out[key[0]], until)
             key, pos, opened, fresh, avg, acct0 = (str(wallet), str(coin)), None, None, True, 0.0, 0.0
+            dep, adds, last_add = False, 0, -LOSS_ADD_GAP_MS
         pnl = int(nanos or 0)
         if pnl != 0 or flat == 1 or int(code or 0) >= CLOSE_LONG:
             r[0] += 1
@@ -164,17 +176,23 @@ def trader_results(rows: Iterable[Any], until: int, since: int | None = None) ->
         was = int(start) if start is not None else pos if pos is not None else 0 if code in (OPEN_LONG, OPEN_SHORT) else None
         after = position_after(was, sz, side)
         if was is None or after is None:
-            pos, opened, fresh, avg, acct0 = None, None, False, 0.0, 0.0
+            pos, opened, fresh, avg, acct0, dep, adds, last_add = None, None, False, 0.0, 0.0, False, 0, -LOSS_ADD_GAP_MS
             continue
-        if was != 0 and avg > 0 and acct0 > 0 and px > 0 and was * (px - avg) < 0 \
-                and acct * 100 >= acct0 * (100 + TRADER_DEPOSIT_PCT):
-            r[9] += 1   # позиция в убытке, а капитал вырос — пополнял
+        losing = was != 0 and avg > 0 and px > 0 and was * (px - avg) < 0
+        if losing and not dep and acct0 > 0 and acct * 100 >= acct0 * (100 + TRADER_DEPOSIT_PCT):
+            dep = True
+            r[9] += 1   # позиция в убытке, а капитал вырос — пополнял (позиция — один раз)
         if after != 0 and (was == 0 or (was > 0) != (after > 0)):
-            avg, acct0 = px, acct                         # новая позиция: его цена и капитал
+            avg, acct0, dep, adds, last_add = px, acct, False, 0, -LOSS_ADD_GAP_MS   # новая позиция: его цена и капитал
         elif abs(after) > abs(was) and avg > 0 and px > 0:
+            if losing and int(ts) - last_add >= LOSS_ADD_GAP_MS:
+                adds += 1
+                r[10] = max(r[10], adds)                  # долил в убыток
+            if losing:
+                last_add = int(ts)
             avg = (abs(was) * avg + (abs(after) - abs(was)) * px) / abs(after)   # долил — средняя
         elif after == 0:
-            avg, acct0 = 0.0, 0.0
+            avg, acct0, dep, adds, last_add = 0.0, 0.0, False, 0, -LOSS_ADD_GAP_MS
         if fresh and start is not None and int(start) != 0:
             opened = since   # позиция была до окна — держится как минимум с его начала
         fresh = False
@@ -199,8 +217,9 @@ def trader_rules(start: int) -> list[tuple[str, bool, Callable[[list[float]], bo
     TRADER_WINRATE (точно, без округления), позиции не дольше
     TRADER_MAX_HOLD_MS; не «залётный»: первая сделка не позже
     TRADER_MIN_AGE_DAYS до start, закрытия — в TRADER_MIN_DAYS разных днях,
-    ни одной ликвидации, плюсов не меньше TRADER_MIN_PF × минусов, не
-    пополнял счёт, пока позиция в убытке (TRADER_DEPOSIT_PCT)."""
+    ни одной ликвидации, плюсов не меньше TRADER_MIN_PF × минусов, пополнял
+    счёт, пока позиция в убытке, не больше TRADER_MAX_DEPOSITS раз, доливал
+    в убыток не больше TRADER_MAX_LOSS_ADDS раз в одной позиции."""
     return [(f"{TRADER_MIN_TRADES}–{TRADER_MAX_TRADES} закрытий", False, lambda r: TRADER_MIN_TRADES <= r[0] <= TRADER_MAX_TRADES),
             (f"винрейт от {TRADER_WINRATE} %", False, lambda r: 100 * r[1] >= TRADER_WINRATE * r[0]),
             (f"позиции не дольше {TRADER_MAX_HOLD_MS // DAY_MS} дней", False, lambda r: r[3] <= TRADER_MAX_HOLD_MS),
@@ -208,7 +227,8 @@ def trader_rules(start: int) -> list[tuple[str, bool, Callable[[list[float]], bo
             (f"закрытия в {TRADER_MIN_DAYS} разных днях", True, lambda r: r[5] >= TRADER_MIN_DAYS),
             ("без ликвидаций", True, lambda r: r[6] == 0),
             (f"плюсов не меньше {TRADER_MIN_PF:g} × минусов", True, lambda r: r[7] >= TRADER_MIN_PF * r[8]),
-            ("не пополняет счёт в убытке", True, lambda r: r[9] == 0)]
+            (f"пополнял счёт в убытке не больше {TRADER_MAX_DEPOSITS} раз", True, lambda r: r[9] <= TRADER_MAX_DEPOSITS),
+            (f"доливов в убыток не больше {TRADER_MAX_LOSS_ADDS} в позиции", True, lambda r: r[10] <= TRADER_MAX_LOSS_ADDS)]
 
 
 def pick_traders(res: dict[str, list[float]], start: int) -> dict[str, list[float]]:
