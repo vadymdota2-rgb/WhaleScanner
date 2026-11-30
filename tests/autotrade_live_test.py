@@ -2444,7 +2444,7 @@ class BacktestServiceTest(unittest.TestCase):
         b.tick(True)
         args = b.proc.args
         self.assertEqual((args[args.index("--since-days") + 1], args[args.index("--deposit") + 1]), ("30", "124.83"))
-        self.assertEqual(args[args.index("--live-dir") + 1], os.path.join(self.dir, "live"), "бумаги счёта и сверка")
+        self.assertEqual(args[args.index("--live-dir") + 1], os.path.join(self.dir, "live"), "комиссия счёта")
         self.assertNotIn("--variants", args, "вариантов нет — один расчёт по текущим правилам")
         for _ in range(100):
             b.tick(True)

@@ -76,7 +76,7 @@ class CoreTest(unittest.TestCase):
 
 class ScaleTest(unittest.TestCase):
     """База размером с настоящую: 300 000 сделок, 60 бумаг, 30 дней —
-    повтор отдельным процессом без сети (кеш свечей готов) укладывается в
+    повтор отдельным процессом без сети (кеш каталога и ставок OKX готов) укладывается в
     две минуты и в 400 МБ (предел памяти — код 3 — CoreTest)."""
 
     def test_big_db_fast_and_within_memory(self) -> None:
@@ -107,8 +107,7 @@ class ScaleTest(unittest.TestCase):
             pnl = 5.0 if wi < top else r.choice([5.0, -1.0])
             w = f"0x{wi:04x}"
             pairs.append((ts, w, c, 1 if side == "B" else 2, sz, side, px, 0.0, 0.0))
-            # Отобранные держат до суток: опрос по кругу (при W трейдерах — круг W
-            # минут) видит их позиции; остальные — до часа.
+            # Отобранные держат до суток, остальные — до часа.
             hold = min(r.randrange(1, 24 * 3_600_000) if wi < top else r.randrange(1, 3_600_000), now - 60_000 - ts)
             pairs.append((ts + hold, w, c, 3 if side == "B" else 4, sz, "A" if side == "B" else "B", px,
                           sz if side == "B" else -sz, pnl))
@@ -116,8 +115,8 @@ class ScaleTest(unittest.TestCase):
                  round(st * 1e9), 10, int(50_000e9))
                 for i, (ts, w, c, code, sz, side, px, st, pnl) in enumerate(sorted(pairs))]
         t.make_db(db, rows)
-        # Кеш свечей и каталога — заранее (как после прошлого прогона): процесс без сети.
-        mk = t.FakeMarket(lambda c, ts: 100_000.0 if c == "BTC" else 3000.0)
+        # Кеш каталога и ставок — заранее (как после прошлого прогона): процесс без сети.
+        mk = t.FakeMarket()
         rp.run(rp.parser().parse_args(["--db", db, "--out", out, "--cache", cache, "--pause", "0", "--max-mem-mb", "0",
                                        "--since-days", "1"]), fetch=mk, now_ms=now)
         cmd = [sys.executable, "-I", os.path.join(ROOT, "tools", "autotrade_replay.py"), "--db", db, "--out", out,
@@ -137,9 +136,8 @@ class ScaleTest(unittest.TestCase):
         with open(os.path.join(out, "summary.json"), encoding="utf-8") as f:
             s = json.load(f)
         self.assertEqual((len(s["halves"]), "variants" in s), (2, False), "один расчёт — по текущим правилам")
-        # Трейдеры отобраны, повтор копирует: на полной базе (600 отобранных — круг
-        # опроса 10 часов, свечи в кеше — за последние сутки) — несколько сделок,
-        # на уменьшенной (мутационный прогон, AUTOTRADE_SCALE_ROWS) — хотя бы одна.
+        # Трейдеры отобраны, повтор копирует все их новые позиции: на полной базе —
+        # несколько сделок, на уменьшенной (мутационный прогон, AUTOTRADE_SCALE_ROWS) — хотя бы одна.
         self.assertGreater(s["full"]["trades"], 3 if n >= 100_000 else 0, "трейдеры отобраны, повтор копирует")
 
 if __name__ == "__main__":

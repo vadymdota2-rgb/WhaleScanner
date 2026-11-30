@@ -1,35 +1,30 @@
 #!/usr/bin/env python3
 # © 2026 Wallet Tracker. Все права защищены — см. LICENSE.
-"""Бэктест: сделки отобранных трейдеров, наложенные на бота (правило
-владельца 29.11.2026: «просто наложить их сделки на моего бота, как будто мы
-зашли с каждым в каждую сделку, с логикой кросс-маржи, изолированной,
-доливов, фиксаций») по истории сделок из базы бота (только чтение).
+"""Бэктест: сделки отобранных трейдеров из базы бота, наложенные на нашу
+модель (правило владельца 30.11.2026: «просто возьми сделки с базы и наложи
+на нашу модель, как будто мы всегда зашли, всегда тейкались и выходили») —
+только чтение базы.
 
 - трейдеры — те же, что у живого бота сегодня (core.pick_traders по их
   сделкам за 30 дней до начала текущих суток, UTC); за период — все их сделки;
-- каждая новая позиция отобранного трейдера (с нуля или разворот) — наша, по
-  его цене в момент его сделки; бумаги — бессрочные основной площадки и xyz
-  (их видит опрос живого бота, lv.scanned), есть на OKX (как у счёта живого
-  бота, --live-dir) и цена OKX сходится с его (±10 %);
+- каждая новая позиция отобранного трейдера (с нуля или разворот) — наша,
+  всегда, по его цене в момент его сделки; бумаги — бессрочные основной
+  площадки и xyz (их видит опрос живого бота, lv.scanned);
 - у каждого трейдера — своё стойло (треть капитала по закрытым сделкам, когда
-  он открыл первую позицию; правило владельца 30.11.2026: «одно стойло на
-  трейдера»): все его позиции — в нём, в тех же пропорциях к его капиталу:
-  кросс — его капитал — наше стойло, изолированная — его доля капитала и
-  плечо (core.copy_size; режима его маржи в базе нет —
-  --margin, по умолчанию кросс, как у Hyperliquid); плечо не выше 10×;
-- его доливы и частичные закрытия — по его ценам в моменты его сделок, в его
-  пропорции (доливы — пока маржа позиции меньше 95 % её стойла); закрыл
-  всё, развернул или закрыл 90 % — закрываем всё по его цене; его выход не
-  попал в базу (следующая его сделка — уже с нуля) — выходим на ней по цене
-  OKX;
-- наша ликвидация — стойло как отдельный счёт, по ценам Hyperliquid (сделки
-  всех кошельков базы, check_slot): кросс — стойло плюс итог позиций
-  трейдера против поддерживающей маржи 0,5 % (кончилось — закрыты все его
-  кросс-позиции; другие стойла не трогает; убыток — не больше стойла),
-  изолированная — маржа позиции;
-- затраты: комиссии OKX (вход и выход — тейкер, подстройки — мейкер; как у
-  счёта живого бота, если известны) и фандинг по истории ставок OKX; провал
-  внутри сделки — по минутным свечам OKX.
+  он открыл первую позицию; «одно стойло на трейдера»): все его позиции — в
+  нём, в тех же пропорциях к его капиталу: кросс — его капитал — наше стойло,
+  изолированная — его доля капитала и плечо (core.copy_size; режима его маржи
+  в базе нет — --margin, по умолчанию кросс); плечо не выше 10×;
+- его доливы и частичные закрытия — сразу, по его цене, точно в его пропорции
+  (доливы — пока маржа позиции меньше 95 % её стойла); закрыл всё,
+  развернул или закрыл 90 % — закрываем всё по его цене (его ликвидация —
+  «трейдер ликвидирован»); его выход не попал в базу (следующая его сделка —
+  уже с нуля) — выходим на ней по её цене; своей ликвидации и стопов нет —
+  выходим только с ним;
+- каждая наша сделка — тейкер (комиссия OKX как у счёта живого бота, если
+  известна); фандинг — по истории ставок OKX (бумаги нет на OKX — без
+  фандинга); провал внутри сделки и цена на конец данных — по ценам
+  Hyperliquid из сделок всех кошельков базы.
 
 Ход — в progress.json. Итог — summary.json и report.txt.
 
@@ -48,20 +43,15 @@ import tempfile
 import threading
 import time
 from collections import defaultdict
-from collections.abc import Callable, Iterator, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from decimal import ROUND_DOWN, Decimal
 from typing import Any
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import autotrade_core as core
 import autotrade_live as lv
 
-BAR_MS = 60_000                   # минутные свечи OKX: худший ход внутри сделки, проверка цены, конец данных
-BAR = "1m"
-MMR = 0.005                       # поддерживающая маржа OKX (оценка; у крупных позиций выше): ликвидация — check_slot
 Fetch = Callable[[dict[str, Any]], object]
 
 
@@ -69,17 +59,9 @@ def okx_fetch(body: dict[str, Any]) -> object:
     return core.okx_public(str(body["okx"]), body.get("params") or {})
 
 
-def candle_ok(r: object) -> bool:
-    """Свеча [время, open, high, low, close] (в кеше прежних версий — и
-    оборот: он не нужен, но не мешает)."""
-    return isinstance(r, list) and len(r) in (5, 6) and all(
-        isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in r) \
-        and min(r[1:5]) > 0
-
-
 class Limiter:
-    """Запросов к OKX — не чаще одного в interval секунд на все потоки
-    (публичные свечи OKX: 20 запросов за 2 с с адреса)."""
+    """Запросов к OKX — не чаще одного в interval секунд (публичное API OKX:
+    20 запросов за 2 с с адреса)."""
 
     def __init__(self, interval: float) -> None:
         self.interval = interval
@@ -95,140 +77,8 @@ class Limiter:
             time.sleep(at - now)
 
 
-class Prices:
-    """Минутные свечи OKX по блокам из 100 (один запрос на блок) — кеш на
-    диске по бумагам; без сети (--offline) — только кеш. В кеш навсегда —
-    только ответ OKX за уже закончившийся блок: сбой сети или незаконченный
-    блок — лишь на этот прогон (иначе пустой блок от сбоя остался бы навсегда).
-
-    С пулом (pool) — блок запрашивается вместе с двумя следующими (повтор
-    идёт вперёд) параллельно; частота
-    — общий Limiter; сбой — до 3 попыток."""
-
-    def __init__(self, cache: str, fetch: Fetch, pause: float, offline: bool, now_ms: int,
-                 pool: ThreadPoolExecutor | None = None, limiter: Limiter | None = None) -> None:
-        self.cache, self.fetch, self.offline, self.now_ms = cache, fetch, offline, now_ms
-        self.pool, self.limiter = pool, limiter or Limiter(pause)
-        self.pending: dict[tuple[str, int], Future[list[Any] | None]] = {}
-        self.block_ms = 100 * BAR_MS   # свечи OKX, 100 на запрос
-        self.blocks: dict[str, dict[int, list[list[float]]]] = {}
-        self.fresh: dict[tuple[str, int], list[list[float]]] = {}
-        self.dirty: set[str] = set()
-        self.index: dict[tuple[str, int], dict[int, list[float]]] = {}   # свеча по времени начала — без перебора блока
-        self.requests = 0
-        self.errors = 0
-        os.makedirs(cache, exist_ok=True)
-
-    def _file(self, inst: str) -> str:
-        return os.path.join(self.cache, f"replay_{core.safe_name(inst)}_{BAR}.json")
-
-    def _load(self, inst: str) -> dict[int, list[list[float]]]:
-        if inst not in self.blocks:
-            got: dict[int, list[list[float]]] = {}
-            try:
-                with open(self._file(inst), encoding="utf-8") as f:
-                    raw = json.load(f)
-                if isinstance(raw, dict):
-                    for k, v in raw.items():
-                        if isinstance(v, list) and str(k).isdigit():
-                            got[int(k)] = [c for c in v if candle_ok(c)]  # испорченный кеш — без мусора
-            except (OSError, ValueError):
-                pass
-            self.blocks[inst] = got
-        return self.blocks[inst]
-
-    def save(self) -> None:
-        for inst in self.dirty:
-            p = self._file(inst)
-            with open(p + ".tmp", "w", encoding="utf-8") as f:
-                json.dump({str(k): v for k, v in self.blocks[inst].items()}, f)
-            os.replace(p + ".tmp", p)
-        self.dirty.clear()
-
-    def block(self, inst: str, b: int) -> list[list[float]]:
-        """Свечи блока b: [[время, open, high, low, close], …] по времени."""
-        have = self._load(inst)
-        end = (b + 1) * self.block_ms
-        if b in have:
-            return have[b]
-        if (inst, b) in self.fresh:
-            return self.fresh[(inst, b)]
-        if self.offline:
-            return []
-        fut = self.pending.pop((inst, b), None)
-        if fut is None:
-            self.requests += 1
-            rows = self._get(inst, b)
-        else:
-            rows = fut.result()
-        self._prefetch(inst, b)
-        if not isinstance(rows, list):
-            self.errors += 1
-        out: list[list[float]] = []
-        for r in rows if isinstance(rows, list) else []:
-            try:
-                c = [int(r[0]), float(r[1]), float(r[2]), float(r[3]), float(r[4])]
-            except (IndexError, TypeError, ValueError):
-                continue
-            if b * self.block_ms <= c[0] < end and candle_ok(c):
-                out.append(c)
-        out.sort()
-        if isinstance(rows, list) and end <= self.now_ms:
-            have[b] = out
-            self.dirty.add(inst)
-        else:
-            self.fresh[(inst, b)] = out
-        return out
-
-    def _get(self, inst: str, b: int) -> list[Any] | None:
-        """Запрос блока к OKX (и из потока пула): сбой или не список — ещё
-        попытка (до 3, пауза 1 и 2 с); не вышло — None."""
-        for attempt in range(3):
-            if attempt:
-                time.sleep(attempt)
-            self.limiter.wait()
-            try:
-                rows = self.fetch({"okx": "/api/v5/market/history-candles",
-                                   "params": {"instId": inst, "bar": BAR, "after": (b + 1) * self.block_ms,
-                                              "limit": 100}})
-            except Exception:  # noqa: BLE001 — сеть: сбой — ещё попытка, потом блок без свечей
-                rows = None
-            if isinstance(rows, list):
-                return rows
-        return None
-
-    def _prefetch(self, inst: str, b: int) -> None:
-        """Соседние блоки — заранее, параллельно (только с пулом)."""
-        if self.pool is None:
-            return
-        have = self.blocks.get(inst, {})
-        for nb in (b + 1, b + 2):
-            if nb * self.block_ms >= self.now_ms or nb in have or (inst, nb) in self.fresh \
-                    or (inst, nb) in self.pending:
-                continue
-            self.requests += 1
-            self.pending[(inst, nb)] = self.pool.submit(self._get, inst, nb)
-
-    def candle(self, inst: str, t: int) -> list[float] | None:
-        """Свеча, в которую попадает момент t."""
-        b = t // self.block_ms
-        idx = self.index.get((inst, b))
-        if idx is None:
-            idx = self.index[(inst, b)] = {int(c[0]): c for c in self.block(inst, b)}
-        return idx.get(t // BAR_MS * BAR_MS)
-
-    def candles(self, inst: str, start: int, end: int) -> Iterator[list[float]]:
-        """Свечи с момента start до end — по блокам, по мере надобности."""
-        b = start // self.block_ms
-        while b * self.block_ms < end:
-            for c in self.block(inst, b):
-                if c[0] + BAR_MS > start and c[0] < end:
-                    yield c
-            b += 1
-
-
 def instruments(fetch: Fetch, offline: bool, cache: str) -> dict[str, dict[str, Any]]:
-    """Каталог USDT-SWAP OKX (публичный): контракт, шаг, минимум, шаг цены."""
+    """Каталог USDT-SWAP OKX (публичный): у каких бумаг есть фандинг OKX."""
     os.makedirs(cache, exist_ok=True)
     path = os.path.join(cache, "replay_instruments.json")
     got: object = None
@@ -328,37 +178,6 @@ def funding_row(r: object) -> tuple[int, float] | None:
     return (t, x) if t > 0 and math.isfinite(x) and abs(x) < 0.1 else None
 
 
-def account(live_dir: str) -> tuple[dict[str, dict[str, Any]] | None, set[str], str]:
-    """Бумаги счёта живого бота (live/catalog.json — пишет служба): на
-    европейском OKX торгуются только его бессрочные XPERP — {бумага:
-    параметры контракта}; на глобальном или без каталога — все USDT-SWAP
-    (None). Исключённые OKX для этого счёта бумаги (live/state.json,
-    blocked с permanent) — множество. И имя площадки для отчёта."""
-    if not live_dir:
-        return None, set(), "all"
-    venue: dict[str, dict[str, Any]] | None = None
-    name = "all"
-    try:
-        with open(os.path.join(live_dir, "catalog.json"), encoding="utf-8") as f:
-            cat = json.load(f)
-        xp = cat.get("xperp") if isinstance(cat, dict) else None
-        if isinstance(xp, dict):
-            got = {b: v for b, v in xp.items() if isinstance(b, str) and isinstance(v, dict) and isinstance(v.get("instId"), str)}
-            venue, name = (got, "eea") if got else (None, "global")
-    except (OSError, ValueError):
-        pass
-    blocked: set[str] = set()
-    try:
-        with open(os.path.join(live_dir, "state.json"), encoding="utf-8") as f:
-            st = json.load(f)
-        bl = st.get("blocked") if isinstance(st, dict) else None
-        blocked = {k for k, v in bl.items() if isinstance(v, dict) and v.get("permanent") is True} \
-            if isinstance(bl, dict) else set()
-    except (OSError, ValueError):
-        pass
-    return venue, blocked, name
-
-
 def account_fee(live_dir: str) -> tuple[float, float] | None:
     """Комиссии счёта OKX живого бота (live/state.json, fee_rate: тейкер,
     мейкер, % от объёма; плюс — платим); нет или мусор — None."""
@@ -373,23 +192,17 @@ def account_fee(live_dir: str) -> tuple[float, float] | None:
     return None
 
 
-def coin_per_contract(ins: dict[str, Any], px: float) -> float:
-    """Монет в одном контракте: размер в монете — как есть, в долларах — по цене."""
-    ct = lv.num(ins.get("ctVal")) * lv.num(ins.get("ctMult"), 1.0)
-    return ct / px if str(ins.get("ctValCcy", "")).upper() in ("USD", "USDC", "USDT") and px > 0 else ct
-
-
 @dataclass
 class Trade:
     coin: str
     side: int
     entry_t: int
     exit_t: int
-    entry_px: float     # цена входа — его (в единицах OKX)
-    exit_px: float      # цена выхода — его; открытая — цена на конец данных
+    entry_px: float     # цена входа — его (Hyperliquid)
+    exit_px: float      # цена выхода — его; открытая — последняя цена Hyperliquid на конец данных
     notional: float     # $ — самая большая позиция за сделку
     pnl: float          # $ с комиссиями и фандингом
-    why: str            # трейдер вышел / трейдер ликвидирован / ликвидация (наша) / открыта
+    why: str            # трейдер вышел / трейдер ликвидирован / открыта
     mae: float          # худший ход против нас внутри сделки, $
     wallet: str         # трейдер
     fees: float         # $ комиссий входа, подстроек и выхода (уже в pnl)
@@ -402,30 +215,29 @@ class Trade:
 
 
 class Replay:
-    """Сделки отобранных трейдеров (как у бота сегодня), наложенные на бота
-    (правило владельца 29.11.2026): каждая его новая позиция за период —
-    наша, по его цене в момент его сделки; доливы, частичные закрытия и
-    выход — по его ценам в моменты его сделок; у каждого трейдера — своё
-    стойло (треть капитала), все его позиции — в нём, как отдельный счёт
-    (ликвидация — по ценам Hyperliquid, check_slot); минус комиссии OKX и
-    фандинг."""
+    """Сделки отобранных трейдеров (как у бота сегодня) из базы, наложенные на
+    нашу модель: каждая его новая позиция за период — наша, по его цене в
+    момент его сделки; доливы, частичные закрытия и выход — по его ценам в
+    моменты его сделок, каждая — тейкером; у каждого трейдера — своё стойло
+    (треть капитала), все его позиции — в нём; выходим только с ним; минус
+    комиссии OKX и фандинг."""
 
-    def __init__(self, a: argparse.Namespace, prices: Prices, instr: dict[str, dict[str, Any]],
-                 progress: Callable[[dict[str, Any]], None], funding: Funding | None = None,
-                 venue: dict[str, dict[str, Any]] | None = None, blocked: set[str] | None = None) -> None:
-        self.a, self.px, self.instr, self.progress = a, prices, instr, progress
+    def __init__(self, a: argparse.Namespace, progress: Callable[[dict[str, Any]], None],
+                 funding: Funding | None = None, instr: dict[str, dict[str, Any]] | None = None) -> None:
+        self.a, self.progress = a, progress
         self.funding = funding                       # ставки фандинга OKX
-        self.venue, self.blocked = venue, blocked or set()   # бумаги счёта живого бота (account)
-        self.venue_name = "all"
+        self.instr = instr or {}                     # бессрочные OKX (USDT-SWAP) — у каких есть фандинг
         self.sig = lv.Signals(a.db, keep=True)   # одно соединение с базой на проход
         self.equity = float(a.deposit)           # капитал по закрытым сделкам
         self.trades: list[Trade] = []
         self.opens: dict[tuple[str, str], dict[str, Any]] = {}   # (трейдер, бумага) → наша копия
+        self.by_coin: defaultdict[str, set[str]] = defaultdict(set)   # бумага → трейдеры с нашей копией
+        self.slots: dict[str, dict[str, Any]] = {}   # трейдер → его стойло: cap $, coins — бумаги копий
+        self.hl: dict[str, float] = {}               # бумага → последняя цена Hyperliquid (сделки базы)
         self.skips: defaultdict[str, int] = defaultdict(int)
         self.leaders: dict[str, list[float]] = {}   # трейдеры — как у живого бота сегодня (pick)
         self.leaders_at = 0                          # начало суток отбора
-        self.slots: dict[str, dict[str, Any]] = {}   # трейдер → его стойло: cap, cash (cap + закрытые), coins
-        self.hl: dict[str, float] = {}               # бумага → последняя цена Hyperliquid (сделки базы)
+        self.now = 0                                 # конец данных
 
     def pick(self, now: int) -> None:
         """Трейдеры — как у живого бота на сутки момента now: по их сделкам за
@@ -436,222 +248,158 @@ class Replay:
 
     def run(self, since: int, until: int) -> None:
         """Трейдеры — как у бота на сутки until (pick); сделки базы по времени:
-        у нашей копии его бумаги — его сделка (copy_event); новая позиция
-        отобранного трейдера (с нуля или разворот) — наша копия по его цене
-        (copy_open). Бумаги — бессрочные основной площадки и xyz (их видит
-        опрос бота, lv.scanned)."""
+        каждая — цена Hyperliquid своей бумаги (наши копии этой бумаги —
+        copy_mark); у нашей копии его бумаги — его сделка (copy_event); новая
+        позиция отобранного трейдера (с нуля или разворот) — наша копия по его
+        цене (copy_open). Бумаги — бессрочные основной площадки и xyz (их
+        видит опрос бота, lv.scanned)."""
         self.pick(until)
+        self.now = until
         con = core.open_ro(self.a.db)
         try:
             total = con.execute("SELECT COUNT(*) FROM hl_fills WHERE ts >= ? AND ts <= ?", (since, until)).fetchone()[0]
             rows = con.execute(
                 "SELECT wallet, coin, dir_code, ts, start_pos_nanos, sz, side, px, leverage, account_value_nanos "
                 "FROM hl_fills WHERE ts >= ? AND ts <= ? ORDER BY ts, tid", (since, until))
-            done, last_note, last_save = 0, 0.0, time.time()
+            done, last_note = 0, 0.0
             while batch := rows.fetchmany(5000):
                 for wallet, coin, code, ts, start, sz, side, px, lev, acct in batch:
                     done += 1
-                    if not lv.scanned(str(coin)) or not lv.num(px) > 0:
+                    name, price, t = str(coin), lv.num(px), int(ts)
+                    if not lv.scanned(name) or not price > 0:
                         continue   # спот и HIP-3 не из опроса бот не видит
-                    self.hl[str(coin)] = lv.num(px)   # цена Hyperliquid — по сделке любого кошелька
+                    self.hl[name] = price   # цена Hyperliquid — по сделке любого кошелька
+                    for w in self.by_coin.get(name, ()):
+                        self.copy_mark(self.opens[(w, name)], t)
                     was = start if start is not None else 0 if code in (core.OPEN_LONG, core.OPEN_SHORT) else None
                     after = core.position_after(was, sz, side)
-                    key = (str(wallet), str(coin))
+                    if after is None or was is None:
+                        continue
+                    key = (str(wallet), name)
                     cur = self.opens.get(key)
-                    if cur is not None and after is not None and was is not None:
-                        self.copy_event(cur, after, lv.num(px), int(ts), int(was), int(code or 0))
-                    if after and was is not None and (was == 0 or (was > 0) != (after > 0)) and key not in self.opens:
-                        self.copy_open(key, after, lv.num(px), int(ts), lv.num(lev), int(lv.num(acct)))
-                    for w in [w for w, slot in self.slots.items() if str(coin) in slot["coins"]]:
-                        self.check_slot(w, int(ts))
+                    if cur is not None:
+                        self.copy_event(cur, after, price, t, int(was), int(code or 0))
+                    if after != 0 and (was == 0 or (was > 0) != (after > 0)) and key not in self.opens:
+                        self.copy_open(key, after, price, t, lv.num(lev), int(lv.num(acct)))
                 if time.time() - last_note > 2:
                     last_note = time.time()
                     self.progress({"stage": "повтор", "done": done, "total": total, "trades": len(self.trades),
                                    "requests": self.requests()})
-                if time.time() - last_save > 60:   # кеш свечей — на диск раз в минуту (не каждые 2 с)
-                    last_save = time.time()
-                    self.px.save()
         finally:
             con.close()
             self.sig.close()
         for cur in list(self.opens.values()):
-            self.copy_close(cur, self.px.now_ms, None, "открыта")
-        self.px.save()
+            self.copy_close(cur, until, None, "открыта")
         self.progress({"stage": "готово", "done": total, "total": total, "trades": len(self.trades),
                        "requests": self.requests()})
 
     def copy_open(self, key: tuple[str, str], after: int, px: float, ts: int, lev: float, acct: int) -> None:
-        """Его новая позиция → наша копия по его цене px в момент ts. Не
-        отобран — не наш трейдер (не считаем); бумаги нет на OKX (или исключена), нет цены OKX, цена OKX
-        дальше lv.MATCH_TOL от его (другой актив) или объём меньше минимума —
-        пропуск. Размер — core.copy_size от его стойла (одно на трейдера:
-        треть капитала по закрытым сделкам, когда он открыл первую позицию;
-        пока у него есть открытые — то же): кросс — его капитал — наше стойло;
-        изолированная — его доля и плечо (режима его маржи в базе нет —
-        --margin); его капитала нет — 5 % стойла × 10×, изолированная.
-        Комиссия входа — тейкера."""
+        """Его новая позиция → наша копия, всегда: по его цене px в момент ts,
+        тейкером. Не отобран — не наш трейдер (не считаем). Размер —
+        core.copy_size от его стойла (одно на трейдера: треть капитала по
+        закрытым сделкам, когда он открыл первую позицию; пока у него есть
+        наши копии — то же): кросс — его капитал — наше стойло; изолированная
+        — его доля и плечо (режима его маржи в базе нет — --margin); его
+        капитала нет — 5 % стойла × 10×, изолированная. Объём — точно, без
+        шага лота."""
         wallet, coin = key
         if wallet not in self.leaders:
             return
-        base, scale = core.okx_candidate(coin)
-        inst = f"{base}-USDT-SWAP"   # цены — по USDT-SWAP; на европейском счёте контракт — его XPERP (venue)
-        ins = self.venue.get(base) if self.venue is not None else self.instr.get(inst)
-        if not ins or inst in self.blocked or ins.get("instId") in self.blocked:
-            self.skips["no_inst" if not ins else "blocked"] += 1
-            return
-        c = self.px.candle(inst, ts)
-        if c is None:
-            self.skips["no_price"] += 1
-            return
-        if abs(c[1] * scale / px - 1) > lv.MATCH_TOL:
-            self.skips["other_asset"] += 1
-            return
-        side, entry = (1 if after > 0 else -1), px / scale
-        slot = self.slots.get(wallet)   # его стойло — треть капитала, когда он открыл первую позицию
+        slot = self.slots.get(wallet)
         cap = self.equity / lv.MAX_OPEN if slot is None else slot["cap"]
         cross = self.a.margin == "cross"
         margin, our_lev = core.copy_size(cap, abs(after) / core.NANOS * px, lev, acct / core.NANOS, cross=cross)
         if margin <= 0:
             margin, our_lev, cross = cap * lv.MARGIN_FRAC, lv.LEVERAGE, False
-        sz = lv.contract_size(ins, margin * our_lev, entry)
-        if sz <= 0:
-            self.skips["min_size"] += 1
+        if not margin > 0:
+            self.skips["no_equity"] += 1   # капитала не осталось
             return
         self.skips["entered"] += 1
-        coins = float(sz) * coin_per_contract(ins, entry)
-        self.opens[key] = {"wallet": wallet, "coin": coin, "inst": inst, "ins": ins, "side": side, "scale": scale,
-                           "his_prev": abs(after), "his_max": abs(after), "sz": sz, "coins": coins, "avg": entry,
-                           "entry_px": entry, "entry_t": ts, "last_t": ts, "fees": coins * entry * self.a.fee_taker / 100,
-                           "funding": 0.0, "realized": 0.0, "mae": 0.0, "notional": coins * entry,
-                           "lev": our_lev, "margin": coins * entry / our_lev, "slot_cap": cap,
-                           "td": "cross" if cross else "isolated"}
+        side, coins = (1 if after > 0 else -1), margin * our_lev / px
+        inst = f"{core.okx_candidate(coin)[0]}-USDT-SWAP"
+        self.opens[key] = {"wallet": wallet, "coin": coin, "inst": inst if inst in self.instr else "", "side": side,
+                           "his_prev": abs(after), "his_max": abs(after), "coins": coins, "avg": px, "entry_px": px,
+                           "entry_t": ts, "last_t": ts, "fees": coins * px * self.a.fee_taker / 100,
+                           "funding": 0.0, "realized": 0.0, "mae": 0.0, "notional": coins * px,
+                           "lev": our_lev, "margin": margin, "slot_cap": cap, "td": "cross" if cross else "isolated"}
+        self.by_coin[coin].add(wallet)
         if slot is None:
-            slot = self.slots[wallet] = {"cap": cap, "cash": cap, "coins": set()}
+            slot = self.slots[wallet] = {"cap": cap, "coins": set()}
         slot["coins"].add(coin)
 
     def copy_event(self, cur: dict[str, Any], after: int, px: float, ts: int, was: int, code: int) -> None:
-        """Его сделка по бумаге нашей копии, в момент ts по его цене px: закрыл
-        всё, развернул или закрыл core.COPY_CLOSE_PCT % — выходим всем по его
-        цене (его ликвидация — «трейдер ликвидирован»); долил — доливаем в
-        его пропорции, пока маржа позиции меньше core.COPY_ADD_MAX её стойла;
-        закрыл часть — та же доля нашего (подстройки — лимитом мейкера:
-        комиссия мейкера). Он уже был без позиции или в другую сторону до
-        этой сделки — его выход в базу не попал: выходим сейчас по цене
-        OKX."""
-        side, price = cur["side"], px / cur["scale"]
+        """Его сделка по бумаге нашей копии, в момент ts по его цене px
+        (тейкером): закрыл всё, развернул или закрыл core.COPY_CLOSE_PCT % —
+        выходим всем (его ликвидация — «трейдер ликвидирован»); долил —
+        доливаем точно в его пропорции, пока маржа позиции меньше
+        core.COPY_ADD_MAX её стойла; закрыл часть — та же доля нашего. Он уже
+        был без позиции или в другую сторону до этой сделки — его выход в
+        базу не попал: выходим сейчас по этой цене."""
+        side = cur["side"]
         if was == 0 or (was > 0) != (side > 0):
-            c = self.px.candle(cur["inst"], ts)
-            self.copy_close(cur, ts, c[1] if c is not None else price, "трейдер вышел")
+            self.copy_close(cur, ts, px, "трейдер вышел")
             self.skips["missed_exit"] += 1
             return
         cur["his_max"] = max(cur["his_max"], abs(after))
         if after == 0 or (after > 0) != (side > 0) or core.copy_closed(after, cur["his_max"]):
-            self.copy_close(cur, ts, price, "трейдер ликвидирован" if code >= core.LIQ_LONG else "трейдер вышел")
+            self.copy_close(cur, ts, px, "трейдер ликвидирован" if code >= core.LIQ_LONG else "трейдер вышел")
             return
-        ins = cur["ins"]
-        lot = lv.dec(ins.get("lotSz")) or Decimal(1)
         his, prev = abs(after), cur["his_prev"]
-        target = (cur["sz"] * Decimal(his) / Decimal(prev) / lot).to_integral_value(rounding=ROUND_DOWN) * lot
+        cur["his_prev"] = his
+        target = cur["coins"] * his / prev
         if his > prev:   # долив — пока маржа позиции меньше core.COPY_ADD_MAX её стойла
             room = max(0.0, core.COPY_ADD_MAX * cur["slot_cap"] - cur["margin"])
-            target = min(target, cur["sz"] + lv.contract_size(ins, room * cur["lev"], price))
-        diff = target - cur["sz"]
-        min_sz = lv.dec(ins.get("minSz")) or lot
-        if abs(diff) < max(lot, min_sz) or abs(diff) < cur["sz"] * Decimal(repr(lv.COPY_MIN_STEP)):
+            target = min(target, cur["coins"] + room * cur["lev"] / px)
+        q = abs(target - cur["coins"])
+        if q <= 0:
             return
-        self.copy_mark(cur, ts)
-        cur["his_prev"] = his
-        q = float(abs(diff)) * coin_per_contract(ins, price)
-        cur["fees"] += q * price * self.a.fee_maker / 100
-        if diff > 0:
-            cur["avg"] = (cur["coins"] * cur["avg"] + q * price) / (cur["coins"] + q)
+        cur["fees"] += q * px * self.a.fee_taker / 100
+        if target > cur["coins"]:
+            cur["avg"] = (cur["coins"] * cur["avg"] + q * px) / (cur["coins"] + q)
             cur["coins"] += q
-            cur["margin"] += q * price / cur["lev"]
+            cur["margin"] += q * px / cur["lev"]
         else:
-            q = min(q, cur["coins"])
-            cur["realized"] += q * side * (price - cur["avg"])
-            cur["margin"] *= (cur["coins"] - q) / cur["coins"]
-            cur["coins"] -= q
-        cur["sz"] = target
+            cur["realized"] += q * side * (px - cur["avg"])
+            cur["margin"] *= target / cur["coins"]
+            cur["coins"] = target
         cur["notional"] = max(cur["notional"], cur["coins"] * cur["avg"])
 
-    def copy_mark(self, cur: dict[str, Any], until: int) -> float:
-        """Позиция с прошлой отметки до момента until: худший ход против нас
-        (по минутным свечам OKX) и фандинг по ставкам OKX в эти часы.
-        Возвращает цену закрытия последней свечи (нет свечей — среднюю)."""
-        side, inst, start, last = cur["side"], cur["inst"], cur["last_t"], float(cur["avg"])
-        for _t, _o, h, lo, cl, *_ in self.px.candles(inst, start, until):
-            cur["mae"] = max(cur["mae"], cur["coins"] * side * (cur["avg"] - (lo if side > 0 else h)))
-            last = cl
-        for ft, rate in self.funding.between(inst, start, until) if self.funding is not None else ():
-            c = self.px.candle(inst, ft)
-            cur["funding"] += side * rate * cur["coins"] * (c[1] if c is not None else last)
+    def copy_mark(self, cur: dict[str, Any], until: int) -> None:
+        """Позиция с прошлой отметки до момента until по последней цене
+        Hyperliquid её бумаги: худший ход против нас и фандинг по ставкам OKX
+        в эти часы (по этой цене)."""
+        px = self.hl[cur["coin"]]
+        cur["mae"] = max(cur["mae"], cur["coins"] * cur["side"] * (cur["avg"] - px))
+        if self.funding is not None and cur["inst"]:
+            for _ft, rate in self.funding.between(cur["inst"], cur["last_t"], until):
+                cur["funding"] += cur["side"] * rate * cur["coins"] * px
         cur["last_t"] = until
-        return last
-
-    def check_slot(self, wallet: str, t: int) -> None:
-        """Наша ликвидация в стойле трейдера wallet — как отдельный счёт, по
-        последним ценам Hyperliquid его бумаг (self.hl, сделки всех кошельков
-        базы; правило владельца 30.11.2026: «нас ликвидирует ровно тогда, когда
-        ликвидировало бы его»). Изолированная — её маржа (минус фандинг)
-        кончилась до поддерживающей MMR: закрыта по цене ликвидации. Кросс —
-        стойло (с закрытыми в нём сделками) плюс итог его открытых позиций
-        (частичные фиксации минус комиссии и фандинг) без маржи изолированных
-        плюс ход кросс-позиций; не больше MMR их номинала — закрыты все его
-        кросс-позиции по этим ценам. Другие стойла не трогает. Фандинг — к
-        моменту проверки."""
-        slot = self.slots[wallet]
-        mine = [self.opens[(wallet, coin)] for coin in sorted(slot["coins"])]
-        price: dict[str, float] = {}
-        for cur in mine:
-            if self.funding is not None and self.funding.between(cur["inst"], cur["last_t"], t):
-                self.copy_mark(cur, t)   # фандинг — до проверки
-            price[cur["coin"]] = self.hl[cur["coin"]] / cur["scale"]
-        for cur in mine:
-            side, coins = cur["side"], cur["coins"]
-            if cur["td"] == "isolated" and coins > 0:   # 0 — шаг лота съел всю копию
-                liq = (cur["avg"] - side * (cur["margin"] - cur["funding"]) / coins) / (1 - side * MMR)
-                if side * (price[cur["coin"]] - liq) <= 0:
-                    self.copy_close(cur, t, liq, "ликвидация")
-        mine = [o for o in mine if (wallet, o["coin"]) in self.opens]
-        cross = [o for o in mine if o["td"] == "cross"]
-        if not cross:
-            return
-        eq = slot["cash"] + sum(o["realized"] - o["fees"] - o["funding"] for o in mine) \
-            - sum(o["margin"] for o in mine if o["td"] == "isolated") \
-            + sum(o["coins"] * o["side"] * (price[o["coin"]] - o["avg"]) for o in cross)
-        if eq <= MMR * sum(o["coins"] * price[o["coin"]] for o in cross):
-            for o in cross:
-                self.copy_close(o, t, price[o["coin"]], "ликвидация")
 
     def copy_close(self, cur: dict[str, Any], t: int, px: float | None, why: str) -> None:
-        """Выход в момент t по цене px (его; комиссия тейкера) или, если
-        позиция осталась открытой к концу данных (px None), — по последнему
-        закрытию свечи (в итог капитала не идёт). Итог — и в стойло трейдера;
-        его последняя позиция закрыта — стойло свободно. Ликвидация — убыток не
-        больше того, что осталось в стойле (сверх — страховой фонд OKX)."""
-        side = cur["side"]
-        last = self.copy_mark(cur, t)
+        """Выход в момент t по цене px (его; тейкером) или, если позиция
+        осталась открытой к концу данных (px None), — по последней цене
+        Hyperliquid (в итог капитала не идёт). Его последняя копия закрыта —
+        стойло свободно."""
+        side, coin, wallet = cur["side"], cur["coin"], cur["wallet"]
+        self.copy_mark(cur, t)
         if px is None:
-            px = last
+            px = self.hl[coin]
         else:
             cur["fees"] += cur["coins"] * px * self.a.fee_taker / 100
         pnl = cur["realized"] + cur["coins"] * side * (px - cur["avg"]) - cur["fees"] - cur["funding"]
-        slot = self.slots[cur["wallet"]]
-        if why == "ликвидация":
-            pnl = max(pnl, -slot["cash"])
-        slot["cash"] += pnl
-        slot["coins"].discard(cur["coin"])
+        self.trades.append(Trade(coin, side, cur["entry_t"], t, cur["entry_px"], px,
+                                 cur["notional"], pnl, why, cur["mae"], wallet, cur["fees"], cur["funding"], cur["td"]))
+        self.opens.pop((wallet, coin), None)
+        self.by_coin[coin].discard(wallet)
+        slot = self.slots[wallet]
+        slot["coins"].discard(coin)
         if not slot["coins"]:
-            del self.slots[cur["wallet"]]
-        self.trades.append(Trade(cur["coin"], side, cur["entry_t"], t, cur["entry_px"], px, cur["notional"], pnl,
-                                 why, cur["mae"], cur["wallet"], cur["fees"], cur["funding"], cur["td"]))
-        self.opens.pop((cur["wallet"], cur["coin"]), None)
+            del self.slots[wallet]
         if why != "открыта":
             self.equity += pnl
 
     def requests(self) -> int:
-        return self.px.requests + (self.funding.requests if self.funding is not None else 0)
+        return self.funding.requests if self.funding is not None else 0
 
 
 # ── итоги ────────────────────────────────────────────────────────────────────
@@ -723,18 +471,16 @@ def summary(a: argparse.Namespace, rp: Replay, since: int, now: int) -> dict[str
         "period": {"from": since, "to": now},
         # У каждого трейдера — своё стойло (slot_pct % капитала), все его позиции — в нём: margin_mode — режим
         # маржи трейдеров (кросс — его капитал — стойло), плечо — не выше leverage; доливы — до max_margin_pct
-        # % стойла; комиссии OKX — вход и выход тейкера, подстройки — мейкера.
+        # % стойла; каждая наша сделка — тейкер (fee_taker_pct % за сторону).
         "sizing": {"deposit": a.deposit, "deposit_end": round(rp.equity, 2), "leverage": lv.LEVERAGE,
                    "max_margin_pct": core.COPY_ADD_MAX * 100, "margin_mode": a.margin,
                    "slot_pct": round(100 / lv.MAX_OPEN, 2),
-                   "fee_taker_pct": a.fee_taker, "fee_maker_pct": a.fee_maker},
+                   "fee_taker_pct": a.fee_taker},
         # Фандинг за все сделки, $: плюс — заплатили (уже в итогах).
         "funding": round(sum(t.funding for t in trades), 2),
-        # Бумаги: как у счёта живого бота (eea — только XPERP, global — все USDT-SWAP) или все (all).
-        "venue": {"name": rp.venue_name, "coins": len(rp.venue) if rp.venue is not None else len(rp.instr),
-                  "blocked": len(rp.blocked)},
+        # Сигналы — его новые позиции; запросы к OKX и сбои — только ставки фандинга.
         "data": {"signals": sum(rp.skips.values()), "requests": rp.requests(),
-                 "errors": rp.px.errors + (rp.funding.errors if rp.funding is not None else 0)},
+                 "errors": rp.funding.errors if rp.funding is not None else 0},
         "full": st_all, "first": stats(first), "last": st_last,
         # Итог первой и второй половины периода: плюс в обеих — не случайность
         # одного удачного отрезка (комиссии — full.fees, итог до них — net + fees).
@@ -755,29 +501,23 @@ def summary(a: argparse.Namespace, rp: Replay, since: int, now: int) -> dict[str
     }
 
 
-VENUES = {"eea": "как у счёта: европейский OKX, бессрочные XPERP", "global": "как у счёта: глобальный OKX, USDT-SWAP",
-          "all": "все USDT-SWAP OKX"}
-
-
 def parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description="Бэктест: копия всех сделок отобранных трейдеров по их ценам (только чтение базы)")
+    ap = argparse.ArgumentParser(description="Бэктест: сделки отобранных трейдеров из базы на нашей модели (только чтение базы)")
     ap.add_argument("--db", default=os.environ.get("WHALE_HL_DB_FILE", "hyperliquid.db"), help="база бота (только чтение)")
     ap.add_argument("--out", default="", help="каталог отчёта")
-    ap.add_argument("--cache", default=os.path.join(tempfile.gettempdir(), "whale-autotrade-cache"), help="кеш свечей")
+    ap.add_argument("--cache", default=os.path.join(tempfile.gettempdir(), "whale-autotrade-cache"), help="кеш каталога и ставок фандинга OKX")
     ap.add_argument("--offline", action="store_true", help="без сети: только кеш")
     ap.add_argument("--pause", type=float, default=0.15, help="пауза между запросами к OKX, с")
     ap.add_argument("--max-mem-mb", type=int, default=1200, help="предел памяти, МБ (0 — без предела)")
     ap.add_argument("--since-days", type=int, default=30, help="сколько последних дней повторить")
     ap.add_argument("--deposit", type=float, default=1000, help="капитал на начало, $")
-    ap.add_argument("--live-dir", default="", help="каталог живого бота: бумаги и комиссии его счёта OKX")
+    ap.add_argument("--live-dir", default="", help="каталог живого бота: комиссия его счёта OKX")
     ap.add_argument("--margin", choices=("cross", "isolated"), default="cross",
                     help="режим маржи трейдеров (в базе его нет): cross — по умолчанию у Hyperliquid, его капитал — "
                          "наше стойло; isolated — его доля капитала и плечо")
     ap.add_argument("--now", type=int, default=None, help="повтор на этот момент, мс UTC (нет — сейчас): воспроизводимый прогон")
     ap.add_argument("--fee-taker", type=float, default=None,
-                    help="комиссия тейкера OKX (вход и выход), %% (нет — как у счёта живого бота, иначе 0,05)")
-    ap.add_argument("--fee-maker", type=float, default=None,
-                    help="комиссия мейкера OKX (доливы и частичные закрытия лимитом), %% (нет — как у счёта, иначе 0,02)")
+                    help="комиссия тейкера OKX (каждая наша сделка), %% (нет — как у счёта живого бота, иначе 0,05)")
     return ap
 
 
@@ -801,24 +541,13 @@ def run(a: argparse.Namespace, fetch: Fetch | None = None, now_ms: int | None = 
 
     progress({"stage": "каталог OKX", "done": 0, "total": 0, "trades": 0, "requests": 0})
     f = fetch or okx_fetch
-    # Свечи — до 4 запросов сразу, общая частота — не чаще раза в --pause.
-    pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="okx")
-    limiter = Limiter(a.pause)
-    prices = Prices(a.cache, f, a.pause, a.offline, now, pool=pool, limiter=limiter)
     since = now - a.since_days * core.DAY_MS
-    instr = instruments(f, a.offline, a.cache)
-    venue, blocked, venue_name = account(a.live_dir)
     fee = account_fee(a.live_dir) if a.live_dir else None
     src = "задано" if a.fee_taker is not None else "как у счёта OKX" if fee else "оценка"
     a.fee_taker = a.fee_taker if a.fee_taker is not None else fee[0] if fee else 0.05
-    a.fee_maker = a.fee_maker if a.fee_maker is not None else fee[1] if fee else 0.02
-    rp = Replay(a, prices, instr, progress, funding=Funding(a.cache, f, limiter, a.offline, since),
-                venue=venue, blocked=blocked)
-    rp.venue_name = venue_name
-    try:
-        rp.run(since, now)
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
+    rp = Replay(a, progress, funding=Funding(a.cache, f, Limiter(a.pause), a.offline, since),
+                instr=instruments(f, a.offline, a.cache))
+    rp.run(since, now)
     s = summary(a, rp, since, now)
 
     def fmt(ms: float) -> str:
@@ -834,21 +563,21 @@ def run(a: argparse.Namespace, fetch: Fetch | None = None, now_ms: int | None = 
         f"трейдеры — как у бота сегодня, {len(rp.leaders)} (за 30 дней до суток: {core.TRADER_MIN_TRADES}–{core.TRADER_MAX_TRADES} закрытий, "
         f"винрейт {core.TRADER_WINRATE} %, позиции не дольше {core.TRADER_MAX_HOLD_MS // core.DAY_MS} дней, торгуют от "
         f"{core.TRADER_MIN_AGE_DAYS} дней в {core.TRADER_MIN_DAYS} разных днях, без ликвидаций, плюсы ≥ "
-        f"{core.TRADER_MIN_PF:g} × минусы); каждая его новая позиция — наша, по его цене в момент его сделки, "
+        f"{core.TRADER_MIN_PF:g} × минусы); каждая его новая позиция — наша, всегда, по его цене в момент его сделки, "
         f"у каждого трейдера — своё стойло (треть капитала), все его позиции — в нём; маржа — "
         f"{'кросс: его капитал — наше стойло' if a.margin == 'cross' else 'изолированная: его доля капитала от стойла'} "
         f"(плечо не выше {lv.LEVERAGE}×); доливы (пока маржа меньше {core.COPY_ADD_MAX * 100:g} % стойла) и "
         f"частичные закрытия — по его ценам, закрыл {core.COPY_CLOSE_PCT} % — закрываем всё по его цене; "
-        f"наша ликвидация — стойло как отдельный счёт, по ценам Hyperliquid (поддерживающая маржа {MMR * 100:g} %)",
-        f"Бумаги — {VENUES[venue_name]} ({s['venue']['coins']}, исключено OKX — {s['venue']['blocked']}); "
-        f"комиссии OKX {a.fee_taker} / {a.fee_maker} % ({src}); фандинг — {s['funding']:+.2f} $",
+        f"выходим только с ним",
+        f"Бумаги — все бессрочные Hyperliquid из опроса бота (основная площадка и xyz); каждая сделка — тейкер, "
+        f"комиссия OKX {a.fee_taker} % ({src}); фандинг OKX — {s['funding']:+.2f} $",
         "Весь период: " + line(s["full"]) + f"; комиссии {s['full']['fees']:.2f} $ "
         f"(до них {s['full']['net'] + s['full']['fees']:+.2f} $); половины периода: "
         f"{s['halves'][0]:+.2f} / {s['halves'][1]:+.2f} $",
         "Первые 3/4: " + line(s["first"]),
         "Последняя 1/4: " + line(s["last"]),
         "Сигналы: " + ", ".join(f"{k} — {v}" for k, v in s["skips"].items()),
-        f"Запросов к OKX: {rp.requests()}" + (f", сбоев: {s['data']['errors']}" if s["data"]["errors"] else ""),
+        f"Запросов к OKX (ставки фандинга): {rp.requests()}" + (f", сбоев: {s['data']['errors']}" if s["data"]["errors"] else ""),
         "",
         "Сделки:",
         *(f"  {fmt(t.entry_t)} {t.coin} {'лонг' if t.side > 0 else 'шорт'} {t.entry_px:.6g} → {t.exit_px:.6g} "
