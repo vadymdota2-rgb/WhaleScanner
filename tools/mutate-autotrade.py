@@ -26,6 +26,7 @@ ENV = {**os.environ, "AUTOTRADE_PROPS": "400", "AUTOTRADE_FUZZ": "400", "AUTOTRA
 EQUIV: set[str] = {"повтор: свеча — по началу"}
 
 MUTS = [
+    ('        return max(0.0, min(core.copy_add_max(op.get("td") == "cross") * cap - used, self.available()))', '        return max(0.0, min(core.copy_add_max(False) * cap - used, self.available()))', "кросс — доливы до половины стойла"),
     # Вход: ордер, граница, размер
     ("MATCH_TOL = 0.10", "MATCH_TOL = 0.02", "другой актив — расхождение цен больше 10 %"),
     # Правила владельца
@@ -244,7 +245,8 @@ RP_MUTS = [
     ('        if after == 0 or (after > 0) != (side > 0) or core.copy_closed(after, cur["his_max"]):', '        if after == 0 or core.copy_closed(after, cur["his_max"]):', 'повтор: разворот — выход'),
     ('        if after == 0 or (after > 0) != (side > 0) or core.copy_closed(after, cur["his_max"]):', '        if after == 0 or (after > 0) != (side > 0):', 'повтор: закрыл 90 % — закрываем всё'),
     ('"трейдер ликвидирован" if code >= core.LIQ_LONG else "трейдер вышел"', '"трейдер вышел"', 'повтор: его ликвидация — «трейдер ликвидирован»'),
-    ('            room = max(0.0, core.COPY_ADD_MAX * cur["slot_cap"] - cur["margin"])', '            room = max(0.0, cur["slot_cap"] * 10 - cur["margin"])', 'повтор: долив — до 95 % стойла'),
+    ('            room = max(0.0, core.copy_add_max(cur["td"] == "cross") * cur["slot_cap"] - cur["margin"])', '            room = max(0.0, cur["slot_cap"] * 10 - cur["margin"])', 'повтор: долив — до 95 % стойла'),
+    ('core.copy_add_max(cur["td"] == "cross") * cur["slot_cap"]', 'core.copy_add_max(False) * cur["slot_cap"]', 'повтор: кросс — доливы до половины стойла'),
     ('        cur["notional"] = max(cur["notional"], cur["coins"] * cur["avg"])', '        cur["notional"] = cur["notional"]', 'повтор: номинал — самая большая позиция'),
     ('        if why != "открыта":\n            self.equity += pnl', '        if True:\n            self.equity += pnl', 'повтор: открытая — не в капитал'),
     ('    if isinstance(fr, dict) and all(abs(lv.num(fr.get(k), 99.0)) < 1 for k in ("taker", "maker")):', '    if isinstance(fr, dict):', 'повтор: комиссии счёта — только числа меньше 1 %'),
@@ -324,7 +326,16 @@ CORE_MUTS = [
     ('    return int(start) + (n if side == "B" else -n)', '    return int(start) + (n if side == "A" else -n)', "позиция после сделки — по стороне"),
     ('    ours = min(COPY_MAX_LEV, int(lev)) if known else COPY_MAX_LEV', '    ours = int(lev) if known else COPY_MAX_LEV', "размер копии — плечо не выше 10"),
     ('    if cross:\n        e = notional / acct', '    if False:\n        e = notional / acct', "размер копии — кросс: его капитал — наше стойло"),
-    ('(avail * min(1.0, e / COPY_MAX_LEV), COPY_MAX_LEV)', '(avail * min(1.0, e / 5), COPY_MAX_LEV)', "размер копии — кросс: не больше 10 стойл"),
+    ('(avail * COPY_CROSS_SHARE * min(1.0, e / COPY_MAX_LEV), COPY_MAX_LEV)', '(avail * COPY_CROSS_SHARE * min(1.0, e / 5), COPY_MAX_LEV)', "размер копии — кросс: не больше 10 половин стойла"),
+    ('(avail * COPY_CROSS_SHARE * min(1.0, e / COPY_MAX_LEV), COPY_MAX_LEV)', '(avail * min(1.0, e / COPY_MAX_LEV), COPY_MAX_LEV)', "размер копии — кросс: его капитал — половина стойла"),
+    ('    return COPY_CROSS_SHARE if cross else COPY_ADD_MAX', '    return COPY_ADD_MAX', "доливы кросса — до половины стойла"),
+    ('COPY_CROSS_SHARE = 0.5', 'COPY_CROSS_SHARE = 1.0', "кросс — половина стойла (в коде)"),
+    ('            ("не пополняет счёт в убытке", True, lambda r: r[9] == 0)]', '            ("не пополняет счёт в убытке", True, lambda r: True)]', "отбор: не пополняет счёт в убытке"),
+    ('            r[9] += 1   # позиция в убытке, а капитал вырос — пополнял', '            pass', "пополнение в убытке — считается"),
+    ('and acct * 100 >= acct0 * (100 + TRADER_DEPOSIT_PCT)', 'and acct * 100 > acct0 * (100 + TRADER_DEPOSIT_PCT)', "пополнение в убытке — от 25 % включительно"),
+    ('and was * (px - avg) < 0 \\', 'and was * (px - avg) > 0 \\', "пополнение в убытке — только когда позиция в убытке"),
+    ('            avg = (abs(was) * avg + (abs(after) - abs(was)) * px) / abs(after)   # долил — средняя', '            avg = px', "пополнение в убытке — от его средней цены"),
+    ('            avg, acct0 = px, acct                         # новая позиция: его цена и капитал', '            avg, acct0 = px, acct0', "пополнение в убытке — от капитала при открытии"),
     ('    m = margin if math.isfinite(margin) and margin > 0 else notional / (lev if known else COPY_MAX_LEV)', '    m = notional / (lev if known else COPY_MAX_LEV)', "размер копии — его маржа с Hyperliquid — первой"),
     ('notional / (lev if known else COPY_MAX_LEV)', 'notional / COPY_MAX_LEV', "размер копии — маржа по его плечу"),
     ('    known = math.isfinite(lev) and lev >= 1', '    known = lev > 0', "размер копии — плечо от 1"),

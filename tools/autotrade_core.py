@@ -81,6 +81,11 @@ TRADER_MAX_HOLD_MS = 7 * 24 * 3_600_000
 TRADER_MIN_AGE_DAYS = 14
 TRADER_MIN_DAYS = 2
 TRADER_MIN_PF = 2.0
+# Не спасает позицию пополнениями (правило владельца 30.11.2026): его капитал
+# на Hyperliquid вырос больше чем на TRADER_DEPOSIT_PCT % от капитала при
+# открытии позиции, пока эта позиция в убытке, — он докладывал деньги (копия
+# так не может: стойло не пополняется).
+TRADER_DEPOSIT_PCT = 25
 
 
 def size_nanos(sz: Any) -> int | None:
@@ -102,11 +107,24 @@ def position_after(start: Any, sz: Any, side: Any) -> int | None:
     return int(start) + (n if side == "B" else -n)
 
 
+def _num(v: Any) -> float:
+    """Число из базы (текст или число); мусор, бесконечность и NaN — 0."""
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return 0.0
+    return x if math.isfinite(x) else 0.0
+
+
 def trader_results(rows: Iterable[Any], until: int, since: int | None = None) -> dict[str, list[float]]:
     """Сделки кошельков (кошелёк, бумага, время, код, flat, closed_pnl,
-    start_pos, размер, сторона) по кошельку, бумаге и времени → {кошелёк:
-    [сделок, плюсовых, итог $, самая долгая позиция мс, первая сделка мс,
-    дней с закрытиями, ликвидаций, сумма плюсов $, сумма минусов $]}. Длительность — от
+    start_pos, размер, сторона[, цена, его капитал нано]) по кошельку, бумаге
+    и времени → {кошелёк: [сделок, плюсовых, итог $, самая долгая позиция мс,
+    первая сделка мс, дней с закрытиями, ликвидаций, сумма плюсов $, сумма
+    минусов $, пополнений в убытке]}. Пополнение в убытке — сделка по
+    открытой позиции, когда она в убытке (по цене этой сделки от его средней),
+    а его капитал больше капитала при её открытии на TRADER_DEPOSIT_PCT % и
+    больше. Длительность — от
     сделки, открывшей позицию (было 0), до сделки, после которой 0 или
     разворот; открытая к until — до until; была уже в начале окна since
     (первая сделка по бумаге — с ненулевой позиции до неё) — держится как
@@ -120,18 +138,20 @@ def trader_results(rows: Iterable[Any], until: int, since: int | None = None) ->
     pos: int | None = None
     opened: int | None = None
     fresh = False   # первая сделка кошелька по бумаге в окне
+    avg, acct0 = 0.0, 0.0   # его средняя цена позиции и капитал при её открытии (0 — неизвестны)
 
     def hold(r: list[float], till: int) -> None:
         if opened is not None and pos:
             r[3] = max(r[3], till - opened)
 
-    for wallet, coin, ts, code, flat, nanos, start, sz, side in rows:
-        r = out.setdefault(str(wallet), [0, 0, 0.0, 0, int(ts), 0, 0, 0.0, 0.0])
+    for wallet, coin, ts, code, flat, nanos, start, sz, side, *more in rows:
+        r = out.setdefault(str(wallet), [0, 0, 0.0, 0, int(ts), 0, 0, 0.0, 0.0, 0])
         r[4] = min(r[4], int(ts))
+        px, acct = (_num(more[0]), _num(more[1]) / NANOS) if len(more) >= 2 else (0.0, 0.0)
         if (str(wallet), str(coin)) != key:
             if key is not None:
                 hold(out[key[0]], until)
-            key, pos, opened, fresh = (str(wallet), str(coin)), None, None, True
+            key, pos, opened, fresh, avg, acct0 = (str(wallet), str(coin)), None, None, True, 0.0, 0.0
         pnl = int(nanos or 0)
         if pnl != 0 or flat == 1 or int(code or 0) >= CLOSE_LONG:
             r[0] += 1
@@ -144,8 +164,17 @@ def trader_results(rows: Iterable[Any], until: int, since: int | None = None) ->
         was = int(start) if start is not None else pos if pos is not None else 0 if code in (OPEN_LONG, OPEN_SHORT) else None
         after = position_after(was, sz, side)
         if was is None or after is None:
-            pos, opened, fresh = None, None, False
+            pos, opened, fresh, avg, acct0 = None, None, False, 0.0, 0.0
             continue
+        if was != 0 and avg > 0 and acct0 > 0 and px > 0 and was * (px - avg) < 0 \
+                and acct * 100 >= acct0 * (100 + TRADER_DEPOSIT_PCT):
+            r[9] += 1   # позиция в убытке, а капитал вырос — пополнял
+        if after != 0 and (was == 0 or (was > 0) != (after > 0)):
+            avg, acct0 = px, acct                         # новая позиция: его цена и капитал
+        elif abs(after) > abs(was) and avg > 0 and px > 0:
+            avg = (abs(was) * avg + (abs(after) - abs(was)) * px) / abs(after)   # долил — средняя
+        elif after == 0:
+            avg, acct0 = 0.0, 0.0
         if fresh and start is not None and int(start) != 0:
             opened = since   # позиция была до окна — держится как минимум с его начала
         fresh = False
@@ -170,14 +199,16 @@ def trader_rules(start: int) -> list[tuple[str, bool, Callable[[list[float]], bo
     TRADER_WINRATE (точно, без округления), позиции не дольше
     TRADER_MAX_HOLD_MS; не «залётный»: первая сделка не позже
     TRADER_MIN_AGE_DAYS до start, закрытия — в TRADER_MIN_DAYS разных днях,
-    ни одной ликвидации, плюсов не меньше TRADER_MIN_PF × минусов."""
+    ни одной ликвидации, плюсов не меньше TRADER_MIN_PF × минусов, не
+    пополнял счёт, пока позиция в убытке (TRADER_DEPOSIT_PCT)."""
     return [(f"{TRADER_MIN_TRADES}–{TRADER_MAX_TRADES} закрытий", False, lambda r: TRADER_MIN_TRADES <= r[0] <= TRADER_MAX_TRADES),
             (f"винрейт от {TRADER_WINRATE} %", False, lambda r: 100 * r[1] >= TRADER_WINRATE * r[0]),
             (f"позиции не дольше {TRADER_MAX_HOLD_MS // DAY_MS} дней", False, lambda r: r[3] <= TRADER_MAX_HOLD_MS),
             (f"торгует от {TRADER_MIN_AGE_DAYS} дней", True, lambda r: r[4] <= start - TRADER_MIN_AGE_DAYS * DAY_MS),
             (f"закрытия в {TRADER_MIN_DAYS} разных днях", True, lambda r: r[5] >= TRADER_MIN_DAYS),
             ("без ликвидаций", True, lambda r: r[6] == 0),
-            (f"плюсов не меньше {TRADER_MIN_PF:g} × минусов", True, lambda r: r[7] >= TRADER_MIN_PF * r[8])]
+            (f"плюсов не меньше {TRADER_MIN_PF:g} × минусов", True, lambda r: r[7] >= TRADER_MIN_PF * r[8]),
+            ("не пополняет счёт в убытке", True, lambda r: r[9] == 0)]
 
 
 def pick_traders(res: dict[str, list[float]], start: int) -> dict[str, list[float]]:
@@ -220,6 +251,16 @@ COPY_MAX_LEV = 10
 # (правило владельца 29.11.2026: «если 3 позиции использовали на усреднение
 # 95 % денег, дальше не усредняем»).
 COPY_ADD_MAX = 0.95
+# Кросс (правило владельца 30.11.2026): весь его капитал — половина стойла,
+# вторая половина — запас против ликвидации; доливы кросса — тоже в этой
+# половине (иначе они съели бы запас).
+COPY_CROSS_SHARE = 0.5
+
+
+def copy_add_max(cross: bool) -> float:
+    """До какой доли стойла маржа позиции с доливами: кросс — COPY_CROSS_SHARE,
+    изолированная — COPY_ADD_MAX."""
+    return COPY_CROSS_SHARE if cross else COPY_ADD_MAX
 
 
 def copy_size(avail: float, notional: float, lev: float, acct: float, margin: float = 0.0,
@@ -234,9 +275,10 @@ def copy_size(avail: float, notional: float, lev: float, acct: float, margin: fl
     COPY_MAX_LEV (неизвестно — COPY_MAX_LEV). При том же плече ликвидация —
     как у него (у изолированной позиции она зависит только от плеча).
 
-    Кросс у него (cross) — и у нас кросс: весь его капитал — наше стойло
-    («его 100 % депо — наши деньги одного стойла»): наша позиция — стойло ×
-    его позиция / его капитал, не больше COPY_MAX_LEV стойл; плечо на OKX —
+    Кросс у него (cross) — и у нас кросс: весь его капитал — половина
+    стойла (COPY_CROSS_SHARE; вторая — запас против ликвидации): наша
+    позиция — половина стойла × его позиция / его капитал, не больше
+    COPY_MAX_LEV половин стойла; плечо на OKX —
     COPY_MAX_LEV (у кросса оно задаёт лишь начальную маржу: позиция /
     плечо — та маржа, что занята от стойла); ликвидацию держит весь счёт."""
     known = math.isfinite(lev) and lev >= 1
@@ -245,7 +287,8 @@ def copy_size(avail: float, notional: float, lev: float, acct: float, margin: fl
         return 0.0, COPY_MAX_LEV if cross else ours
     if cross:
         e = notional / acct
-        return (avail * min(1.0, e / COPY_MAX_LEV), COPY_MAX_LEV) if math.isfinite(e) and e > 0 else (0.0, COPY_MAX_LEV)
+        return (avail * COPY_CROSS_SHARE * min(1.0, e / COPY_MAX_LEV), COPY_MAX_LEV) if math.isfinite(e) and e > 0 \
+            else (0.0, COPY_MAX_LEV)
     m = margin if math.isfinite(margin) and margin > 0 else notional / (lev if known else COPY_MAX_LEV)
     if not (math.isfinite(m) and m > 0):
         return 0.0, ours
