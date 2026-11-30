@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # © 2026 Wallet Tracker. Все права защищены — см. LICENSE.
-"""Бэктест: копия всех сделок отобранных трейдеров по их ценам (правило
-владельца 29.11.2026: «бэктест — как будто нам удалось отторговать все
-сделки отфильтрованных трейдеров, иначе он всегда показывает не то») по
-истории сделок из базы бота (только чтение).
+"""Бэктест: сделки отобранных трейдеров, наложенные на бота (правило
+владельца 29.11.2026: «просто наложить их сделки на моего бота, как будто мы
+зашли с каждым в каждую сделку, с логикой кросс-маржи, изолированной,
+доливов, фиксаций») по истории сделок из базы бота (только чтение).
 
-- трейдеры — на каждые сутки (UTC) по их сделкам за 30 дней ДО начала суток
-  (без взгляда в будущее, как живой бот): core.pick_traders;
+- трейдеры — те же, что у живого бота сегодня (core.pick_traders по их
+  сделкам за 30 дней до начала текущих суток, UTC); за период — все их сделки;
 - каждая новая позиция отобранного трейдера (с нуля или разворот) — наша, по
   его цене в момент его сделки; бумаги — бессрочные основной площадки и xyz
   (их видит опрос живого бота, lv.scanned), есть на OKX (как у счёта живого
@@ -394,12 +394,11 @@ class Trade:
 
 
 class Replay:
-    """Повтор «скопировали все сделки отобранных трейдеров» (правило владельца
-    29.11.2026: «бэктест — как будто нам удалось отторговать все сделки
-    отфильтрованных трейдеров»): каждая его новая позиция — наша, по его
-    цене в момент его сделки; доливы, частичные закрытия и выход — по его
-    ценам в момент его сделок; позиций сколько угодно, каждая — в своём
-    стойле (треть капитала); минус комиссии OKX и фандинг."""
+    """Сделки отобранных трейдеров (как у бота сегодня), наложенные на бота
+    (правило владельца 29.11.2026): каждая его новая позиция за период —
+    наша, по его цене в момент его сделки; доливы, частичные закрытия и
+    выход — по его ценам в моменты его сделок; позиций сколько угодно,
+    каждая — в своём стойле (треть капитала); минус комиссии OKX и фандинг."""
 
     def __init__(self, a: argparse.Namespace, prices: Prices, instr: dict[str, dict[str, Any]],
                  progress: Callable[[dict[str, Any]], None], funding: Funding | None = None,
@@ -413,30 +412,23 @@ class Replay:
         self.trades: list[Trade] = []
         self.opens: dict[tuple[str, str], dict[str, Any]] = {}   # (трейдер, бумага) → наша копия
         self.skips: defaultdict[str, int] = defaultdict(int)
-        self.leaders: dict[str, list[float]] = {}   # трейдеры на текущие сутки (как живой бот)
-        self.leaders_day = -1
-        self.by_day: dict[int, dict[str, list[float]]] = {}   # сутки → отбор
-        self.leader_days: list[list[int]] = []      # [начало суток, сколько трейдеров] — для отчёта
+        self.leaders: dict[str, list[float]] = {}   # трейдеры — как у живого бота сегодня (pick)
+        self.leaders_at = 0                          # начало суток отбора
 
-    def leaders_at(self, now: int) -> dict[str, list[float]]:
-        """Отобранные трейдеры на сутки момента now — по их сделкам за
-        core.LEADER_DAYS до начала суток (как живой бот, без будущего);
-        каждые сутки — один раз."""
-        day = now // core.DAY_MS
-        if day != self.leaders_day:
-            if day not in self.by_day:
-                start = day * core.DAY_MS
-                got = core.pick_traders(self.sig.leader_results(start - core.LEADER_DAYS * core.DAY_MS, start), start)
-                self.by_day = {day: got}
-                self.leader_days.append([start, len(got)])
-            self.leaders, self.leaders_day = self.by_day[day], day
-        return self.leaders
+    def pick(self, now: int) -> None:
+        """Трейдеры — как у живого бота на сутки момента now: по их сделкам за
+        core.LEADER_DAYS до начала этих суток (core.pick_traders)."""
+        start = now // core.DAY_MS * core.DAY_MS
+        self.leaders = core.pick_traders(self.sig.leader_results(start - core.LEADER_DAYS * core.DAY_MS, start), start)
+        self.leaders_at = start
 
     def run(self, since: int, until: int) -> None:
-        """Сделки базы по времени: у нашей копии его бумаги — его сделка
-        (copy_event); новая позиция отобранного трейдера (с нуля или
-        разворот) — наша копия по его цене (copy_open). Бумаги — бессрочные
-        основной площадки и xyz (их видит опрос бота, lv.scanned)."""
+        """Трейдеры — как у бота на сутки until (pick); сделки базы по времени:
+        у нашей копии его бумаги — его сделка (copy_event); новая позиция
+        отобранного трейдера (с нуля или разворот) — наша копия по его цене
+        (copy_open). Бумаги — бессрочные основной площадки и xyz (их видит
+        опрос бота, lv.scanned)."""
+        self.pick(until)
         con = core.open_ro(self.a.db)
         try:
             total = con.execute("SELECT COUNT(*) FROM hl_fills WHERE ts >= ? AND ts <= ?", (since, until)).fetchone()[0]
@@ -475,15 +467,14 @@ class Replay:
 
     def copy_open(self, key: tuple[str, str], after: int, px: float, ts: int, lev: float, acct: int) -> None:
         """Его новая позиция → наша копия по его цене px в момент ts. Не
-        отобран, бумаги нет на OKX (или исключена), нет цены OKX, цена OKX
+        отобран — не наш трейдер (не считаем); бумаги нет на OKX (или исключена), нет цены OKX, цена OKX
         дальше lv.MATCH_TOL от его (другой актив) или объём меньше минимума —
         пропуск. Размер — core.copy_size от стойла (трети капитала по закрытым
         сделкам): кросс — его капитал — наше стойло; изолированная — его доля
         и плечо (режима его маржи в базе нет — --margin); его капитала нет —
         5 % стойла × 10×, изолированная. Комиссия входа — тейкера."""
         wallet, coin = key
-        if wallet not in self.leaders_at(ts):
-            self.skips["not_leader"] += 1
+        if wallet not in self.leaders:
             return
         base, scale = core.okx_candidate(coin)
         inst = f"{base}-USDT-SWAP"   # цены — по USDT-SWAP; на европейском счёте контракт — его XPERP (venue)
@@ -688,7 +679,7 @@ def summary(a: argparse.Namespace, rp: Replay, since: int, now: int) -> dict[str
         "by_exit": group(lambda t: t.why),
         # Наш итог по каждому трейдеру — кто нам нужен.
         "by_wallet": group(lambda t: t.wallet)[:50],
-        "leaders": {"days": sorted(d for d in rp.leader_days if d[0] >= since // core.DAY_MS * core.DAY_MS), "last": [
+        "leaders": {"days": [[rp.leaders_at, len(rp.leaders)]], "last": [
             {"wallet": w, "trades": int(r[0]), "wins": int(r[1]), "pnl": round(r[2], 2), "hold_h": round(r[3] / core.HOUR_MS, 1)}
             for w, r in sorted(rp.leaders.items(), key=lambda kv: (-kv[1][1] / kv[1][0], -kv[1][0]))[:30]]},
         "skips": dict(sorted(rp.skips.items(), key=lambda kv: -kv[1])),
@@ -773,18 +764,16 @@ def run(a: argparse.Namespace, fetch: Fetch | None = None, now_ms: int | None = 
                 f"просадка {st['max_dd']:.2f} $, открыто {st['open']}")
 
     text = "\n".join([
-        "Бэктест: копия всех сделок отобранных трейдеров по их ценам",
+        "Бэктест: сделки отобранных трейдеров, наложенные на бота",
         f"Период: {fmt(since)} — {fmt(now)}; капитал {a.deposit:.2f} $ → {rp.equity:.2f} $ (закрытые сделки); "
-        f"трейдеры на сутки (за 30 дней до суток: {core.TRADER_MIN_TRADES}–{core.TRADER_MAX_TRADES} закрытий, "
+        f"трейдеры — как у бота сегодня, {len(rp.leaders)} (за 30 дней до суток: {core.TRADER_MIN_TRADES}–{core.TRADER_MAX_TRADES} закрытий, "
         f"винрейт {core.TRADER_WINRATE} %, позиции не дольше {core.TRADER_MAX_HOLD_MS // core.DAY_MS} дней, торгуют от "
         f"{core.TRADER_MIN_AGE_DAYS} дней в {core.TRADER_MIN_DAYS} разных днях, без ликвидаций, плюсы ≥ "
         f"{core.TRADER_MIN_PF:g} × минусы); каждая его новая позиция — наша, по его цене в момент его сделки, "
         f"позиций — сколько угодно, каждая — в своём стойле (треть капитала); маржа — "
         f"{'кросс: его капитал — наше стойло' if a.margin == 'cross' else 'изолированная: его доля капитала от стойла'} "
         f"(плечо не выше {lv.LEVERAGE}×); доливы (пока маржа меньше {core.COPY_ADD_MAX * 100:g} % стойла) и "
-        f"частичные закрытия — по его ценам, закрыл {core.COPY_CLOSE_PCT} % — закрываем всё по его цене"
-        + (f"; трейдеров в сутки — от {min(d[1] for d in rp.leader_days)} до {max(d[1] for d in rp.leader_days)}"
-           if rp.leader_days else ""),
+        f"частичные закрытия — по его ценам, закрыл {core.COPY_CLOSE_PCT} % — закрываем всё по его цене",
         f"Бумаги — {VENUES[venue_name]} ({s['venue']['coins']}, исключено OKX — {s['venue']['blocked']}); "
         f"комиссии OKX {a.fee_taker} / {a.fee_maker} % ({src}); фандинг — {s['funding']:+.2f} $",
         "Весь период: " + line(s["full"]) + f"; комиссии {s['full']['fees']:.2f} $ "

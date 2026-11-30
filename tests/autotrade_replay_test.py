@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # © 2026 Wallet Tracker. Все права защищены — см. LICENSE.
-"""Бэктест «копия всех сделок отобранных трейдеров» (tools/autotrade_replay.py)
-— на синтетической базе и поддельных свечах OKX, без сети: отбор на сутки без
-будущего; каждая его новая позиция — наша, по его цене в момент его сделки;
+"""Бэктест «сделки отобранных трейдеров, наложенные на бота»
+(tools/autotrade_replay.py) — на синтетической базе и поддельных свечах OKX,
+без сети: трейдеры — как у бота сегодня; каждая его новая позиция — наша, по его цене в момент его сделки;
 доливы, частичные закрытия и выход — по его ценам; позиций сколько угодно,
 каждая в своём стойле (треть капитала); кросс — его капитал — стойло,
 изолированная — его доля и плечо; комиссии OKX и фандинг; бумаги счёта живого
@@ -24,7 +24,7 @@ import autotrade_replay as rp  # noqa: E402
 
 DAY = 86_400_000
 NOW = 1_800_000_000_000 // rp.BAR_MS * rp.BAR_MS
-T = NOW - 10 * DAY            # сигнал — 10 дней назад
+T = NOW - 3 * DAY             # его сделки — 3 дня назад (позиции к отбору моложе 7 дней)
 MIN = 60_000
 TAKER, MAKER = 0.0005, 0.0002   # комиссии OKX по умолчанию (доля)
 INSTR = [{"instId": "BTC-USDT-SWAP", "ctVal": "0.01", "ctMult": "1", "ctValCcy": "BTC", "lotSz": "0.01", "minSz": "0.01",
@@ -133,13 +133,15 @@ class ReplayBase(unittest.TestCase):
     def his(self, wallet: str, coin: str, ts: int, start: float, sz: float, side: str, px: float,
             lev: int = 10, acct: float = 20_000.0, code: int | None = None) -> tuple:
         """Его сделка: позиция до неё start (монет, лонг > 0), размер, сторона
-        (B/A), цена, плечо и капитал; код — открытие/закрытие по позиции."""
+        (B/A), цена, плечо и капитал; код — открытие/закрытие по позиции;
+        закрытие — в плюс (он отобран за 100 % закрытий в плюс)."""
         self.tid += 1
         after = start + (sz if side == "B" else -sz)
+        closing = start != 0 and (abs(after) < abs(start) or (after > 0) != (start > 0))
         if code is None:
-            code = (1 if after > 0 else 2) if start == 0 or abs(after) > abs(start) else (3 if start > 0 else 4)
-        return (self.tid, wallet, coin, code, ts, int(sz * px * 1e9), repr(sz), 0, "", side, repr(px), 0,
-                round(start * 1e9), lev, int(acct * 1e9))
+            code = (1 if after > 0 else 2) if not closing else (3 if start > 0 else 4)
+        return (self.tid, wallet, coin, code, ts, int(sz * px * 1e9), repr(sz), int(1e9) if closing else 0, "", side,
+                repr(px), 0, round(start * 1e9), lev, int(acct * 1e9))
 
     def picked(self, wallet: str = "0xt") -> list[tuple]:
         """10 закрытий в плюс — по одному в 2 дня до суток сигнала (давно, в разные дни — не «залётный»)."""
@@ -249,7 +251,7 @@ class InfraTest(ReplayBase):
         self.assertEqual([w["key"] for w in s["by_wallet"]], ["0xt"])
         self.assertEqual(s["skips"], {"entered": 1})
         self.assertEqual((s["full"]["fees"], s["full"]["net"]), (50.25, 449.75), "комиссии входа и выхода тейкера")
-        for text in ("Бэктест: копия всех сделок отобранных трейдеров по их ценам",
+        for text in ("Бэктест: сделки отобранных трейдеров, наложенные на бота", "трейдеры — как у бота сегодня, 1 (",
                      "каждая его новая позиция — наша, по его цене в момент его сделки, позиций — сколько угодно, "
                      "каждая — в своём стойле (треть капитала); маржа — кросс: его капитал — наше стойло (плечо не выше 10×)",
                      "закрыл 90 % — закрываем всё по его цене",
@@ -400,18 +402,21 @@ class CopyAllTest(ReplayBase):
         self.assertAlmostEqual(tr.pnl, 500 - 0.5 * 100_000 * TAKER)
         self.assertEqual((r["summary"]["sizing"]["deposit_end"], len(r["summary"]["active"])), (60_000.0, 1))
 
-    def test_only_picked_without_look_ahead(self) -> None:
-        """Не отобран — не копируем; его сделки в сутки сигнала (будущее для
-        отбора) и старше 30 дней до суток — не в счёт."""
+    def test_traders_as_the_bot_has_today(self) -> None:
+        """Трейдеры — те же, что у бота сегодня: по сделкам за 30 дней до
+        начала текущих суток; не отобранный — не копируем (и не считаем);
+        его закрытия старше 30 дней или уже сегодняшние — не в счёт отбора."""
         r = self.go([*self.picked(), self.his("0xz", "BTC", T, 0, 0.5, "B", 100_000.0)], step_price(100_000, []))
-        self.assertEqual((r["trades"], r["skips"]), ([], {"not_leader": 1}))
-        today = [cls(700 + i, "0xt", "ETH", 1, T - (i + 1) * MIN, 5.0) for i in range(10)]
-        self.assertTrue(all(x[4] >= self.day for x in today))
-        r = self.go([*today, self.his("0xt", "BTC", T, 0, 0.5, "B", 100_000.0)], step_price(100_000, []))
-        self.assertEqual(r["trades"], [])
-        old = [cls(700 + i, "0xt", "ETH", 1, self.day - (31 + i) * DAY, 5.0) for i in range(10)]
-        r = self.go([*old, self.his("0xt", "BTC", T, 0, 0.5, "B", 100_000.0)], step_price(100_000, []))
-        self.assertEqual((r["trades"], r["skips"]["not_leader"]), ([], 1))
+        self.assertEqual((r["trades"], r["skips"]), ([], {}))
+        start = NOW // DAY * DAY
+        self.assertEqual(r["summary"]["leaders"]["days"], [[start, 1]])
+        self.assertEqual([x["wallet"] for x in r["summary"]["leaders"]["last"]], ["0xt"])
+        old = [cls(700 + i, "0xt", "ETH", 1, start - (31 + i) * DAY, 5.0) for i in range(10)]
+        today = [cls(800 + i, "0xt", "ETH", 1, NOW - (i + 1) * MIN, 5.0) for i in range(10)]
+        self.assertTrue(all(x[4] >= start for x in today))
+        for rows in (old, today):
+            r = self.go([*rows, self.his("0xt", "BTC", T, 0, 0.5, "B", 100_000.0)], step_price(100_000, []))
+            self.assertEqual((r["trades"], r["summary"]["leaders"]["days"]), ([], [[start, 0]]))
 
     def test_margin_modes_and_no_data(self) -> None:
         """Кросс (по умолчанию): его капитал — наше стойло, плечо 20 не важно —
@@ -534,5 +539,5 @@ class CostsTest(ReplayBase):
 if __name__ == "__main__":
     r = unittest.main(exit=False, verbosity=1).result
     if r.wasSuccessful():
-        print(f"autotrade_replay: {r.testsRun} проверок бэктеста «копия всех сделок» — без сети")
+        print(f"autotrade_replay: {r.testsRun} проверок бэктеста «их сделки на бота» — без сети")
     sys.exit(0 if r.wasSuccessful() else 1)

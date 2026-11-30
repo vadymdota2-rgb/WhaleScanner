@@ -15,7 +15,7 @@
 закрытая вкладка владельца.
 
 Части модуля:
-- `~/WhaleScanner/tools/autotrade_replay.py` — бэктест: копия всех сделок отобранных
+- `~/WhaleScanner/tools/autotrade_replay.py` — бэктест: сделки отобранных трейдеров (как у бота сегодня), наложенные на бота —
   трейдеров по их ценам (его запускает служба ночью и по кнопке);
 - `~/WhaleScanner/tools/autotrade_core.py` — общее торговли и бэктеста (база только на чтение, отбор трейдеров, размер копии);
 - `~/WhaleScanner/tools/autotrade_live.py` — служба `whale-autotrade`:
@@ -85,7 +85,7 @@ cp -r ~/WhaleScanner/deploy "$T/ws/"
 (cd "$T/ws" && python3 tests/autotrade_live_test.py)                  # «… проверок на поддельной OKX — без сети, ключей и денег»
 (cd "$T/ws" && python3 tests/autotrade_live_security_test.py)         # «11 атак и порч — закрыты»
 (cd "$T/ws" && nice -n 19 python3 tests/autotrade_live_props_test.py) # «1500 случаев свойств и 1500 — фаззинга»
-(cd "$T/ws" && python3 tests/autotrade_replay_test.py)                # «… проверок бэктеста «копия всех сделок» — без сети»
+(cd "$T/ws" && python3 tests/autotrade_replay_test.py)                # «… проверок бэктеста «их сделки на бота» — без сети»
 (cd "$T/ws" && nice -n 19 python3 tests/autotrade_core_test.py)       # 300 000 сделок — меньше 2 минут, пик < 400 МБ
 ```
 
