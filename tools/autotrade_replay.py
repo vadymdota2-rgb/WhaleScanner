@@ -20,6 +20,10 @@
   всё, развернул или закрыл 90 % — закрываем всё по его цене; его выход не
   попал в базу (следующая его сделка — уже с нуля) — выходим на ней по цене
   OKX;
+- наша ликвидация — как у OKX, по минутным свечам (check_account): кросс —
+  весь счёт (капитал плюс итог открытых позиций против поддерживающей маржи
+  0,5 %; кончился — закрыты все кросс-позиции), изолированная — маржа
+  позиции;
 - затраты: комиссии OKX (вход и выход — тейкер, подстройки — мейкер; как у
   счёта живого бота, если известны) и фандинг по истории ставок OKX; провал
   внутри сделки — по минутным свечам OKX.
@@ -54,6 +58,7 @@ import autotrade_live as lv
 
 BAR_MS = 60_000                   # минутные свечи OKX: худший ход внутри сделки, проверка цены, конец данных
 BAR = "1m"
+MMR = 0.005                       # поддерживающая маржа OKX (оценка; у крупных позиций выше): ликвидация — check_account
 Fetch = Callable[[dict[str, Any]], object]
 
 
@@ -381,7 +386,7 @@ class Trade:
     exit_px: float      # цена выхода — его; открытая — цена на конец данных
     notional: float     # $ — самая большая позиция за сделку
     pnl: float          # $ с комиссиями и фандингом
-    why: str            # трейдер вышел / трейдер ликвидирован / открыта
+    why: str            # трейдер вышел / трейдер ликвидирован / ликвидация (наша) / открыта
     mae: float          # худший ход против нас внутри сделки, $
     wallet: str         # трейдер
     fees: float         # $ комиссий входа, подстроек и выхода (уже в pnl)
@@ -414,6 +419,7 @@ class Replay:
         self.skips: defaultdict[str, int] = defaultdict(int)
         self.leaders: dict[str, list[float]] = {}   # трейдеры — как у живого бота сегодня (pick)
         self.leaders_at = 0                          # начало суток отбора
+        self.acct_t = 0                              # счёт проверен на ликвидацию до этой минуты (check_account)
 
     def pick(self, now: int) -> None:
         """Трейдеры — как у живого бота на сутки момента now: по их сделкам за
@@ -443,6 +449,7 @@ class Replay:
                     after = core.position_after(was, sz, side)
                     if after is None or was is None or not lv.scanned(str(coin)) or not lv.num(px) > 0:
                         continue   # спот и HIP-3 не из опроса бот не видит
+                    self.check_account(int(ts) // BAR_MS * BAR_MS)
                     key = (str(wallet), str(coin))
                     cur = self.opens.get(key)
                     if cur is not None:
@@ -459,6 +466,7 @@ class Replay:
         finally:
             con.close()
             self.sig.close()
+        self.check_account(self.px.now_ms // BAR_MS * BAR_MS)
         for cur in list(self.opens.values()):
             self.copy_close(cur, self.px.now_ms, None, "открыта")
         self.px.save()
@@ -567,6 +575,47 @@ class Replay:
             cur["funding"] += side * rate * cur["coins"] * (c[1] if c is not None else last)
         cur["last_t"] = until
         return last
+
+    def check_account(self, until: int) -> None:
+        """Наша ликвидация, как у OKX, по минутным свечам с прошлой проверки
+        до минуты until (без неё; минуту входа — нет: в ней ход до нашего
+        входа; фандинг — в минуту выплаты). Изолированная — её маржа (минус фандинг) кончилась до
+        поддерживающей MMR: закрыта по цене ликвидации. Кросс — счёт: капитал
+        по закрытым сделкам плюс итог открытых (частичные фиксации минус
+        комиссии и фандинг) без маржи изолированных плюс текущий ход всех
+        кросс-позиций по худшей цене минуты; не больше поддерживающей MMR
+        кросс-позиций — все кросс-позиции закрыты по этим ценам. В минус счёт
+        не уходит (убыток сверх — страховой фонд OKX)."""
+        start, self.acct_t = self.acct_t, max(self.acct_t, until)
+        if not self.opens:
+            return
+        for t in range(start, until, BAR_MS):
+            worst: dict[tuple[str, str], float] = {}
+            for key, cur in self.opens.items():   # свечи нет — последнее закрытие (до первой — средняя)
+                if self.funding is not None and self.funding.between(cur["inst"], cur["last_t"], t + BAR_MS):
+                    self.copy_mark(cur, t + BAR_MS)   # фандинг этой минуты — до проверки
+                c = None if t <= cur["entry_t"] // BAR_MS * BAR_MS else self.px.candle(cur["inst"], t)
+                if c is not None:
+                    cur["cl"] = c[4]
+                worst[key] = cur.get("cl", cur["avg"]) if c is None else c[3] if cur["side"] > 0 else c[2]
+            for key, cur in list(self.opens.items()):
+                side, coins = cur["side"], cur["coins"]
+                if cur["td"] == "isolated" and coins > 0:   # 0 — шаг лота съел всю копию
+                    liq = (cur["avg"] - side * (cur["margin"] - cur["funding"]) / coins) / (1 - side * MMR)
+                    if side * (worst[key] - liq) <= 0:
+                        self.copy_close(cur, t, liq, "ликвидация")
+            cross = [(k, o) for k, o in self.opens.items() if o["td"] == "cross"]
+            if not cross:
+                continue
+            cash = self.equity + sum(o["realized"] - o["fees"] - o["funding"] for o in self.opens.values())
+            eq = cash - sum(o["margin"] for o in self.opens.values() if o["td"] == "isolated") \
+                + sum(o["coins"] * o["side"] * (worst[k] - o["avg"]) for k, o in cross)
+            if eq <= MMR * sum(o["coins"] * worst[k] for k, o in cross):
+                for k, o in cross:
+                    self.copy_close(o, t, worst[k], "ликвидация")
+                self.equity = max(self.equity, 0.0)
+            if not self.opens:
+                return
 
     def copy_close(self, cur: dict[str, Any], t: int, px: float | None, why: str) -> None:
         """Выход в момент t по цене px (его; комиссия тейкера) или, если

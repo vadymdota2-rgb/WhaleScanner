@@ -277,6 +277,22 @@ RP_MUTS = [
     ('    return isinstance(r, list) and len(r) in (5, 6) and all(', '    return isinstance(r, list) and len(r) in (5, 6, 7) and all(', 'повтор: свеча — 5 чисел (или 6 в старом кеше)'),
     ('    if isinstance(fr, dict) and all(abs(lv.num(fr.get(k), 99.0)) < 1 for k in ("taker", "maker")):', '    if isinstance(fr, dict):', 'повтор: комиссии счёта — только числа меньше 1 %'),
     ('    a.fee_taker = a.fee_taker if a.fee_taker is not None else fee[0] if fee else 0.05', '    a.fee_taker = a.fee_taker if a.fee_taker is not None else 0.05', 'повтор: комиссии — как у счёта OKX'),
+    ('MMR = 0.005 ', 'MMR = 0.0 ', 'повтор: ликвидация — поддерживающая маржа'),
+    ('                    self.check_account(int(ts) // BAR_MS * BAR_MS)\n', '', 'повтор: ликвидация — до каждой его сделки'),
+    ('        self.check_account(self.px.now_ms // BAR_MS * BAR_MS)\n', '', 'повтор: ликвидация — до конца данных'),
+    ('        start, self.acct_t = self.acct_t, max(self.acct_t, until)', '        start, self.acct_t = until - BAR_MS, max(self.acct_t, until)', 'повтор: ликвидация — каждая минута'),
+    ('c = None if t <= cur["entry_t"] // BAR_MS * BAR_MS else', 'c = None if t < cur["entry_t"] // BAR_MS * BAR_MS else', 'повтор: ликвидация — без минуты входа'),
+    ('else c[3] if cur["side"] > 0 else c[2]', 'else c[2] if cur["side"] > 0 else c[3]', 'повтор: ликвидация — худшая цена минуты'),
+    ('(cur["margin"] - cur["funding"]) / coins)', '(cur["margin"] + cur["funding"]) / coins)', 'повтор: ликвидация изолированной — фандинг из маржи'),
+    ('/ coins) / (1 - side * MMR)', '/ coins) / (1 + side * MMR)', 'повтор: ликвидация изолированной — цена'),
+    ('if side * (worst[key] - liq) <= 0:', 'if side * (worst[key] - liq) >= 0:', 'повтор: ликвидация изолированной — цена дошла'),
+    ('if cur["td"] == "isolated" and coins > 0:', 'if coins > 0:', 'повтор: ликвидация — изолированная по своей марже'),
+    ('                    self.copy_mark(cur, t + BAR_MS)   # фандинг этой минуты — до проверки', '                    pass', 'повтор: ликвидация — фандинг в минуту выплаты'),
+    ('sum(o["realized"] - o["fees"] - o["funding"] for o', 'sum(o["realized"] - o["funding"] for o', 'повтор: ликвидация кросса — комиссии из счёта'),
+    ('sum(o["realized"] - o["fees"] - o["funding"] for o', 'sum(o["realized"] - o["fees"] for o', 'повтор: ликвидация кросса — фандинг из счёта'),
+    ('eq = cash - sum(o["margin"] for o in self.opens.values() if o["td"] == "isolated")', 'eq = cash - 0', 'повтор: ликвидация кросса — без маржи изолированных'),
+    ('                for k, o in cross:\n                    self.copy_close(o, t, worst[k], "ликвидация")', '                for k, o in cross[:1]:\n                    self.copy_close(o, t, worst[k], "ликвидация")', 'повтор: ликвидация кросса — все кросс-позиции'),
+    ('                self.equity = max(self.equity, 0.0)', '                pass', 'повтор: ликвидация — счёт не в минус'),
 ]
 
 CORE_MUTS = [
