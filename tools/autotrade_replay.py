@@ -11,19 +11,22 @@
   его цене в момент его сделки; бумаги — бессрочные основной площадки и xyz
   (их видит опрос живого бота, lv.scanned), есть на OKX (как у счёта живого
   бота, --live-dir) и цена OKX сходится с его (±10 %);
-- позиций — сколько угодно, каждая — в своём стойле (треть капитала по
-  закрытым сделкам): кросс — его капитал — наше стойло, изолированная — его
-  доля капитала и плечо (core.copy_size; режима его маржи в базе нет —
+- у каждого трейдера — своё стойло (треть капитала по закрытым сделкам, когда
+  он открыл первую позицию; правило владельца 30.11.2026: «одно стойло на
+  трейдера»): все его позиции — в нём, в тех же пропорциях к его капиталу:
+  кросс — его капитал — наше стойло, изолированная — его доля капитала и
+  плечо (core.copy_size; режима его маржи в базе нет —
   --margin, по умолчанию кросс, как у Hyperliquid); плечо не выше 10×;
 - его доливы и частичные закрытия — по его ценам в моменты его сделок, в его
   пропорции (доливы — пока маржа позиции меньше 95 % её стойла); закрыл
   всё, развернул или закрыл 90 % — закрываем всё по его цене; его выход не
   попал в базу (следующая его сделка — уже с нуля) — выходим на ней по цене
   OKX;
-- наша ликвидация — как у OKX, по минутным свечам (check_account): кросс —
-  весь счёт (капитал плюс итог открытых позиций против поддерживающей маржи
-  0,5 %; кончился — закрыты все кросс-позиции), изолированная — маржа
-  позиции;
+- наша ликвидация — стойло как отдельный счёт, по ценам Hyperliquid (сделки
+  всех кошельков базы, check_slot): кросс — стойло плюс итог позиций
+  трейдера против поддерживающей маржи 0,5 % (кончилось — закрыты все его
+  кросс-позиции; другие стойла не трогает; убыток — не больше стойла),
+  изолированная — маржа позиции;
 - затраты: комиссии OKX (вход и выход — тейкер, подстройки — мейкер; как у
   счёта живого бота, если известны) и фандинг по истории ставок OKX; провал
   внутри сделки — по минутным свечам OKX.
@@ -58,7 +61,7 @@ import autotrade_live as lv
 
 BAR_MS = 60_000                   # минутные свечи OKX: худший ход внутри сделки, проверка цены, конец данных
 BAR = "1m"
-MMR = 0.005                       # поддерживающая маржа OKX (оценка; у крупных позиций выше): ликвидация — check_account
+MMR = 0.005                       # поддерживающая маржа OKX (оценка; у крупных позиций выше): ликвидация — check_slot
 Fetch = Callable[[dict[str, Any]], object]
 
 
@@ -402,8 +405,10 @@ class Replay:
     """Сделки отобранных трейдеров (как у бота сегодня), наложенные на бота
     (правило владельца 29.11.2026): каждая его новая позиция за период —
     наша, по его цене в момент его сделки; доливы, частичные закрытия и
-    выход — по его ценам в моменты его сделок; позиций сколько угодно,
-    каждая — в своём стойле (треть капитала); минус комиссии OKX и фандинг."""
+    выход — по его ценам в моменты его сделок; у каждого трейдера — своё
+    стойло (треть капитала), все его позиции — в нём, как отдельный счёт
+    (ликвидация — по ценам Hyperliquid, check_slot); минус комиссии OKX и
+    фандинг."""
 
     def __init__(self, a: argparse.Namespace, prices: Prices, instr: dict[str, dict[str, Any]],
                  progress: Callable[[dict[str, Any]], None], funding: Funding | None = None,
@@ -419,7 +424,8 @@ class Replay:
         self.skips: defaultdict[str, int] = defaultdict(int)
         self.leaders: dict[str, list[float]] = {}   # трейдеры — как у живого бота сегодня (pick)
         self.leaders_at = 0                          # начало суток отбора
-        self.acct_t = 0                              # счёт проверен на ликвидацию до этой минуты (check_account)
+        self.slots: dict[str, dict[str, Any]] = {}   # трейдер → его стойло: cap, cash (cap + закрытые), coins
+        self.hl: dict[str, float] = {}               # бумага → последняя цена Hyperliquid (сделки базы)
 
     def pick(self, now: int) -> None:
         """Трейдеры — как у живого бота на сутки момента now: по их сделкам за
@@ -445,17 +451,19 @@ class Replay:
             while batch := rows.fetchmany(5000):
                 for wallet, coin, code, ts, start, sz, side, px, lev, acct in batch:
                     done += 1
+                    if not lv.scanned(str(coin)) or not lv.num(px) > 0:
+                        continue   # спот и HIP-3 не из опроса бот не видит
+                    self.hl[str(coin)] = lv.num(px)   # цена Hyperliquid — по сделке любого кошелька
                     was = start if start is not None else 0 if code in (core.OPEN_LONG, core.OPEN_SHORT) else None
                     after = core.position_after(was, sz, side)
-                    if after is None or was is None or not lv.scanned(str(coin)) or not lv.num(px) > 0:
-                        continue   # спот и HIP-3 не из опроса бот не видит
-                    self.check_account(int(ts) // BAR_MS * BAR_MS)
                     key = (str(wallet), str(coin))
                     cur = self.opens.get(key)
-                    if cur is not None:
+                    if cur is not None and after is not None and was is not None:
                         self.copy_event(cur, after, lv.num(px), int(ts), int(was), int(code or 0))
-                    if after != 0 and (was == 0 or (was > 0) != (after > 0)) and key not in self.opens:
+                    if after and was is not None and (was == 0 or (was > 0) != (after > 0)) and key not in self.opens:
                         self.copy_open(key, after, lv.num(px), int(ts), lv.num(lev), int(lv.num(acct)))
+                    for w in [w for w, slot in self.slots.items() if str(coin) in slot["coins"]]:
+                        self.check_slot(w, int(ts))
                 if time.time() - last_note > 2:
                     last_note = time.time()
                     self.progress({"stage": "повтор", "done": done, "total": total, "trades": len(self.trades),
@@ -466,7 +474,6 @@ class Replay:
         finally:
             con.close()
             self.sig.close()
-        self.check_account(self.px.now_ms // BAR_MS * BAR_MS)
         for cur in list(self.opens.values()):
             self.copy_close(cur, self.px.now_ms, None, "открыта")
         self.px.save()
@@ -477,10 +484,12 @@ class Replay:
         """Его новая позиция → наша копия по его цене px в момент ts. Не
         отобран — не наш трейдер (не считаем); бумаги нет на OKX (или исключена), нет цены OKX, цена OKX
         дальше lv.MATCH_TOL от его (другой актив) или объём меньше минимума —
-        пропуск. Размер — core.copy_size от стойла (трети капитала по закрытым
-        сделкам): кросс — его капитал — наше стойло; изолированная — его доля
-        и плечо (режима его маржи в базе нет — --margin); его капитала нет —
-        5 % стойла × 10×, изолированная. Комиссия входа — тейкера."""
+        пропуск. Размер — core.copy_size от его стойла (одно на трейдера:
+        треть капитала по закрытым сделкам, когда он открыл первую позицию;
+        пока у него есть открытые — то же): кросс — его капитал — наше стойло;
+        изолированная — его доля и плечо (режима его маржи в базе нет —
+        --margin); его капитала нет — 5 % стойла × 10×, изолированная.
+        Комиссия входа — тейкера."""
         wallet, coin = key
         if wallet not in self.leaders:
             return
@@ -498,7 +507,8 @@ class Replay:
             self.skips["other_asset"] += 1
             return
         side, entry = (1 if after > 0 else -1), px / scale
-        cap = self.equity / lv.MAX_OPEN   # стойло — треть капитала
+        slot = self.slots.get(wallet)   # его стойло — треть капитала, когда он открыл первую позицию
+        cap = self.equity / lv.MAX_OPEN if slot is None else slot["cap"]
         cross = self.a.margin == "cross"
         margin, our_lev = core.copy_size(cap, abs(after) / core.NANOS * px, lev, acct / core.NANOS, cross=cross)
         if margin <= 0:
@@ -515,6 +525,9 @@ class Replay:
                            "funding": 0.0, "realized": 0.0, "mae": 0.0, "notional": coins * entry,
                            "lev": our_lev, "margin": coins * entry / our_lev, "slot_cap": cap,
                            "td": "cross" if cross else "isolated"}
+        if slot is None:
+            slot = self.slots[wallet] = {"cap": cap, "cash": cap, "coins": set()}
+        slot["coins"].add(coin)
 
     def copy_event(self, cur: dict[str, Any], after: int, px: float, ts: int, was: int, code: int) -> None:
         """Его сделка по бумаге нашей копии, в момент ts по его цене px: закрыл
@@ -576,51 +589,47 @@ class Replay:
         cur["last_t"] = until
         return last
 
-    def check_account(self, until: int) -> None:
-        """Наша ликвидация, как у OKX, по минутным свечам с прошлой проверки
-        до минуты until (без неё; минуту входа — нет: в ней ход до нашего
-        входа; фандинг — в минуту выплаты). Изолированная — её маржа (минус фандинг) кончилась до
-        поддерживающей MMR: закрыта по цене ликвидации. Кросс — счёт: капитал
-        по закрытым сделкам плюс итог открытых (частичные фиксации минус
-        комиссии и фандинг) без маржи изолированных плюс текущий ход всех
-        кросс-позиций по худшей цене минуты; не больше поддерживающей MMR
-        кросс-позиций — все кросс-позиции закрыты по этим ценам. В минус счёт
-        не уходит (убыток сверх — страховой фонд OKX)."""
-        start, self.acct_t = self.acct_t, max(self.acct_t, until)
-        if not self.opens:
+    def check_slot(self, wallet: str, t: int) -> None:
+        """Наша ликвидация в стойле трейдера wallet — как отдельный счёт, по
+        последним ценам Hyperliquid его бумаг (self.hl, сделки всех кошельков
+        базы; правило владельца 30.11.2026: «нас ликвидирует ровно тогда, когда
+        ликвидировало бы его»). Изолированная — её маржа (минус фандинг)
+        кончилась до поддерживающей MMR: закрыта по цене ликвидации. Кросс —
+        стойло (с закрытыми в нём сделками) плюс итог его открытых позиций
+        (частичные фиксации минус комиссии и фандинг) без маржи изолированных
+        плюс ход кросс-позиций; не больше MMR их номинала — закрыты все его
+        кросс-позиции по этим ценам. Другие стойла не трогает. Фандинг — к
+        моменту проверки."""
+        slot = self.slots[wallet]
+        mine = [self.opens[(wallet, coin)] for coin in sorted(slot["coins"])]
+        price: dict[str, float] = {}
+        for cur in mine:
+            if self.funding is not None and self.funding.between(cur["inst"], cur["last_t"], t):
+                self.copy_mark(cur, t)   # фандинг — до проверки
+            price[cur["coin"]] = self.hl[cur["coin"]] / cur["scale"]
+        for cur in mine:
+            side, coins = cur["side"], cur["coins"]
+            if cur["td"] == "isolated" and coins > 0:   # 0 — шаг лота съел всю копию
+                liq = (cur["avg"] - side * (cur["margin"] - cur["funding"]) / coins) / (1 - side * MMR)
+                if side * (price[cur["coin"]] - liq) <= 0:
+                    self.copy_close(cur, t, liq, "ликвидация")
+        mine = [o for o in mine if (wallet, o["coin"]) in self.opens]
+        cross = [o for o in mine if o["td"] == "cross"]
+        if not cross:
             return
-        for t in range(start, until, BAR_MS):
-            worst: dict[tuple[str, str], float] = {}
-            for key, cur in self.opens.items():   # свечи нет — последнее закрытие (до первой — средняя)
-                if self.funding is not None and self.funding.between(cur["inst"], cur["last_t"], t + BAR_MS):
-                    self.copy_mark(cur, t + BAR_MS)   # фандинг этой минуты — до проверки
-                c = None if t <= cur["entry_t"] // BAR_MS * BAR_MS else self.px.candle(cur["inst"], t)
-                if c is not None:
-                    cur["cl"] = c[4]
-                worst[key] = cur.get("cl", cur["avg"]) if c is None else c[3] if cur["side"] > 0 else c[2]
-            for key, cur in list(self.opens.items()):
-                side, coins = cur["side"], cur["coins"]
-                if cur["td"] == "isolated" and coins > 0:   # 0 — шаг лота съел всю копию
-                    liq = (cur["avg"] - side * (cur["margin"] - cur["funding"]) / coins) / (1 - side * MMR)
-                    if side * (worst[key] - liq) <= 0:
-                        self.copy_close(cur, t, liq, "ликвидация")
-            cross = [(k, o) for k, o in self.opens.items() if o["td"] == "cross"]
-            if not cross:
-                continue
-            cash = self.equity + sum(o["realized"] - o["fees"] - o["funding"] for o in self.opens.values())
-            eq = cash - sum(o["margin"] for o in self.opens.values() if o["td"] == "isolated") \
-                + sum(o["coins"] * o["side"] * (worst[k] - o["avg"]) for k, o in cross)
-            if eq <= MMR * sum(o["coins"] * worst[k] for k, o in cross):
-                for k, o in cross:
-                    self.copy_close(o, t, worst[k], "ликвидация")
-                self.equity = max(self.equity, 0.0)
-            if not self.opens:
-                return
+        eq = slot["cash"] + sum(o["realized"] - o["fees"] - o["funding"] for o in mine) \
+            - sum(o["margin"] for o in mine if o["td"] == "isolated") \
+            + sum(o["coins"] * o["side"] * (price[o["coin"]] - o["avg"]) for o in cross)
+        if eq <= MMR * sum(o["coins"] * price[o["coin"]] for o in cross):
+            for o in cross:
+                self.copy_close(o, t, price[o["coin"]], "ликвидация")
 
     def copy_close(self, cur: dict[str, Any], t: int, px: float | None, why: str) -> None:
         """Выход в момент t по цене px (его; комиссия тейкера) или, если
         позиция осталась открытой к концу данных (px None), — по последнему
-        закрытию свечи (в итог капитала не идёт)."""
+        закрытию свечи (в итог капитала не идёт). Итог — и в стойло трейдера;
+        его последняя позиция закрыта — стойло свободно. Ликвидация — убыток не
+        больше того, что осталось в стойле (сверх — страховой фонд OKX)."""
         side = cur["side"]
         last = self.copy_mark(cur, t)
         if px is None:
@@ -628,6 +637,13 @@ class Replay:
         else:
             cur["fees"] += cur["coins"] * px * self.a.fee_taker / 100
         pnl = cur["realized"] + cur["coins"] * side * (px - cur["avg"]) - cur["fees"] - cur["funding"]
+        slot = self.slots[cur["wallet"]]
+        if why == "ликвидация":
+            pnl = max(pnl, -slot["cash"])
+        slot["cash"] += pnl
+        slot["coins"].discard(cur["coin"])
+        if not slot["coins"]:
+            del self.slots[cur["wallet"]]
         self.trades.append(Trade(cur["coin"], side, cur["entry_t"], t, cur["entry_px"], px, cur["notional"], pnl,
                                  why, cur["mae"], cur["wallet"], cur["fees"], cur["funding"], cur["td"]))
         self.opens.pop((cur["wallet"], cur["coin"]), None)
@@ -705,7 +721,7 @@ def summary(a: argparse.Namespace, rp: Replay, since: int, now: int) -> dict[str
         "verdict": verdict,
         "criteria": crit,
         "period": {"from": since, "to": now},
-        # Каждая копия — в своём стойле (slot_pct % капитала), позиций — сколько угодно: margin_mode — режим
+        # У каждого трейдера — своё стойло (slot_pct % капитала), все его позиции — в нём: margin_mode — режим
         # маржи трейдеров (кросс — его капитал — стойло), плечо — не выше leverage; доливы — до max_margin_pct
         # % стойла; комиссии OKX — вход и выход тейкера, подстройки — мейкера.
         "sizing": {"deposit": a.deposit, "deposit_end": round(rp.equity, 2), "leverage": lv.LEVERAGE,
@@ -819,10 +835,11 @@ def run(a: argparse.Namespace, fetch: Fetch | None = None, now_ms: int | None = 
         f"винрейт {core.TRADER_WINRATE} %, позиции не дольше {core.TRADER_MAX_HOLD_MS // core.DAY_MS} дней, торгуют от "
         f"{core.TRADER_MIN_AGE_DAYS} дней в {core.TRADER_MIN_DAYS} разных днях, без ликвидаций, плюсы ≥ "
         f"{core.TRADER_MIN_PF:g} × минусы); каждая его новая позиция — наша, по его цене в момент его сделки, "
-        f"позиций — сколько угодно, каждая — в своём стойле (треть капитала); маржа — "
+        f"у каждого трейдера — своё стойло (треть капитала), все его позиции — в нём; маржа — "
         f"{'кросс: его капитал — наше стойло' if a.margin == 'cross' else 'изолированная: его доля капитала от стойла'} "
         f"(плечо не выше {lv.LEVERAGE}×); доливы (пока маржа меньше {core.COPY_ADD_MAX * 100:g} % стойла) и "
-        f"частичные закрытия — по его ценам, закрыл {core.COPY_CLOSE_PCT} % — закрываем всё по его цене",
+        f"частичные закрытия — по его ценам, закрыл {core.COPY_CLOSE_PCT} % — закрываем всё по его цене; "
+        f"наша ликвидация — стойло как отдельный счёт, по ценам Hyperliquid (поддерживающая маржа {MMR * 100:g} %)",
         f"Бумаги — {VENUES[venue_name]} ({s['venue']['coins']}, исключено OKX — {s['venue']['blocked']}); "
         f"комиссии OKX {a.fee_taker} / {a.fee_maker} % ({src}); фандинг — {s['funding']:+.2f} $",
         "Весь период: " + line(s["full"]) + f"; комиссии {s['full']['fees']:.2f} $ "

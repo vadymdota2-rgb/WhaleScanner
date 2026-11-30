@@ -4,9 +4,10 @@
 (tools/autotrade_replay.py) — на синтетической базе и поддельных свечах OKX,
 без сети: трейдеры — как у бота сегодня; каждая его новая позиция — наша, по его цене в момент его сделки;
 доливы, частичные закрытия и выход — по его ценам; позиций сколько угодно,
-каждая в своём стойле (треть капитала); кросс — его капитал — стойло,
-изолированная — его доля и плечо; наша ликвидация, как у OKX (кросс — весь
-счёт, изолированная — маржа позиции); комиссии OKX и фандинг; бумаги счёта живого
+у каждого трейдера — своё стойло (треть капитала), все его позиции — в нём;
+кросс — его капитал — стойло,
+изолированная — его доля и плечо; наша ликвидация — стойло как отдельный счёт по
+ценам Hyperliquid (кросс — стойло, изолированная — маржа позиции); комиссии OKX и фандинг; бумаги счёта живого
 бота; ход — в progress.json, итог — summary.json для вкладки; второй прогон —
 из кеша, без сети; сбой сети и порча кеша не остаются навсегда.
 """
@@ -254,9 +255,10 @@ class InfraTest(ReplayBase):
         self.assertEqual(s["skips"], {"entered": 1})
         self.assertEqual((s["full"]["fees"], s["full"]["net"]), (50.25, 449.75), "комиссии входа и выхода тейкера")
         for text in ("Бэктест: сделки отобранных трейдеров, наложенные на бота", "трейдеры — как у бота сегодня, 1 (",
-                     "каждая его новая позиция — наша, по его цене в момент его сделки, позиций — сколько угодно, "
-                     "каждая — в своём стойле (треть капитала); маржа — кросс: его капитал — наше стойло (плечо не выше 10×)",
-                     "закрыл 90 % — закрываем всё по его цене",
+                     "каждая его новая позиция — наша, по его цене в момент его сделки, у каждого трейдера — своё "
+                     "стойло (треть капитала), все его позиции — в нём; маржа — кросс: его капитал — наше стойло (плечо не выше 10×)",
+                     "закрыл 90 % — закрываем всё по его цене; наша ликвидация — стойло как отдельный счёт, по ценам "
+                     "Hyperliquid (поддерживающая маржа 0.5 %)",
                      "Бумаги — все USDT-SWAP OKX (4, исключено OKX — 0); комиссии OKX 0.05 / 0.02 % (оценка)"):
             self.assertIn(text, r["text"])
         with open(os.path.join(self.out, "progress.json"), encoding="utf-8") as f:
@@ -268,7 +270,7 @@ class InfraTest(ReplayBase):
 class CopyAllTest(ReplayBase):
     """Копия всех сделок отобранных трейдеров по их ценам (правило владельца
     29.11.2026): вход, доливы, частичные закрытия и выход — по его ценам в
-    моменты его сделок; позиций сколько угодно, каждая — в своём стойле."""
+    моменты его сделок; у каждого трейдера — своё стойло, все его позиции — в нём."""
 
     def test_enter_and_exit_at_his_prices(self) -> None:
         """Открыл 0,5 BTC по 100 000 при капитале 20 000 (кросс: его капитал —
@@ -445,107 +447,113 @@ class CopyAllTest(ReplayBase):
         self.assertEqual((r["trades"], r["summary"]["data"]["signals"]), ([], 0))
 
 
-class LiquidationTest(ReplayBase):
-    """Наша ликвидация, как у OKX (check_account): кросс держит весь счёт
-    (капитал плюс итог открытых против поддерживающей маржи rp.MMR),
-    изолированная — маржу позиции."""
+class SlotTest(ReplayBase):
+    """Одно стойло на трейдера (правило владельца 30.11.2026): все его
+    позиции — в нём, как отдельный счёт; наша ликвидация — по ценам
+    Hyperliquid (сделки всех кошельков базы): кросс — стойло, изолированная —
+    маржа позиции; другие стойла не трогает."""
 
-    def cross(self, low: float, more: list[tuple] = (), market: dict | None = None, **kw) -> dict:
-        """Кросс 1 BTC по 100 000 (его капитал 20 000 — стойло; номинал 100 000
-        при счёте 60 000), через 10 минут — цена low (BTC и SOL, на 10 минут),
-        через час он вышел по 100 000."""
+    def tick(self, coin: str, ts: int, px: float) -> tuple:
+        """Сделка чужого (не отобранного) кошелька — цена Hyperliquid в момент ts."""
+        return self.his("0xm", coin, ts, 0, 0.01, "B", px)
+
+    def run_his(self, low: float | None, more: list[tuple] = (), market: dict | None = None, **kw) -> dict:
+        """Кросс 1 BTC по 100 000 при его капитале 20 000 (наше стойло 20 000 —
+        номинал 100 000), через 10 минут на Hyperliquid — цена low (None —
+        без сделок), через час он вышел по 100 000."""
         rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 1.0, "B", 100_000.0), *more,
                 self.his("0xt", "BTC", T + 60 * MIN, 1.0, 1.0, "A", 100_000.0)]
-        dip = step_price(100_000, [(T + 10 * MIN, low / 100_000 - 1), (T + 20 * MIN, 0.0)])
-        return self.fresh(rows, lambda c, t: dip(c, t) if c in ("BTC", "SOL") else 100_000.0, market, **kw)
+        if low is not None:
+            rows.append(self.tick("BTC", T + 10 * MIN, low))
+        shutil.rmtree(self.cache, ignore_errors=True)   # цены у каждого прогона свои
+        return self.go(rows, step_price(100_000, []), market, **kw)
 
-    def fresh(self, rows: list[tuple], price, market: dict | None = None, **kw) -> dict:
-        """Прогон с пустым кешем свечей (цены у каждого прогона свои)."""
-        shutil.rmtree(self.cache, ignore_errors=True)
-        return self.go(rows, price, market, **kw)
-
-    def test_cross_holds_the_whole_account(self) -> None:
-        """Кросс: счёт 60 000 − 50 комиссии; ликвидация — когда счёт плюс ход
-        ≤ MMR × номинал: цена ≤ 40 050 / (1 − MMR) ≈ 40 251 (без комиссии
-        была бы ≈ 40 201). 40 300 — провал 59 700 $ (втрое больше стойла)
-        пережит, выход с ним; 40 230 — ликвидация в эту минуту по этой цене,
-        его выход уже не наш. Фандинг 0,2 % (200 $) до провала — из счёта:
-        граница ≈ 40 452, и 40 300 — ликвидация."""
-        self.assertAlmostEqual(40_050 / (1 - rp.MMR), 40_251.256, places=2)
-        [tr] = self.cross(40_300.0)["trades"]
-        self.assertEqual((tr.why, tr.exit_px), ("трейдер вышел", 100_000.0))
-        self.assertAlmostEqual(tr.mae, 59_700.0)
-        r = self.cross(40_230.0)
+    def test_slot_holds_his_whole_account(self) -> None:
+        """Кросс: стойло 20 000 − 50 комиссии; ликвидация — когда стойло плюс
+        ход ≤ MMR × номинал: цена ≤ 80 050 / (1 − MMR) ≈ 80 452 (как у него:
+        его 20 000 при 1 BTC; без комиссии было бы ≈ 80 402). 80 500 —
+        пережили, выход с ним; 80 420 —
+        ликвидация по этой цене в момент сделки на Hyperliquid, его выход уже
+        не наш; капитал счёта (60 000) не помогает. Провал свечей OKX без цены
+        Hyperliquid — не ликвидация."""
+        self.assertAlmostEqual(80_050 / (1 - rp.MMR), 80_452.261, places=2)
+        [tr] = self.run_his(80_500.0)["trades"]
+        self.assertEqual(tr.why, "трейдер вышел")
+        r = self.run_his(80_420.0)
         [tr] = r["trades"]
-        self.assertEqual((tr.why, tr.exit_t, tr.exit_px), ("ликвидация", T + 10 * MIN, 40_230.0))
-        self.assertAlmostEqual(tr.pnl, -59_770 - 100_000 * TAKER - 40_230 * TAKER)
+        self.assertEqual((tr.why, tr.exit_t, tr.exit_px), ("ликвидация", T + 10 * MIN, 80_420.0))
+        self.assertAlmostEqual(tr.pnl, -19_580 - 100_000 * TAKER - 80_420 * TAKER)
         self.assertAlmostEqual(r["summary"]["sizing"]["deposit_end"], 60_000 + tr.pnl, places=2)
-        [tr] = self.cross(40_300.0, market={"funding": [(T + 5 * MIN, 0.002)]})["trades"]
-        self.assertEqual((tr.why, round(tr.funding, 6)), ("ликвидация", 200.0))
+        dip = {"low": lambda c, t: 50_000.0 if t == T + 10 * MIN else 100_000.0}
+        [tr] = self.run_his(None, market=dip)["trades"]
+        self.assertEqual(tr.why, "трейдер вышел")
 
-    def test_account_never_below_zero(self) -> None:
-        """Цена проскочила ликвидацию (20 000): закрыта по ней, убыток больше
-        счёта — счёт 0 (остаток — страховой фонд OKX), дальше входить не на что."""
-        later = [self.his("0xt", "ETH", T + 30 * MIN, 0, 0.5, "B", 100_000.0)]
-        r = self.cross(20_000.0, later)
-        self.assertEqual([(t.coin, t.why, round(t.exit_px, 6)) for t in r["trades"]], [("BTC", "ликвидация", 20_000.0)])
-        self.assertLess(r["trades"][0].pnl, -60_000)
-        self.assertEqual((r["summary"]["sizing"]["deposit_end"], r["skips"]["min_size"]), (0.0, 1))
+    def test_loss_never_above_the_slot(self) -> None:
+        """Цена проскочила ликвидацию (20 000): закрыта по ней, но убыток — не
+        больше стойла (20 000; сверх — страховой фонд OKX)."""
+        r = self.run_his(20_000.0)
+        [tr] = r["trades"]
+        self.assertEqual((tr.why, tr.exit_px, tr.pnl), ("ликвидация", 20_000.0, -20_000.0))
+        self.assertEqual(r["summary"]["sizing"]["deposit_end"], 40_000.0)
 
-    def test_cross_positions_share_the_account(self) -> None:
-        """Две кросс-копии (BTC и SOL, по 100 000) делят один счёт: провал на
-        30 % каждой (60 000 вместе) — ликвидированы обе в одну минуту; одна
-        пережила бы. Маржа изолированной (капитала у него нет — 5 % стойла ×
-        10×: маржа 1 000) у кросса не в счёте: при цене, где без неё счёт
-        жив, с ней — ликвидация."""
-        sol = [self.his("0xt", "SOL", T + MIN, 0, 1.0, "B", 100_000.0)]
-        r = self.cross(70_000.0, sol)
-        self.assertEqual(sorted((t.coin, t.why, t.exit_t) for t in r["trades"]),
-                         [("BTC", "ликвидация", T + 10 * MIN), ("SOL", "ликвидация", T + 10 * MIN)])
-        # счёт 60 000 − 50 − 5 комиссий, у кросса — без 1 000 маржи изолированной (ETH не движется):
-        # граница BTC (100 000 − 58 945) / (1 − MMR) ≈ 41 261; без вычета была бы ≈ 40 256
-        self.assertAlmostEqual(41_055 / (1 - rp.MMR), 41_261.307, places=2)
-        iso = [self.his("0xt", "ETH", T + MIN, 0, 0.1, "B", 100_000.0, acct=0.0)]
-        for low, why in ((40_500.0, "ликвидация"), (41_500.0, "трейдер вышел")):
-            got = {t.coin: (t.why, t.td) for t in self.cross(low, iso)["trades"]}
-            self.assertEqual(got, {"BTC": (why, "cross"), "ETH": ("открыта", "isolated")}, low)
+    def test_his_positions_share_his_slot_only(self) -> None:
+        """Его BTC и SOL (по 0,5 при капитале 20 000 — у нас по 50 000) — в
+        одном стойле 20 000: обе −30 % (−30 000) — ликвидированы обе; одна
+        BTC −30 % (−15 000) — пережили; но если до этого он закрыл сделку в
+        минус 5 000 — стойло меньше, и та же BTC — ликвидация. Позиция другого трейдера (0xu, ETH) —
+        в своём стойле: ликвидация 0xt её не трогает. Стойло — треть капитала
+        на момент его первой позиции: прибыль 0xu до второй позиции 0xt её
+        размер не меняет."""
+        both = [*self.picked("0xu"), self.his("0xt", "SOL", T + MIN, 0, 0.5, "B", 100_000.0),
+                self.his("0xu", "ETH", T + 2 * MIN, 0, 1.0, "B", 100_000.0)]
+        rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 0.5, "B", 100_000.0), *both,
+                self.tick("BTC", T + 10 * MIN, 70_000.0), self.tick("SOL", T + 11 * MIN, 70_000.0)]
+        got = {t.coin: (t.why, t.exit_t) for t in self.go(rows, step_price(100_000, []))["trades"]}
+        self.assertEqual(got, {"BTC": ("ликвидация", T + 11 * MIN), "SOL": ("ликвидация", T + 11 * MIN),
+                               "ETH": ("открыта", NOW)})
+        got = {t.coin: t.why for t in self.go(rows[:-1], step_price(100_000, []))["trades"]}
+        self.assertEqual(got, {"BTC": "открыта", "SOL": "открыта", "ETH": "открыта"})
+        # его закрытая в минус (ETH −10 %: −5 000) — из стойла: тот же провал BTC −30 % — уже ликвидация
+        loss = [self.his("0xt", "ETH", T + MIN, 0, 0.5, "B", 100_000.0),
+                self.his("0xt", "ETH", T + 2 * MIN, 0.5, 0.5, "A", 90_000.0)]
+        rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 0.5, "B", 100_000.0), *loss,
+                self.tick("BTC", T + 10 * MIN, 70_000.0)]
+        got = {t.coin: t.why for t in self.go(rows, step_price(100_000, []))["trades"]}
+        self.assertEqual(got, {"ETH": "трейдер вышел", "BTC": "ликвидация"})
+        rows = [*self.picked(), *self.picked("0xu"), self.his("0xt", "BTC", T, 0, 0.5, "B", 100_000.0),
+                self.his("0xu", "ETH", T + MIN, 0, 1.0, "B", 100_000.0),
+                self.his("0xu", "ETH", T + 2 * MIN, 1.0, 1.0, "A", 110_000.0),
+                self.his("0xt", "SOL", T + 3 * MIN, 0, 0.5, "B", 100_000.0),
+                self.his("0xt", "BTC", T + 4 * MIN, 0.5, 0.5, "A", 100_000.0),
+                self.his("0xt", "SOL", T + 5 * MIN, 0.5, 0.5, "A", 100_000.0),
+                self.his("0xt", "BTC", T + 6 * MIN, 0, 0.5, "B", 100_000.0)]
+        trades = self.go(rows, step_price(100_000, []))["trades"]
+        self.assertEqual([round(t.notional) for t in trades if t.wallet == "0xt"], [50_000, 50_000, 58_160],
+                         "SOL — в стойле 20 000 (не 69 895 / 3); стойло освободилось — новое: 69 795 / 3 × 2,5")
 
     def test_isolated_holds_its_margin(self) -> None:
         """Изолированная (--margin isolated): его маржа 10 000 из 20 000 —
         наша 10 000 × 10× = 1 BTC; ликвидация — цена ≤ 90 000 / (1 − MMR) ≈
-        90 452, закрыта по ней (счёт не помогает). Фандинг 0,2 % (200 $) в
-        минуту после входа — из маржи: граница ≈ 90 653. Он не вышел к концу
-        данных — ликвидация всё равно в свою минуту (по минимуму свечи), а не
-        «открыта»."""
-        [tr] = self.cross(90_500.0, margin="isolated")["trades"]
+        90 452, закрыта по ней. Фандинг 0,2 % (200 $) до проверки — из
+        маржи: граница ≈ 90 653."""
+        [tr] = self.run_his(90_500.0, margin="isolated")["trades"]
         self.assertEqual((tr.why, tr.td), ("трейдер вышел", "isolated"))
-        [tr] = self.cross(90_400.0, margin="isolated")["trades"]
+        [tr] = self.run_his(90_400.0, margin="isolated")["trades"]
         self.assertEqual((tr.why, tr.exit_t), ("ликвидация", T + 10 * MIN))
         self.assertAlmostEqual(tr.exit_px, 90_000 / (1 - rp.MMR))
-        [tr] = self.cross(90_500.0, market={"funding": [(T + 5 * MIN, 0.002)]}, margin="isolated")["trades"]
+        [tr] = self.run_his(90_500.0, market={"funding": [(T + 5 * MIN, 0.002)]}, margin="isolated")["trades"]
         self.assertEqual((tr.why, round(tr.funding, 6)), ("ликвидация", 200.0))
         self.assertAlmostEqual(tr.exit_px, (90_000 + 200) / (1 - rp.MMR))
-        rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 1.0, "B", 100_000.0)]   # он не вышел до конца данных
-        dip = {"low": lambda c, t: 90_400.0 if t == T + 10 * MIN else 100_000.0}   # минимум минуты, не закрытие
-        [tr] = self.fresh(rows, step_price(100_000, []), market=dip, margin="isolated")["trades"]
-        self.assertEqual((tr.why, tr.exit_t), ("ликвидация", T + 10 * MIN))
 
-    def test_short_and_entry_minute(self) -> None:
-        """Шорт — по максимуму свечи: изолированная 1 BTC шорт по 100 000 —
-        граница 110 000 / (1 + MMR) ≈ 109 453. Ход внутри минуты входа (до
-        нас) не ликвидирует."""
-        rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 1.0, "A", 100_000.0),
-                self.his("0xt", "BTC", T + 60 * MIN, -1.0, 1.0, "B", 100_000.0)]
+    def test_short(self) -> None:
+        """Шорт: изолированная 1 BTC по 100 000 — граница 110 000 / (1 + MMR)
+        ≈ 109 453."""
         for high, why in ((109_600.0, "ликвидация"), (109_300.0, "трейдер вышел")):
-            [tr] = self.fresh(rows, step_price(100_000, [(T + 10 * MIN, high / 100_000 - 1), (T + 20 * MIN, 0.0)]),
-                           margin="isolated")["trades"]
+            rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 1.0, "A", 100_000.0),
+                    self.tick("BTC", T + 10 * MIN, high), self.his("0xt", "BTC", T + 60 * MIN, -1.0, 1.0, "B", 100_000.0)]
+            [tr] = self.go(rows, step_price(100_000, []), margin="isolated")["trades"]
             self.assertEqual(tr.why, why, high)
         self.assertAlmostEqual(tr.exit_px, 100_000.0)
-        rows = [*self.picked(), self.his("0xt", "BTC", T + 30_000, 0, 1.0, "B", 100_000.0),
-                self.his("0xt", "BTC", T + 60 * MIN, 1.0, 1.0, "A", 100_000.0)]
-        [tr] = self.fresh(rows, step_price(100_000, []), market={"low": lambda c, t: 50_000.0 if t == T else 99_999.0},
-                       margin="isolated")["trades"]
-        self.assertEqual(tr.why, "трейдер вышел")
 
 
 class CostsTest(ReplayBase):
