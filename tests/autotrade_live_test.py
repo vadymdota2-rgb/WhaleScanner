@@ -1339,10 +1339,12 @@ class JanitorTest(Base):
         live_log = os.path.join(tr.dir, "live.log")
         with open(live_log, "wb") as f:
             f.write(b"x" * (lv.LOG_MAX_BYTES + 1))
+        os.utime(live_log, (self.now / 1000, self.now / 1000))   # свежий: его копия .1 — не «старше 30 дней»
         cache = os.path.join(self.dir, "cache")
         os.makedirs(cache)
         now = self.now / 1000
-        for name, age_days, size in (("old.json", 40, 10), ("a.json", 3, 300 << 20), ("b.json", 1, 300 << 20)):
+        for name, age_days, size in (("replay_funding_OLD.json", 40, 10), ("replay_funding_A.json", 3, 300 << 20),
+                                     ("replay_funding_B.json", 1, 300 << 20)):
             path = os.path.join(cache, name)
             with open(path, "wb") as f:
                 f.truncate(size)
@@ -1353,7 +1355,7 @@ class JanitorTest(Base):
         self.assertFalse(jan.due(now + 1))
         self.assertTrue(os.path.exists(live_log + ".1"))
         self.assertFalse(os.path.exists(live_log))
-        self.assertEqual(sorted(os.listdir(cache)), ["b.json"])  # старше 30 дней и сверх 500 МБ — убраны, старые первыми
+        self.assertEqual(sorted(os.listdir(cache)), ["replay_funding_B.json"])  # старше 30 дней и сверх 500 МБ — убраны, старые первыми
         self.assertEqual(tr.st["janitor"]["rss_mb"], 120.0)
         # Разрослась — просит перезапуск; но не посреди пересчёта и не посреди входа.
         fat = lv.Janitor(self.dir, rss=lambda: lv.RSS_MAX_MB + 1)
@@ -1362,9 +1364,9 @@ class JanitorTest(Base):
         class Busy:
             proc = object()
 
-        os.utime(os.path.join(cache, "b.json"), (now - 40 * 86400, now - 40 * 86400))
+        os.utime(os.path.join(cache, "replay_funding_B.json"), (now - 40 * 86400, now - 40 * 86400))
         self.assertFalse(fat.run(tr, Busy(), now))
-        self.assertTrue(os.path.exists(os.path.join(cache, "b.json")), "кеш во время пересчёта не трогаем")
+        self.assertTrue(os.path.exists(os.path.join(cache, "replay_funding_B.json")), "кеш во время пересчёта не трогаем")
         tr.st["entering"] = {"inst": "X"}
         self.assertFalse(fat.run(tr, None, now))
 
@@ -1372,13 +1374,51 @@ class JanitorTest(Base):
         cache = os.path.join(self.dir, "cache")
         os.makedirs(cache)
         now = self.now / 1000
-        for name, age in (("old.json", 31), ("new.json", 29)):
+        for name, age in (("replay_funding_OLD.json", 31), ("replay_instruments.json", 29), ("replay_funding_NEW.json", 0),
+                          ("replay_BTC-USDT-SWAP_5m.json", 0), ("replay_ETH_1m_mark.json", 1)):
             path = os.path.join(cache, name)
             with open(path, "w") as f:
                 f.write("{}")
             os.utime(path, (now - age * 86400, now - age * 86400))
-        self.assertEqual(lv.Janitor.clean_cache(cache, now), 2)
-        self.assertEqual(os.listdir(cache), ["new.json"])
+        self.assertEqual(lv.Janitor.clean_cache(cache, now), 6, "три файла по 2 байта")
+        self.assertEqual(sorted(os.listdir(cache)), ["replay_funding_NEW.json", "replay_instruments.json"],
+                         "старше 30 дней и не свои (свечи прежних версий бэктеста) — убраны")
+
+    def test_old_data_of_the_module_pruned(self) -> None:
+        """Автоочистка: файлы прежних версий (decisions.jsonl, catalog.json),
+        обрывки записи *.tmp старше часа (свежий — нет: запись идёт),
+        старая копия журнала старше 30 дней, обрывок пересчёта без процесса
+        старше суток; сделки и состояние — не трогаются; журнал друга
+        ротируется раньше (1 МБ)."""
+        tr = self.go()
+        now = self.now / 1000
+        live = tr.dir
+
+        def put(path: str, age_sec: float, size: int = 2) -> str:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(b"x" * size)
+            os.utime(path, (now - age_sec, now - age_sec))
+            return path
+        keep = [put(os.path.join(live, n), 90 * 86400) for n in ("trades.jsonl", "state.json")]
+        keep += [put(os.path.join(live, "state.json.tmp"), 60), put(os.path.join(live, "live.log.1"), 29 * 86400),
+                 put(os.path.join(self.dir, "switch.json"), 90 * 86400)]
+        gone = [put(os.path.join(live, n), 0) for n in ("decisions.jsonl", "catalog.json", "catalog.json.tmp")]
+        gone += [put(os.path.join(self.dir, "accounts.json.tmp"), 2 * 3600),
+                 put(os.path.join(self.dir, "last_run.log.1"), 31 * 86400)]
+        run = os.path.join(self.dir, "run")
+        put(os.path.join(run, "progress.json"), 0)
+        os.utime(run, (now - 2 * 86400, now - 2 * 86400))
+        lv.Janitor(self.dir, rss=lambda: 1.0).run(tr, None, now)
+        self.assertEqual([p for p in keep if not os.path.exists(p)], [], "сделки, состояние, свежий обрывок — на месте")
+        self.assertEqual([p for p in gone if os.path.exists(p)], [])
+        self.assertFalse(os.path.exists(run), "обрывок пересчёта без процесса — убран")
+        friend_log = put(os.path.join(live, "live.log"), 0, lv.FRIEND_LOG_MAX_BYTES + 1)
+        lv.Janitor(self.dir).tidy(tr, now)
+        self.assertTrue(os.path.exists(friend_log), "свой журнал — до 5 МБ")
+        lv.Janitor(self.dir).tidy(tr, now, log_max=lv.FRIEND_LOG_MAX_BYTES)
+        self.assertTrue(os.path.exists(friend_log + ".1") and not os.path.exists(friend_log), "журнал друга — до 1 МБ")
+        lv.Janitor(self.dir, rss=lambda: 1.0).run(None, None, now)   # своего трейдера нет — его каталог всё равно чистится
 
     def test_rss_is_measured(self) -> None:
         self.assertGreater(lv.rss_mb(), 1)
@@ -2656,6 +2696,43 @@ class AccountsTest(Base):
             self.assertEqual(rep.call_count, 2, "сигнал жизни — не реже раза в минуту")
         self.assertEqual(self.friend_state()["heartbeat"], beat + lv.SAVE_BEAT_MS)
 
+    def test_purge_removed_accounts(self) -> None:
+        """Автоочистка счетов друзей: каталог счёта, которого нет в списке, —
+        стереть (ключи — затереть), если он час не менялся; свежий — нет
+        (API как раз добавляет); с позициями бота — нет (только в журнал);
+        список не прочитать — ничего не стираем; у счёта из списка — обрывки
+        записи (*.tmp, и входящего ключа) старше часа."""
+        listed, gone, fresh, held = "0a1b2c3d", "1b2c3d4e", "2c3d4e5f", "3d4e5f60"
+        self.register(listed)
+        root = os.path.join(self.dir, "accounts")
+        for acc in (listed, gone, fresh, held):
+            os.makedirs(os.path.join(root, acc, "live"))
+            for name in ("key.vault", "key.inbox.tmp"):
+                with open(os.path.join(root, acc, name), "wb") as f:
+                    f.write(b"secret")
+        with open(os.path.join(root, held, "live", "state.json"), "w", encoding="utf-8") as f:
+            json.dump({"opens": [{"inst": "BTC-USDT-SWAP"}]}, f)
+        acc = self.accounts()
+        later = lv.time.time() + 10   # свежий каталог (только что создан) — моложе часа
+        for a in (listed, gone, held):
+            for top, _dirs, files in os.walk(os.path.join(root, a)):
+                for n in (top, *(os.path.join(top, x) for x in files)):
+                    os.utime(n, (later - lv.ORPHAN_SEC - 5, later - lv.ORPHAN_SEC - 5))
+        with open(os.path.join(self.dir, "accounts.json"), "w", encoding="utf-8") as f:
+            f.write("{мусор")
+        acc.purge(later)
+        self.assertEqual(sorted(os.listdir(root)), sorted([listed, gone, fresh, held]), "список не прочитать — не стираем")
+        self.register(listed)
+        shredded: list[str] = []
+        real = lv.shred
+        with mock.patch.object(lv, "shred", side_effect=lambda p: (shredded.append(p), real(p))):
+            acc.purge(later)
+        self.assertEqual(sorted(os.listdir(root)), sorted([listed, fresh, held]))
+        self.assertIn(os.path.join(root, gone, "key.vault"), shredded, "ключ удалённого — затёрт, потом стёрт")
+        self.assertTrue(any(f"счёт {held}: нет в списке, но у бота на нём позиции" in x for x in self.logs))
+        self.assertFalse(os.path.exists(os.path.join(root, listed, "key.inbox.tmp")), "обрывок входящего ключа — стёрт")
+        self.assertTrue(os.path.exists(os.path.join(root, listed, "key.vault")), "ключ счёта из списка — на месте")
+
     def test_friend_failure_pauses_only_him_and_registry_guard(self) -> None:
         """Шаг счёта друга упал — в его журнал и пауза ему (минута), не служба;
         список: только id из 8 hex-знаков и не больше ACCOUNTS_MAX."""
@@ -2947,6 +3024,10 @@ class AccountsTest(Base):
         (обновился код) — пул друзей закрывается (идущая работа доделывается)."""
         self.register(self.ACC)
         self.inbox(self.KEY)
+        orphan = os.path.join(self.dir, "accounts", "1b2c3d4e")
+        os.makedirs(orphan)
+        old = lv.time.time() - lv.ORPHAN_SEC - 60
+        os.utime(orphan, (old, old))
         seen: dict[str, object] = {}
         real_step, real_close = lv.Accounts.step, lv.Accounts.close
 
@@ -2968,6 +3049,7 @@ class AccountsTest(Base):
         self.assertTrue(any("ключ OKX друга принят" in e for e in self.friend_state()["events"]),
                         "приём ключа друга (в пуле) доделан до выхода")
         self.assertTrue(callable(seen["tidy"]), "первый круг — очистка и счетов друзей")
+        self.assertFalse(os.path.exists(orphan), "каталог удалённого друга — стёрт автоочисткой")
         self.assertIn("ключ OKX принят", " ".join(self.state()["events"]), "свой счёт — шаг")
         with open(os.path.join(self.dir, "service.json"), encoding="utf-8") as f:
             self.assertTrue(json.load(f)["vault"])

@@ -63,7 +63,7 @@ MUTS = [
     ('            if has:\n                self.key_error[acc]', '            if False:\n                self.key_error[acc]', "друзья: новый ключ не принят — ошибка у работающего"),
     ('                tr.st["error"] = err\n', '                tr.st["error"] = ""\n', "друзья: ошибка нового ключа — во вкладку"),
     ('        friends.close()', '        pass', "служба: выход — пул друзей закрыт"),
-    ('functools.partial(jan.tidy, now=now) if tidy else None', 'None', "служба: очистка и счетов друзей"),
+    ('functools.partial(jan.tidy, now=now, log_max=FRIEND_LOG_MAX_BYTES) if tidy else None', 'None', "служба: очистка и счетов друзей"),
     ('        return self.paths.get(path, 0.0)', '        return 600.0', "общие ответы: OKX — только каталог и цена"),
     ('            return self.hl_ttl\n', '            return 0.0\n', "общие ответы: Hyperliquid — из памяти"),
     ('        self.hl = shared.hl if shared is not None else hl   # позиции трейдеров — одни на все счета', '        self.hl = hl', "друзья: позиции трейдеров — общие"),
@@ -276,8 +276,16 @@ MUTS = [
     ("            except subprocess.TimeoutExpired:\n                pass\n        proc.kill()", "            except subprocess.TimeoutExpired:\n                pass\n            return\n        proc.kill()",
      "не вышел по «Стоп» — kill"),
     ("and ms - num(b.get(\"at\")) < (BLOCK_MS", "and ms - num(b.get(\"at\")) < 10**15 + (BLOCK_MS", "очистка: истёкшие запреты бумаг"),
-    ("            if os.path.getsize(path) > LOG_MAX_BYTES:", "            if False:", "ротация журнала"),
-    ("            if now - mtime > CACHE_MAX_DAYS * 86400:", "            if False:", "кеш старше 30 дней — удаляется"),
+    ("            if os.path.getsize(path) > limit:", "            if False:", "ротация журнала"),
+    ("            if e.name in DEAD_FILES or e.name in (f + \".tmp\" for f in DEAD_FILES) \\", "            if False \\", "очистка: файлы прежних версий и обрывки — убрать"),
+    ("                    or (e.name.endswith(\".tmp\") and age > TMP_MAX_SEC) \\", "                    or (e.name.endswith(\".tmp\")) \\", "очистка: свежий обрывок записи — не трогать"),
+    ("                    or (e.name.endswith(\".log.1\") and age > OLD_LOG_DAYS * 86400):", "                    or (e.name.endswith(\".log.1\")):", "очистка: старая копия журнала — только старше 30 дней"),
+    ("            if now - mtime > CACHE_MAX_DAYS * 86400 or not CACHE_KEEP.fullmatch(os.path.basename(path)):", "            if now - mtime > CACHE_MAX_DAYS * 86400:", "кеш: не свои файлы (свечи прежних версий) — удаляются"),
+    ("            if now - mtime > CACHE_MAX_DAYS * 86400 or not CACHE_KEEP.fullmatch(os.path.basename(path)):", "            if not CACHE_KEEP.fullmatch(os.path.basename(path)):", "кеш старше 30 дней — удаляется"),
+    ("            if isinstance(st, dict) and (st.get(\"opens\") or st.get(\"entering\")):", "            if False:", "очистка друзей: с позициями бота — не стирать"),
+    ("            if running or not self._free(acc) or not self._idle(e.path, now):", "            if running or not self._free(acc):", "очистка друзей: свежий каталог — не стирать"),
+    ("        if not isinstance(rows, list):\n            return\n        listed", "        if not isinstance(rows, list):\n            rows = []\n        listed", "очистка друзей: список не прочитать — ничего не стирать"),
+    ("                    friends.purge(time.time())", "                    pass", "служба: каталоги удалённых друзей — стираются"),
 ]
 
 RP_MUTS = [

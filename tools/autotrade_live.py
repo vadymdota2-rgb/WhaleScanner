@@ -851,6 +851,19 @@ class Backtests:
 
 CLEAN_SEC = 600                    # раз в 10 минут
 LOG_MAX_BYTES = 5 << 20            # live.log больше — в live.log.1 (одна старая копия)
+FRIEND_LOG_MAX_BYTES = 1 << 20     # журнал счёта друга (их до 500) — 1 МБ и одна старая копия: до 1 ГБ на всех, а не 5
+OLD_LOG_DAYS = 30                  # старая копия журнала (live.log.1, last_run.log.1) — не старше
+TMP_MAX_SEC = 3600                 # *.tmp старше часа — обрывок записи после сбоя (служба или API упали посреди)
+ORPHAN_SEC = 3600                  # каталог счёта, которого нет в списке, — стереть, если час не менялся
+RUN_MAX_SEC = 86_400               # недописанный пересчёт (run/) без процесса — убрать через сутки
+# Файлы прежних версий модуля — их больше никто не пишет и не читает
+# (decisions.jsonl рос без предела; catalog.json — до 01.12.2026).
+DEAD_FILES = ("decisions.jsonl", "catalog.json")
+# Кеш бэктеста сейчас — только каталог и ставки фандинга OKX; остальное
+# (свечи прежних версий бэктеста) — мёртвое.
+CACHE_KEEP = re.compile(r"replay_instruments\.json|replay_funding_[A-Za-z0-9_-]+\.json")
+# Файлы с ключом OKX (открытым или зашифрованным): перед удалением — затереть.
+KEY_FILES = ("key.inbox", "key.inbox.tmp", "key.next", "key.next.tmp", "key.vault", "key.vault.tmp")
 CACHE_MAX_DAYS = 30                # кеш бэктеста (каталог и ставки OKX) — не старше
 CACHE_MAX_BYTES = 500 << 20        # и не больше 500 МБ (старые — первыми)
 RSS_MAX_MB = 550                   # служба (без бэктеста; с 500 счетами друзей) больше — перезапуск через systemd (550 + бэктест 1200 < MemoryMax 1792)
@@ -865,9 +878,23 @@ def rss_mb() -> float:
         return 0.0
 
 
+def shred(path: str) -> None:
+    """Файл с ключом — затереть нулями и удалить (нет — ничего)."""
+    with contextlib.suppress(OSError):
+        size = os.path.getsize(path)
+        with open(path, "r+b") as f:
+            f.write(b"\0" * size)
+    with contextlib.suppress(OSError):
+        os.remove(path)
+
+
 class Janitor:
-    """Раз в 10 минут: истёкшие запреты бумаг — убрать; журнал — с ротацией; кеш бэктеста — не старше 30 дней и не больше 500 МБ
-    (не во время пересчёта); сборка мусора. Если служба всё равно разрослась
+    """Раз в 10 минут: истёкшие запреты бумаг — убрать; журнал — с ротацией
+    (старая копия — не старше OLD_LOG_DAYS); мёртвые файлы прежних версий,
+    обрывки записи (*.tmp старше часа) и недописанный пересчёт — убрать; кеш
+    бэктеста — только свои файлы, не старше 30 дней и не больше 500 МБ
+    (не во время пересчёта); сборка мусора. Сделки (trades.jsonl) не
+    трогаются — это история счёта. Если служба всё равно разрослась
     больше RSS_MAX_MB — выход: systemd поднимет её заново (позиция — на
     бирже, состояние — в файле, ничего не теряется)."""
 
@@ -885,18 +912,27 @@ class Janitor:
         self.last = now
         if tr is not None:
             self.tidy(tr, now)
+        else:
+            self.prune(os.path.join(self.dir, "live"), now)   # своего трейдера нет — его каталог всё равно чистим
         busy = bts is not None and bts.proc is not None   # идёт пересчёт — его лог и кеш не трогаем
         if not busy:
             self.rotate(os.path.join(self.dir, "last_run.log"))
+            self.prune(self.dir, now)
             self.clean_cache(os.path.join(self.dir, "cache"), now)
+            run = os.path.join(self.dir, "run")
+            with contextlib.suppress(OSError):
+                if now - os.path.getmtime(run) > RUN_MAX_SEC:
+                    shutil.rmtree(run, ignore_errors=True)   # служба упала посреди пересчёта — его обрывок
         gc.collect()
         mb = self.rss()
         if tr is not None:
             tr.st["janitor"] = {"at": int(now * 1000), "rss_mb": round(mb, 1)}
         return mb > RSS_MAX_MB and not busy and (tr is None or "entering" not in tr.st)
 
-    def tidy(self, tr: Trader, now: float) -> None:
-        """Счёт (свой и каждого друга): истёкшие запреты бумаг и паузы — убрать, журнал — с ротацией."""
+    def tidy(self, tr: Trader, now: float, log_max: int = LOG_MAX_BYTES) -> None:
+        """Счёт (свой и каждого друга): истёкшие запреты бумаг и паузы — убрать,
+        журнал — с ротацией (log_max: у друга — меньше), мёртвые и старые файлы
+        каталога — убрать."""
         # Истёкшие запреты бумаг (15 минут — сбой, неделя — OKX не даёт) — убрать.
         blocked = tr.st.get("blocked")
         ms = int(now * 1000)
@@ -906,20 +942,48 @@ class Janitor:
         mb = tr.st.get("market_block")
         tr.st["market_block"] = {k: v for k, v in mb.items() if isinstance(v, dict) and ms - num(v.get("at")) < MARKET_PAUSE_MS} \
             if isinstance(mb, dict) else {}
-        self.rotate(os.path.join(tr.dir, "live.log"))
+        self.rotate(os.path.join(tr.dir, "live.log"), log_max)
+        self.prune(tr.dir, now)
 
     @staticmethod
-    def rotate(path: str) -> None:
+    def rotate(path: str, limit: int = LOG_MAX_BYTES) -> None:
         try:
-            if os.path.getsize(path) > LOG_MAX_BYTES:
+            if os.path.getsize(path) > limit:
                 os.replace(path, path + ".1")
         except OSError:
             pass
 
     @staticmethod
+    def prune(folder: str, now: float) -> int:
+        """Файлы каталога (без подкаталогов): прежних версий (DEAD_FILES),
+        обрывки записи *.tmp старше TMP_MAX_SEC (с ключом — затереть), старая
+        копия журнала (*.log.1) старше OLD_LOG_DAYS. Сколько удалено."""
+        try:
+            files = [e for e in os.scandir(folder) if e.is_file(follow_symlinks=False)]
+        except OSError:
+            return 0
+        gone = 0
+        for e in files:
+            try:
+                age = now - e.stat(follow_symlinks=False).st_mtime
+            except OSError:
+                continue
+            if e.name in DEAD_FILES or e.name in (f + ".tmp" for f in DEAD_FILES) \
+                    or (e.name.endswith(".tmp") and age > TMP_MAX_SEC) \
+                    or (e.name.endswith(".log.1") and age > OLD_LOG_DAYS * 86400):
+                if e.name in KEY_FILES:
+                    shred(e.path)
+                else:
+                    with contextlib.suppress(OSError):
+                        os.remove(e.path)
+                gone += 1
+        return gone
+
+    @staticmethod
     def clean_cache(cache: str, now: float) -> int:
-        """Кеш бэктеста: старше 30 дней — удалить; всё равно больше
-        500 МБ — удалять самые старые. Сколько байт освобождено."""
+        """Кеш бэктеста: не свой файл (CACHE_KEEP) или старше 30 дней —
+        удалить; всё равно больше 500 МБ — удалять самые старые. Сколько байт
+        освобождено."""
         try:
             files = [(e.stat().st_mtime, e.stat().st_size, e.path) for e in os.scandir(cache) if e.is_file()]
         except OSError:
@@ -927,7 +991,8 @@ class Janitor:
         freed = 0
         keep = []
         for mtime, size, path in sorted(files):
-            if now - mtime > CACHE_MAX_DAYS * 86400:
+            # Не свой файл (свечи прежних версий бэктеста) или старше 30 дней — удалить.
+            if now - mtime > CACHE_MAX_DAYS * 86400 or not CACHE_KEEP.fullmatch(os.path.basename(path)):
                 try:
                     os.remove(path)
                     freed += size
@@ -2226,7 +2291,7 @@ class Accounts:
             return False
         if self.vault is None:
             self._fail(acc, f"нет {VAULT_ENV} в /etc/whale-autotrade.env — ключ друга не сохранён "
-                            "(sudo bash tools/autotrade-install.sh создаст его), впишите ключ заново")
+                            "(sudo bash /home/vadymdota2/WhaleScanner/tools/autotrade-install.sh создаст его), впишите ключ заново")
             return False
         write_private(os.path.join(self.home(acc), "key.next"),
                       seal(self.vault, json.dumps({k: got[k] for k in fields}).encode()))
@@ -2403,6 +2468,63 @@ class Accounts:
         for acc in todo:
             if self._free(acc):
                 self._submit(acc, one)
+
+    def purge(self, now: float) -> None:
+        """Автоочистка счетов друзей (раз в 10 минут, вместе с Janitor):
+        каталог счёта, которого нет в списке (удалён, а каталог остался:
+        API упал посреди удаления или добавления), — стереть, если он час не
+        менялся (ключи — затереть); каталоги счетов из списка — обрывки
+        записи (*.tmp, в т. ч. входящего ключа). Список не прочитать — ничего
+        не стираем (порча файла не должна стереть всех друзей); у
+        «удалённого» счёта есть позиции бота — не стираем, а пишем в журнал."""
+        try:
+            with open(os.path.join(self.dir, "accounts.json"), encoding="utf-8") as f:
+                got = json.load(f)
+        except (OSError, ValueError):
+            return
+        rows = got.get("accounts") if isinstance(got, dict) else None
+        if not isinstance(rows, list):
+            return
+        listed = {str(r.get("id")) for r in rows if isinstance(r, dict)}
+        root = os.path.join(self.dir, "accounts")
+        try:
+            homes = [e for e in os.scandir(root) if e.is_dir(follow_symlinks=False) and ACCOUNT_ID.fullmatch(e.name)]
+        except OSError:
+            return
+        for e in homes:
+            acc = e.name
+            if acc in listed:
+                Janitor.prune(e.path, now)
+                continue
+            with self._lock:
+                running = acc in self.traders
+            if running or not self._free(acc) or not self._idle(e.path, now):
+                continue
+            try:
+                with open(os.path.join(e.path, "live", "state.json"), encoding="utf-8") as f:
+                    st = json.load(f)
+            except (OSError, ValueError):
+                st = {}
+            if isinstance(st, dict) and (st.get("opens") or st.get("entering")):
+                self._log(f"[AUTO-LIVE] счёт {acc}: нет в списке, но у бота на нём позиции — каталог не стёрт")
+                continue
+            for k in KEY_FILES:
+                shred(os.path.join(e.path, k))
+            shutil.rmtree(e.path, ignore_errors=True)
+            self.retry_at.pop(acc, None)
+            with self._lock:
+                self.paused.pop(acc, None)
+            self._log(f"[AUTO-LIVE] счёт {acc}: каталог удалённого счёта стёрт (ключи затёрты)")
+
+    @staticmethod
+    def _idle(path: str, now: float) -> bool:
+        """Каталог (с подкаталогами) не менялся дольше ORPHAN_SEC."""
+        for top, dirs, files in os.walk(path):
+            for n in (top, *(os.path.join(top, x) for x in (*dirs, *files))):
+                with contextlib.suppress(OSError):
+                    if now - os.path.getmtime(n) < ORPHAN_SEC:
+                        return False
+        return True
 
     def wait(self) -> None:
         """Дождаться всей работы в пуле (тесты; выход службы — close)."""
@@ -2595,7 +2717,9 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 # Счета друзей — в пуле, цикл их не ждёт (свой счёт — каждые POLL_SEC при любом их числе).
                 friends.refresh(time.time())
-                friends.step(time.time(), functools.partial(jan.tidy, now=now) if tidy else None)
+                friends.step(time.time(), functools.partial(jan.tidy, now=now, log_max=FRIEND_LOG_MAX_BYTES) if tidy else None)
+                if tidy:
+                    friends.purge(time.time())
             except Exception as e:  # noqa: BLE001 — счета друзей не должны ронять свой счёт
                 note(f"счета друзей: {e}")
             write_beat(a.dir, friends)
