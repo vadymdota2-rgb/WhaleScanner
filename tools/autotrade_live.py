@@ -840,18 +840,21 @@ class Janitor:
     def due(self, now: float) -> bool:
         return now - self.last >= CLEAN_SEC
 
-    def run(self, tr: Trader, bts: Backtests | None, now: float) -> bool:
-        """Очистка; True — пора перезапуститься (память не вернулась)."""
+    def run(self, tr: Trader | None, bts: Backtests | None, now: float) -> bool:
+        """Очистка; True — пора перезапуститься (память не вернулась). Своего
+        счёта может не быть (ключ не принят) — служба ведёт счета друзей."""
         self.last = now
-        self.tidy(tr, now)
+        if tr is not None:
+            self.tidy(tr, now)
         busy = bts is not None and bts.proc is not None   # идёт пересчёт — его лог и кеш не трогаем
         if not busy:
             self.rotate(os.path.join(self.dir, "last_run.log"))
             self.clean_cache(os.path.join(self.dir, "cache"), now)
         gc.collect()
         mb = self.rss()
-        tr.st["janitor"] = {"at": int(now * 1000), "rss_mb": round(mb, 1)}
-        return mb > RSS_MAX_MB and not busy and "entering" not in tr.st
+        if tr is not None:
+            tr.st["janitor"] = {"at": int(now * 1000), "rss_mb": round(mb, 1)}
+        return mb > RSS_MAX_MB and not busy and (tr is None or "entering" not in tr.st)
 
     def tidy(self, tr: Trader, now: float) -> None:
         """Счёт (свой и каждого друга): истёкшие запреты бумаг и паузы — убрать, журнал — с ротацией."""
@@ -2063,6 +2066,12 @@ class Accounts:
         self.traders: dict[str, Trader] = {}
         self.tried: dict[str, float] = {}     # счёт → когда пробовали принять ключ
         self.paused: dict[str, float] = {}    # счёт → до какого времени пауза после сбоя шага
+        # Один счёт OKX — один трейдер: свой (owner_uid) и друзей (uids) — по
+        # uid счёта OKX; второй трейдер на том же счёте считал бы позиции
+        # первого своими (метка ордеров одна) — путаница и двойные сделки.
+        self.owner_uid = ""
+        self.uids: dict[str, str] = {}
+        self._uid_lock = threading.Lock()
 
     def registry(self) -> dict[str, str]:
         """Счета друзей из accounts.json: {id: имя}; порча, чужие id — без них."""
@@ -2106,6 +2115,7 @@ class Accounts:
                     f.write(b"\0" * size)
                 os.remove(inbox)
         self.traders.pop(acc, None)
+        self.uids.pop(acc, None)
         self.tried.pop(acc, None)
         fields = ("key", "secret", "passphrase")
         if not (isinstance(got, dict) and all(isinstance(got.get(k), str) and 0 < len(got[k]) <= 128
@@ -2122,7 +2132,15 @@ class Accounts:
         return True
 
     def _build(self, acc: str) -> None:
-        """Трейдер счёта друга: ключ из хранилища, адрес OKX, права ключа."""
+        """Трейдер счёта друга; неожиданный сбой — во вкладку друга, повтор позже."""
+        try:
+            self._build_one(acc)
+        except Exception as e:  # noqa: BLE001 — один счёт не должен ронять приём других
+            self._fail(acc, f"счёт не запущен: {e}"[:300])
+
+    def _build_one(self, acc: str) -> None:
+        """Трейдер счёта друга: ключ из хранилища, адрес OKX, права ключа, свой
+        ли это счёт OKX (не владельца и не другого друга)."""
         path = os.path.join(self.home(acc), "key.vault")
         if not os.path.exists(path):
             self._fail(acc, "ключ OKX не задан")
@@ -2145,7 +2163,8 @@ class Accounts:
         tr = Trader(okx, self.sig, self.home(acc), self.clock, self._log, self.hl)
         try:
             tr.st["base"] = okx.detect(str(tr.st.get("base") or ""))
-            perm = str(okx.config().get("perm") or "")
+            cfg = okx.config()
+            perm, uid = str(cfg.get("perm") or ""), str(cfg.get("uid") or "")
         except (OkxError, OSError) as e:
             tr.st["error"] = f"ключ OKX друга не принят: {e}"[:300]
             tr.event(tr.st["error"])
@@ -2156,8 +2175,28 @@ class Accounts:
             tr.event(tr.st["error"])
             tr.save()
             return
+        prev = str(tr.st.get("uid") or "")
+        if prev and uid and prev != uid and tr.st["opens"]:
+            tr.st["error"] = ("ключ — от другого счёта OKX, а на прежнем у бота есть позиции: верните прежний ключ "
+                              "или закройте их там сами")
+            tr.event(tr.st["error"])
+            tr.save()
+            return
+        with self._uid_lock:
+            if uid and (uid == self.owner_uid or uid in {u for a, u in self.uids.items() if a != acc}):
+                tr.st["error"] = ("этот счёт OKX уже подключён (ваш или другого друга) — два трейдера на одном счёте "
+                                  "путали бы позиции; нужен ключ его собственного счёта")
+                tr.event(tr.st["error"])
+                tr.save()
+                return
+            if uid:
+                self.uids[acc] = uid
+        tr.st["uid"] = uid
         tr.st["error"] = ""
         tr.event(f"ключ OKX друга принят: {tr.st['base']}; права: {perm or '?'}")
+        if not str(cfg.get("ip") or "").strip():
+            tr.event("внимание: ключ без привязки к IP — привяжите его к IP сервера (без привязки ключ "
+                     "с правом торговли OKX отключает через 14 дней простоя)")
         tr.save()
         self.traders[acc] = tr
 
@@ -2168,6 +2207,7 @@ class Accounts:
         reg = self.registry()
         for acc in [a for a in self.traders if a not in reg]:
             self.traders.pop(acc)
+            self.uids.pop(acc, None)
             self._log(f"[AUTO-LIVE] счёт {acc} удалён владельцем — бот его больше не ведёт")
         todo: list[str] = []
         for acc in reg:
@@ -2231,7 +2271,7 @@ def mtimes(paths: list[str]) -> list[float]:
     return [os.path.getmtime(p) if os.path.exists(p) else 0.0 for p in paths]
 
 
-def code_updated(me: list[str], stamp: list[float], bts: Backtests, tr: Trader) -> bool:
+def code_updated(me: list[str], stamp: list[float], bts: Backtests, tr: Trader | None) -> bool:
     """Код обновился (автодеплой) — True: выйти, systemd поднимет с новым.
     Идущий пересчёт — остановить и заказать заново (новая служба начнёт его
     новым кодом)."""
@@ -2239,42 +2279,27 @@ def code_updated(me: list[str], stamp: list[float], bts: Backtests, tr: Trader) 
         return False
     if bts.proc is not None:
         bts.restart_for_update()
-    tr.event("код обновился — перезапуск")
-    tr.save()
+    if tr is not None:
+        tr.event("код обновился — перезапуск")
+        tr.save()
     return True
 
 
-def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Копирование трейдеров Hyperliquid — реальная торговля на OKX")
-    ap.add_argument("--db", default=os.environ.get("WHALE_HL_DB_FILE", "hyperliquid.db"), help="база бота (только чтение)")
-    ap.add_argument("--dir", default=os.environ.get("WT_AUTOTRADE_DIR")
-                    or os.path.expanduser("~/WalletTracker/autotrade_data"), help="каталог модуля")
-    a = ap.parse_args(argv)
-    os.umask(0o077)  # состояние и журнал — только владельцу службы (позиции, капитал)
-    live_dir = os.path.join(a.dir, "live")
-    with contextlib.suppress(OSError):  # созданные до umask — тоже только владельцу
-        for e in os.scandir(live_dir):
-            if e.is_file(follow_symlinks=False):
-                os.chmod(e.path, 0o600)
+def owner_trader(data_dir: str, sig: Signals, shared: Shared, friends: Accounts | None = None) -> Trader | None:
+    """Свой счёт (ключ из окружения службы): трейдер или None — ключа нет или
+    он не принят (ошибка — во вкладку). Тот же счёт OKX уже подключён как
+    счёт друга — свой не запускаем (два трейдера на одном счёте)."""
     key, secret, pw = (os.environ.get(k, "") for k in ("OKX_API_KEY", "OKX_API_SECRET", "OKX_API_PASSPHRASE"))
-    os.makedirs(os.path.join(a.dir, "live"), exist_ok=True)
+    os.makedirs(os.path.join(data_dir, "live"), exist_ok=True)
     if not (key and secret and pw):
         msg = "нет ключа OKX (OKX_API_KEY, OKX_API_SECRET, OKX_API_PASSPHRASE в /etc/whale-autotrade.env)"
-        tmp = os.path.join(a.dir, "live", "state.json.tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"error": msg, "heartbeat": now_ms(), "opens": [], "events": []}, f,
-                      ensure_ascii=False)
-        os.replace(tmp, os.path.join(a.dir, "live", "state.json"))
+        write_private(os.path.join(data_dir, "live", "state.json"), json.dumps(
+            {"error": msg, "heartbeat": now_ms(), "opens": [], "events": []}, ensure_ascii=False).encode())
         print(f"[AUTO-LIVE] {msg}", flush=True)
-        time.sleep(300)  # служба перезапустится — проверит снова
-        return 1
-    shared = Shared()   # Hyperliquid и публичный OKX — один запрос на все счета
+        return None
     okx = Okx(key, secret, pw, os.environ.get("OKX_SIMULATED") == "1", shared=shared)
     del key, secret, pw
-    sig = Signals(a.db)   # один на все счета: отбор на сутки — общий
-    tr = Trader(okx, sig, a.dir, hl=shared.hl)
-    friends = Accounts(a.dir, sig, vault_key(os.environ), os.environ.get("OKX_SIMULATED") == "1",
-                       shared=shared, workers=ACCOUNT_WORKERS)
+    tr = Trader(okx, sig, data_dir, hl=shared.hl)
     try:
         base = okx.detect(os.environ.get("OKX_API_BASE", "") or str(tr.st.get("base") or ""))
         tr.st["base"] = base
@@ -2292,48 +2317,116 @@ def main(argv: list[str] | None = None) -> int:
         tr.st["error"] = str(e)[:300]
         tr.event(f"ключ OKX не принят: {e}")
         tr.save()
+        return None
+    uid = str(cfg.get("uid") or "")
+    if friends is not None:
+        with friends._uid_lock:
+            if uid and uid in friends.uids.values():
+                tr.st["error"] = "этот счёт OKX уже подключён как счёт друга — свой счёт не запущен (два трейдера на одном счёте)"
+                tr.event(tr.st["error"])
+                tr.save()
+                return None
+            friends.owner_uid = uid
+    tr.st["uid"] = uid
+    tr.event(f"старт ({'демо-счёт' if okx.simulated else 'РЕАЛЬНЫЙ счёт'})")
+    return tr
+
+
+def write_beat(data_dir: str, friends: Accounts) -> None:
+    """Сигнал жизни службы для API (service.json): жива ли и есть ли ключ
+    хранилища — без них API ключ друга не принимает (не лежать ему открытым
+    во входящем, пока службы нет)."""
+    with contextlib.suppress(OSError):
+        write_private(os.path.join(data_dir, "service.json"),
+                      json.dumps({"at": now_ms(), "vault": friends.vault is not None}).encode())
+
+
+def switch_on(data_dir: str) -> bool:
+    """«Старт» своего счёта (switch.json) — и без трейдера (ключ не принят)."""
+    try:
+        with open(os.path.join(data_dir, "switch.json"), encoding="utf-8") as f:
+            got = json.load(f)
+    except (OSError, ValueError):
+        return False
+    return isinstance(got, dict) and got.get("on") is True
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Копирование трейдеров Hyperliquid — реальная торговля на OKX")
+    ap.add_argument("--db", default=os.environ.get("WHALE_HL_DB_FILE", "hyperliquid.db"), help="база бота (только чтение)")
+    ap.add_argument("--dir", default=os.environ.get("WT_AUTOTRADE_DIR")
+                    or os.path.expanduser("~/WalletTracker/autotrade_data"), help="каталог модуля")
+    a = ap.parse_args(argv)
+    os.umask(0o077)  # состояние и журнал — только владельцу службы (позиции, капитал)
+    live_dir = os.path.join(a.dir, "live")
+    with contextlib.suppress(OSError):  # созданные до umask — тоже только владельцу
+        for e in os.scandir(live_dir):
+            if e.is_file(follow_symlinks=False):
+                os.chmod(e.path, 0o600)
+    shared = Shared()   # Hyperliquid и публичный OKX — один запрос на все счета
+    sig = Signals(a.db)   # один на все счета: отбор на сутки — общий
+    friends = Accounts(a.dir, sig, vault_key(os.environ), os.environ.get("OKX_SIMULATED") == "1",
+                       shared=shared, workers=ACCOUNT_WORKERS)
+    tr = owner_trader(a.dir, sig, shared, friends)
+    if tr is None and not friends.registry():
         time.sleep(300)  # служба перезапустится и попробует снова
         return 1
+    # Свой ключ не принят, а друзья есть — служба ведёт их (их позиции не
+    # бросаем), свой счёт пробует снова раз в ACCOUNT_RETRY_SEC.
+    owner_at = time.time()
     # Код обновился (и торговли, и бэктеста) — перезапуск службы.
     me = [os.path.abspath(__file__), core.__file__, os.path.join(os.path.dirname(os.path.abspath(__file__)), "autotrade_replay.py")]
     stamp = mtimes(me)
     # Вход, начатый до перезапуска и не записанный, разберёт первая сверка шага
     # (resolve_entering; своя позиция без записи — find_own по метке ордера).
-    tr.event(f"старт ({'демо-счёт' if okx.simulated else 'РЕАЛЬНЫЙ счёт'})")
     bts = Backtests(a.dir, a.db)
     jan = Janitor(a.dir)
-    fails = 0
+    fails, pause_until = 0, 0.0
+
+    def note(text: str) -> None:
+        if tr is not None:
+            tr.event(text)
+        else:
+            print(f"[AUTO-LIVE] {text}", flush=True)
     while True:
-        if jan.due(time.time()):
+        now = time.time()
+        if tr is None and now - owner_at >= ACCOUNT_RETRY_SEC:
+            owner_at = now
+            tr = owner_trader(a.dir, sig, shared, friends)
+        if jan.due(now):
             try:
                 for ftr in friends.traders.values():
-                    jan.tidy(ftr, time.time())
-                if jan.run(tr, bts, time.time()):
-                    tr.event(f"служба заняла {tr.st['janitor']['rss_mb']:.0f} МБ (больше {RSS_MAX_MB}) — перезапуск")
-                    tr.save()
+                    jan.tidy(ftr, now)
+                if jan.run(tr, bts, now):
+                    note(f"служба заняла больше {RSS_MAX_MB} МБ — перезапуск")
+                    if tr is not None:
+                        tr.save()
                     return 0
             except Exception as e:  # noqa: BLE001 — очистка не должна ронять торговлю
-                tr.event(f"очистка: {e}")
+                note(f"очистка: {e}")
         try:
-            bts.tick(tr.is_on())
+            bts.tick(switch_on(a.dir))
         except Exception as e:  # noqa: BLE001 — сбой бэктеста не должен ронять торговлю
-            tr.event(f"бэктест: {e}")
-        try:
-            tr.step()
-            tr.st["error"] = ""
-            fails = 0
-        except Exception as e:  # noqa: BLE001 — шаг не должен ронять службу: сбой — в журнал и пауза
-            fails += 1
-            tr.st["error"] = str(e)[:300]
-            tr.event(f"сбой: {e}")
-            with contextlib.suppress(OSError):
-                tr.save()
-            time.sleep(min(300, 5 * 2 ** min(fails, 6)))
+            note(f"бэктест: {e}")
+        if tr is not None and now >= pause_until:
+            try:
+                tr.step()
+                tr.st["error"] = ""
+                fails = 0
+            except Exception as e:  # noqa: BLE001 — шаг не должен ронять службу: сбой — в журнал и пауза
+                fails += 1
+                tr.st["error"] = str(e)[:300]
+                tr.event(f"сбой: {e}")
+                with contextlib.suppress(OSError):
+                    tr.save()
+                # Пауза — только своему счёту: счета друзей идут дальше.
+                pause_until = now + min(300, 5 * 2 ** min(fails, 6))
         try:
             friends.refresh(time.time())
             friends.step(time.time())
         except Exception as e:  # noqa: BLE001 — счета друзей не должны ронять свой счёт
-            tr.event(f"счета друзей: {e}")
+            note(f"счета друзей: {e}")
+        write_beat(a.dir, friends)
         if code_updated(me, stamp, bts, tr):
             return 0
         time.sleep(POLL_SEC)

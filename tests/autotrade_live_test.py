@@ -76,6 +76,8 @@ class FakeOkx:
         self.ask: dict[str, float] = {}
         self.rest = False                  # лимиты мейкера висят (не исполняются сразу)
         self.perm = "read_only,trade"      # права ключа (account/config)
+        self.uid: str | None = None        # uid счёта OKX (account/config)
+        self.ip: str | None = None         # привязка ключа к IP (account/config)
 
     def __call__(self, method: str, url: str, headers: dict, body: bytes | None):
         u = urllib.parse.urlparse(url)
@@ -92,7 +94,8 @@ class FakeOkx:
             return ok([{"instId": q["instId"], "last": str(last), "bidPx": str(self.bid.get(q["instId"], last)),
                         "askPx": str(self.ask.get(q["instId"], last))}])
         if p == "/api/v5/account/config":
-            return ok([{"posMode": self.pos_mode, "acctLv": "2", "perm": self.perm}])
+            return ok([{"posMode": self.pos_mode, "acctLv": "2", "perm": self.perm,
+                        **{k: v for k, v in (("uid", self.uid), ("ip", self.ip)) if v is not None}}])
         if p == "/api/v5/account/balance":
             return ok([{"totalEq": str(self.eq)}])
         if p == "/api/v5/account/positions":
@@ -2472,7 +2475,7 @@ class AccountsTest(Base):
         self.assertEqual(json.loads(lv.unseal(self.VAULT, raw)), self.KEY)
         tr = acc.traders[self.ACC]
         self.assertEqual(tr.dir, os.path.join(self.home, "live"))
-        self.assertIn("ключ OKX друга принят", self.friend_state()["events"][-1])
+        self.assertTrue(any("ключ OKX друга принят" in e for e in self.friend_state()["events"]))
         self.assertFalse(any("FRIEND" in x for x in self.logs), "ключ — не в журнал")
         tr.scan_pos = PrimedScan()
         self.his("0xt", "BTC", 0, 0.5, "B", 100_000.0, ago=MIN)
@@ -2652,6 +2655,93 @@ class AccountsTest(Base):
         okx.equity()
         got = [c[1] for c in self.ex.calls[before:]]
         self.assertEqual(got, ["/api/v5/market/ticker", "/api/v5/account/balance", "/api/v5/account/balance"])
+
+    def test_one_okx_account_one_trader(self) -> None:
+        """Один счёт OKX — один трейдер: ключ счёта владельца или уже
+        подключённого друга — нет (метка ордеров одна — путали бы позиции);
+        новый ключ от другого счёта, когда на прежнем у бота позиции, — нет;
+        ключ без привязки к IP — предупреждение; неожиданный сбой приёма —
+        во вкладку друга, а не падение службы."""
+        other = "1b2c3d4e"
+        self.register(self.ACC, other)
+        self.ex.uid, self.ex.ip = "777", "1.2.3.4"
+        acc = self.accounts()
+        acc.owner_uid = "777"
+        self.inbox(self.KEY)
+        acc.refresh(0.0)
+        self.assertEqual(acc.traders, {})
+        self.assertIn("уже подключён", self.friend_state()["error"])
+        acc.owner_uid = "1"
+        acc.refresh(300.0)
+        self.assertEqual(list(acc.traders), [self.ACC])
+        self.assertFalse(any("без привязки к IP" in e for e in self.friend_state()["events"]))
+        os.makedirs(os.path.join(self.dir, "accounts", other), exist_ok=True)
+        with open(os.path.join(self.dir, "accounts", other, "key.inbox"), "w", encoding="utf-8") as f:
+            json.dump(self.KEY, f)
+        acc.refresh(300.0)
+        self.assertEqual(list(acc.traders), [self.ACC], "тот же счёт у второго друга — нет")
+        with open(os.path.join(self.dir, "accounts", other, "live", "state.json"), encoding="utf-8") as f:
+            self.assertIn("уже подключён", json.load(f)["error"])
+        tr = acc.traders[self.ACC]
+        tr.st["opens"] = [{"coin": "BTC", "inst": "BTC-USDT-SWAP", "side": 1, "opened": 1, "px": 1.0, "size": 1.0,
+                           "notional": 1.0, "slot": 0}]
+        tr.save()
+        self.ex.uid, self.ex.ip = "888", ""
+        self.inbox(self.KEY)
+        acc.refresh(301.0)
+        self.assertEqual(acc.traders, {})
+        self.assertIn("от другого счёта OKX", self.friend_state()["error"])
+        with open(os.path.join(self.home, "live", "state.json"), encoding="utf-8") as f:
+            st = json.load(f)
+        st["opens"] = []
+        with open(os.path.join(self.home, "live", "state.json"), "w", encoding="utf-8") as f:
+            json.dump(st, f)
+        self.inbox(self.KEY)
+        acc.refresh(302.0)
+        self.assertIn(self.ACC, acc.traders, "позиций на прежнем нет — новый счёт можно")
+        self.assertEqual(acc.uids, {self.ACC: "888"})
+        self.assertTrue(any("без привязки к IP" in e for e in self.friend_state()["events"]))
+        with mock.patch.object(lv, "Trader", side_effect=RuntimeError("диск")):
+            self.inbox(self.KEY)
+            acc.refresh(303.0)
+        self.assertIn("счёт не запущен: диск", self.friend_state()["error"])
+        self.register()
+        acc.refresh(304.0)
+        self.assertEqual(acc.uids, {}, "удалён — его счёт OKX свободен")
+
+    def test_owner_without_key_and_service_beat(self) -> None:
+        """Свой ключ: нет — None и ошибка во вкладку (служба ведёт друзей, свой
+        пробует снова); счёт владельца уже подключён как счёт друга — свой не
+        запускаем. Сигнал жизни службы для API — service.json (600): время и
+        есть ли ключ хранилища. «Старт» своего — из switch.json и без трейдера."""
+        env = {k: v for k, v in os.environ.items() if not k.startswith("OKX_")}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch("sys.stdout"):
+            self.assertIsNone(lv.owner_trader(self.dir, lv.Signals(self.db), lv.Shared(hl=self.hl)))
+        self.assertIn("нет ключа OKX", self.state()["error"])
+        acc = self.accounts()
+        acc.uids = {self.ACC: "777"}
+        self.ex.uid = "777"
+        keys = {"OKX_API_KEY": "k", "OKX_API_SECRET": "s", "OKX_API_PASSPHRASE": "p"}
+        with mock.patch.dict(os.environ, keys), mock.patch.object(lv, "http_transport", self.ex), mock.patch("sys.stdout"):
+            self.assertIsNone(lv.owner_trader(self.dir, lv.Signals(self.db), lv.Shared(hl=self.hl), acc))
+            self.assertIn("уже подключён как счёт друга", self.state()["error"])
+            self.ex.uid = "1"
+            tr = lv.owner_trader(self.dir, lv.Signals(self.db), lv.Shared(hl=self.hl), acc)
+        self.assertIsNotNone(tr)
+        self.assertEqual(acc.owner_uid, "1")
+        lv.write_beat(self.dir, acc)
+        path = os.path.join(self.dir, "service.json")
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        with open(path, encoding="utf-8") as f:
+            beat = json.load(f)
+        self.assertEqual(beat["vault"], True)
+        self.assertGreater(beat["at"], 0)
+        self.on(True)
+        self.assertTrue(lv.switch_on(self.dir))
+        self.on(False)
+        self.assertFalse(lv.switch_on(self.dir))
+        self.assertFalse(lv.switch_on(os.path.join(self.dir, "нет")))
+        self.assertFalse(lv.Janitor(self.dir, rss=lambda: 1.0).run(None, None, 0.0), "без своего счёта — очистка идёт")
 
     def test_leaders_once_for_all_accounts(self) -> None:
         """Отбор на сутки — один на все счета: тот же отрезок — из памяти."""

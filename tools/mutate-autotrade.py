@@ -26,6 +26,17 @@ ENV = {**os.environ, "AUTOTRADE_PROPS": "400", "AUTOTRADE_FUZZ": "400", "AUTOTRA
 EQUIV: set[str] = {"повтор: свеча — по началу"}
 
 MUTS = [
+    ('            if uid and (uid == self.owner_uid or uid in {u for a, u in self.uids.items() if a != acc}):', '            if uid and uid in {u for a, u in self.uids.items() if a != acc}:', "друзья: счёт владельца — не второй раз"),
+    ('            if uid and (uid == self.owner_uid or uid in {u for a, u in self.uids.items() if a != acc}):', '            if uid and uid == self.owner_uid:', "друзья: счёт другого друга — не второй раз"),
+    ('        if prev and uid and prev != uid and tr.st["opens"]:', '        if False:', "друзья: ключ другого счёта при позициях — нет"),
+    ('            self.uids.pop(acc, None)\n            self._log(f"[AUTO-LIVE] счёт {acc} удалён', '            self._log(f"[AUTO-LIVE] счёт {acc} удалён', "друзья: удалён — его счёт OKX свободен"),
+    ('        if not str(cfg.get("ip") or "").strip():', '        if False:', "друзья: ключ без привязки к IP — предупреждение"),
+    ('            self._fail(acc, f"счёт не запущен: {e}"[:300])', '            raise', "друзья: сбой приёма — во вкладку друга"),
+    ('            if uid and uid in friends.uids.values():', '            if False:', "свой счёт: уже подключён как счёт друга — нет"),
+    ('            friends.owner_uid = uid', '            pass', "свой счёт: его uid — для проверки друзей"),
+    ('                      json.dumps({"at": now_ms(), "vault": friends.vault is not None}).encode())', '                      json.dumps({"at": now_ms(), "vault": True}).encode())', "служба: сигнал жизни — есть ли ключ хранилища"),
+    ('    return isinstance(got, dict) and got.get("on") is True\n\n\ndef main(', '    return isinstance(got, dict)\n\n\ndef main(', "свой «Старт» — из switch.json"),
+    ('        if tr is not None:\n            self.tidy(tr, now)', '        self.tidy(tr, now)  # type: ignore[arg-type]', "очистка — и без своего счёта"),
     ('        if "withdraw" in perm:', '        if False:', "друзья: ключ с правом вывода — не берём"),
     ('                      seal(self.vault, json.dumps({k: got[k] for k in fields}).encode()))', '                      json.dumps({k: got[k] for k in fields}).encode())', "друзья: ключ — в хранилище зашифрованным"),
     ('                os.remove(inbox)', '                pass', "друзья: входящий ключ стирается"),
