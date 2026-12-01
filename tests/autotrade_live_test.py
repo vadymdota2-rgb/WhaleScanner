@@ -2718,10 +2718,11 @@ class AccountsTest(Base):
             for top, _dirs, files in os.walk(os.path.join(root, a)):
                 for n in (top, *(os.path.join(top, x) for x in files)):
                     os.utime(n, (later - lv.ORPHAN_SEC - 5, later - lv.ORPHAN_SEC - 5))
-        with open(os.path.join(self.dir, "accounts.json"), "w", encoding="utf-8") as f:
-            f.write("{мусор")
-        acc.purge(later)
-        self.assertEqual(sorted(os.listdir(root)), sorted([listed, gone, fresh, held]), "список не прочитать — не стираем")
+        for bad in ("{мусор", '{"accounts": "x"}', "[]"):
+            with open(os.path.join(self.dir, "accounts.json"), "w", encoding="utf-8") as f:
+                f.write(bad)
+            acc.purge(later)
+            self.assertEqual(sorted(os.listdir(root)), sorted([listed, gone, fresh, held]), f"список не прочитать — не стираем: {bad}")
         self.register(listed)
         shredded: list[str] = []
         real = lv.shred
