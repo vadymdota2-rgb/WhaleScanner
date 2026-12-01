@@ -25,8 +25,10 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import threading
 import unittest
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from typing import ClassVar
 from unittest import mock
@@ -2549,13 +2551,107 @@ class AccountsTest(Base):
         self.assertIn("сбой: биржа ответила мусором", self.friend_state()["events"][-1])
         with open(os.path.join(self.dir, "accounts.json"), "w", encoding="utf-8") as f:
             json.dump({"accounts": [{"id": "../../etc"}, {"id": "ABCDEF12"}, {"id": 5}, "x",
-                                    *({"id": f"{i:08x}", "name": "n" * 50} for i in range(12))]}, f)
+                                    *({"id": f"{i:08x}", "name": "n" * 50} for i in range(lv.ACCOUNTS_MAX + 2))]}, f)
         reg = acc.registry()
         self.assertEqual(sorted(reg), [f"{i:08x}" for i in range(lv.ACCOUNTS_MAX)])
         self.assertEqual({len(n) for n in reg.values()}, {40})
         with open(os.path.join(self.dir, "accounts.json"), "w", encoding="utf-8") as f:
             f.write("[мусор")
         self.assertEqual(acc.registry(), {})
+
+    def test_many_friends_in_parallel_share_public_answers(self) -> None:
+        """Много счетов: ключи принимаются и шаги идут параллельно (пул), сбой
+        одного — пауза только ему; Hyperliquid и публичный OKX — один запрос на
+        все счета (Shared), приватные запросы — у каждого свои."""
+        ids = [f"{i:08x}" for i in range(6)]
+        self.register(*ids)
+        for acc in ids:
+            os.makedirs(os.path.join(self.dir, "accounts", acc), exist_ok=True)
+            with open(os.path.join(self.dir, "accounts", acc, "key.inbox"), "w", encoding="utf-8") as f:
+                json.dump(self.KEY, f)
+        shared = lv.Shared(hl=self.hl)
+        acc = lv.Accounts(self.dir, lv.Signals(self.db), self.VAULT, clock=lambda: self.now, log=self.logs.append,
+                          transport=self.ex, shared=shared, workers=4)
+        self.addCleanup(acc.pool.shutdown)
+        acc.refresh(0.0)
+        self.assertEqual(sorted(acc.traders), ids)
+        self.assertTrue(all(t.okx.shared is shared for t in acc.traders.values()))
+        hl_before = len(self.hl_calls)
+        seen: set[str] = set()
+
+        def step(tr: lv.Trader, me: str) -> None:
+            seen.add(threading.current_thread().name)
+            tr.hl({"type": "clearinghouseState", "user": "0xt"})
+            tr.okx.ticker("BTC-USDT-SWAP")
+            tr.okx.equity()
+            if me == ids[0]:
+                raise RuntimeError("сбой одного")
+        for me, tr in acc.traders.items():
+            tr.step = (lambda tr=tr, me=me: step(tr, me))  # type: ignore[method-assign]
+        calls = len(self.ex.calls)
+        acc.step(0.0)
+        self.assertEqual(len(self.hl_calls) - hl_before, 1, "позиция трейдера — один запрос на все счета")
+        got = [c[1] for c in self.ex.calls[calls:]]
+        self.assertEqual((got.count("/api/v5/market/ticker"), got.count("/api/v5/account/balance")), (1, 6),
+                         "цена — одна на всех; капитал — у каждого свой")
+        self.assertTrue(seen and all(n.startswith("friend") for n in seen), seen)
+        self.assertEqual(set(acc.paused), {ids[0]})
+        acc.step(1.0)
+        self.assertEqual(len([c for c in self.ex.calls if c[1] == "/api/v5/account/balance"]) - got.count(
+            "/api/v5/account/balance") - len([c for c in self.ex.calls[:calls] if c[1] == "/api/v5/account/balance"]), 5,
+            "упавший — на паузе, остальные пять — шаг")
+
+    def test_shared_answers_ttl_and_single_flight(self) -> None:
+        """Shared: свежий ответ — из памяти (Hyperliquid — 10 с, каталог OKX —
+        10 минут, цена — 1 с), просрочен — запрос заново; прочие пути — без
+        памяти; ошибка не запоминается; одновременные одинаковые запросы —
+        один (остальные ждут его)."""
+        t = {"now": 0.0}
+        calls: list[dict] = []
+
+        def hl(payload: dict) -> dict:
+            calls.append(payload)
+            if payload.get("boom"):
+                raise OSError("сеть")
+            return {"n": len(calls)}
+        sh = lv.Shared(hl=hl, clock=lambda: t["now"])
+        self.assertEqual(sh.hl({"user": "a"}), {"n": 1})
+        self.assertEqual(sh.hl({"user": "a"}), {"n": 1})
+        self.assertEqual(sh.hl({"user": "b"}), {"n": 2}, "другой запрос — свой ответ")
+        t["now"] = 9.9
+        self.assertEqual(sh.hl({"user": "a"}), {"n": 1})
+        t["now"] = 10.0
+        self.assertEqual(sh.hl({"user": "a"}), {"n": 3}, "срок вышел — заново")
+        for _ in range(2):
+            with self.assertRaises(OSError):
+                sh.hl({"boom": 1})
+        self.assertEqual(len(calls), 5, "ошибка не запоминается")
+        self.assertEqual(sh._ttl("okx https://www.okx.com/api/v5/public/instruments?instType=SWAP"), 600.0)
+        self.assertEqual(sh._ttl("okx https://eea.okx.com/api/v5/market/ticker?instId=BTC-USDT-SWAP"), 1.0)
+        self.assertEqual(sh._ttl("okx https://www.okx.com/api/v5/account/balance"), 0.0)
+        n = {"v": 0}
+        fetch = lambda: n.__setitem__("v", n["v"] + 1) or n["v"]  # noqa: E731
+        self.assertEqual([sh.get("x", fetch), sh.get("x", fetch)], [1, 2], "путь без срока — каждый раз")
+        gate = threading.Event()
+        slow_calls = {"n": 0}
+
+        def slow() -> str:
+            slow_calls["n"] += 1
+            gate.wait(2)
+            return "ok"
+        with ThreadPoolExecutor(4) as pool:
+            futs = [pool.submit(sh.get, "hl same", slow) for _ in range(4)]
+            gate.set()
+            self.assertEqual([f.result() for f in futs], ["ok"] * 4)
+        self.assertEqual(slow_calls["n"], 1, "одновременные одинаковые — один запрос")
+        okx = lv.Okx("k", "s", "p", False, self.ex, shared=lv.Shared(hl=hl))
+        before = len(self.ex.calls)
+        okx.ticker("BTC-USDT-SWAP")
+        okx.ticker("BTC-USDT-SWAP")
+        okx.equity()
+        okx.equity()
+        got = [c[1] for c in self.ex.calls[before:]]
+        self.assertEqual(got, ["/api/v5/market/ticker", "/api/v5/account/balance", "/api/v5/account/balance"])
 
     def test_leaders_once_for_all_accounts(self) -> None:
         """Отбор на сутки — один на все счета: тот же отрезок — из памяти."""

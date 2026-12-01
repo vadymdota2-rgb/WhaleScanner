@@ -98,11 +98,13 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from decimal import ROUND_DOWN, Decimal
 from typing import Any, TextIO
@@ -161,12 +163,20 @@ ADOPT_TOL = 0.5            # подхват позиции: средняя це�
 MISS_WAIT_MS = 60_000      # ордер входа не исполнился — этот сигнал снова не раньше чем через минуту
 POLL_SEC = 5               # опрос базы
 LEADER_CACHE_SEC = 600     # отбор на сутки — общий для всех счетов (Signals.leader_results)
-ACCOUNTS_MAX = 10          # счетов друзей — не больше
+ACCOUNTS_MAX = 500         # счетов друзей — не больше (правило владельца 01.12.2026)
+ACCOUNT_WORKERS = 16       # шаги счетов друзей — параллельно (у каждого свой ключ OKX и свой предел запросов)
 ACCOUNT_RETRY_SEC = 300    # ключ друга не принят — повтор через 5 минут
 ACCOUNT_FAIL_PAUSE_SEC = 60   # шаг счёта друга упал — пауза только ему
 ACCOUNT_ID = re.compile(r"[0-9a-f]{8}")
 SYNC_SEC = 15              # сверка счёта
 INSTR_TTL = 3600           # каталог OKX — раз в час
+# Общие на все счета ответы (Shared): позиция трейдера на Hyperliquid — 10 с
+# (опрос по кругу у всех счетов в одну минуту — один запрос), каталог OKX —
+# 10 минут, цена OKX — 1 с.
+SHARED_HL_SEC = 10.0
+SHARED_PATHS = {"/api/v5/public/instruments": 600.0, "/api/v5/market/ticker": 1.0}
+SHARED_MAX = 5000
+PUBLIC_GAP_SEC = 0.11      # публичный OKX — до 20 запросов за 2 с с адреса
 TAG = "wt"                 # приставка clOrdId наших ордеров
 # Отказы OKX по самой бумаге (не по счёту): этой бумагой торговать нельзя —
 # исключить её на неделю и искать следующие сигналы, а не долбить ордерами.
@@ -255,6 +265,69 @@ def hl_info(payload: dict[str, Any]) -> Any:
         return _read_json(r, MAX_REPLY)
 
 
+class Shared:
+    """Общие для всех счетов (свой и до ACCOUNTS_MAX друзей) ответы публичных
+    API: Hyperliquid (позиции трейдеров — у всех счетов одни и те же) и
+    публичные запросы OKX (каталог, цена): один запрос на всех, а не по
+    одному на счёт (у Hyperliquid и публичного OKX предел — на адрес
+    сервера). Срок — ttl по пути запроса; потокобезопасно; ошибки не
+    запоминаются. Частота публичных запросов OKX — не чаще PUBLIC_GAP_SEC."""
+
+    def __init__(self, hl: Callable[[dict[str, Any]], Any] | None = None, clock: Callable[[], float] = time.monotonic,
+                 hl_ttl: float = SHARED_HL_SEC, paths: dict[str, float] | None = None) -> None:
+        self._hl = hl or hl_info
+        self.clock = clock
+        self.hl_ttl = hl_ttl
+        self.paths = paths if paths is not None else dict(SHARED_PATHS)
+        self._lock = threading.Lock()
+        self._got: dict[str, tuple[float, Any]] = {}
+        self._keys: dict[str, threading.Lock] = {}
+        self._next = 0.0
+
+    def _ttl(self, key: str) -> float:
+        """Срок ответа: Hyperliquid — hl_ttl; OKX — по пути запроса (paths), прочее — не помним."""
+        if key.startswith("hl "):
+            return self.hl_ttl
+        path = urllib.parse.urlparse(key[4:]).path if key.startswith("okx ") else ""
+        return self.paths.get(path, 0.0)
+
+    def get(self, key: str, fetch: Callable[[], Any]) -> Any:
+        """Ответ по ключу: свежий — из памяти; нет — один запрос (остальные
+        потоки с тем же ключом ждут его, а не спрашивают сами)."""
+        ttl = self._ttl(key)
+        if ttl <= 0:
+            return fetch()
+        with self._lock:
+            hit = self._got.get(key)
+            if hit is not None and self.clock() - hit[0] < ttl:
+                return hit[1]
+            one = self._keys.setdefault(key, threading.Lock())
+        with one:
+            with self._lock:
+                hit = self._got.get(key)
+                if hit is not None and self.clock() - hit[0] < ttl:
+                    return hit[1]
+            got = fetch()
+            with self._lock:
+                if len(self._got) > SHARED_MAX:   # старое — вон (память не растёт)
+                    now = self.clock()
+                    self._got = {k: v for k, v in self._got.items() if now - v[0] < self._ttl(k)}
+                self._got[key] = (self.clock(), got)
+            return got
+
+    def hl(self, payload: dict[str, Any]) -> Any:
+        return self.get("hl " + json.dumps(payload, sort_keys=True), lambda: self._hl(payload))
+
+    def pace(self) -> None:
+        """Публичный OKX — не чаще раза в PUBLIC_GAP_SEC на все потоки."""
+        with self._lock:
+            now = time.monotonic()
+            at = max(now, self._next)
+            self._next = at + PUBLIC_GAP_SEC
+        if at > now:
+            time.sleep(at - now)
+
+
 def num(v: Any, default: float = 0.0) -> float:
     """Число из ответа OKX (строка или число): мусор, NaN, бесконечность,
     булево — default. Ответ биржи не должен ронять службу или попасть в ордер."""
@@ -304,11 +377,12 @@ class Okx:
     """Подписанный REST OKX v5. Секреты — только в памяти этого объекта."""
 
     def __init__(self, key: str, secret: str, passphrase: str, simulated: bool,
-                 transport: Transport | None = None, base: str = core.OKX_API) -> None:
+                 transport: Transport | None = None, base: str = core.OKX_API, shared: Shared | None = None) -> None:
         self._key, self._secret, self._pass = key, secret, passphrase
         self.simulated = simulated
         self._t = transport or http_transport
         self.base = base.rstrip("/")
+        self.shared = shared   # общие публичные ответы на все счета (каталог, цена)
 
     def detect(self, first: str = "") -> str:
         """Найти адрес, на котором живёт ключ: «ключа нет» (50119) — следующий.
@@ -338,9 +412,20 @@ class Okx:
 
     def call_raw(self, method: str, path: str, params: dict[str, Any] | None = None,
                  body: dict[str, Any] | list[Any] | None = None, private: bool = True) -> list[Any]:
-        """Ответ OKX — список data как есть; отказ — OkxError."""
+        """Ответ OKX — список data как есть; отказ — OkxError. Публичный GET
+        при общем кеше (shared) — один на все счета."""
         if params:
             path += "?" + urllib.parse.urlencode(params)
+        if self.shared is not None and not private and method == "GET" and body is None:
+            sh = self.shared
+
+            def fetch() -> list[Any]:
+                sh.pace()
+                return self._call(method, path, body, private)
+            return list(sh.get(f"okx {self.base}{path}", fetch))
+        return self._call(method, path, body, private)
+
+    def _call(self, method: str, path: str, body: dict[str, Any] | list[Any] | None, private: bool) -> list[Any]:
         raw = json.dumps(body, separators=(",", ":")) if body is not None else ""
         headers = {"Content-Type": "application/json", "User-Agent": "wt-autotrade"}
         if private:
@@ -357,7 +442,7 @@ class Okx:
             data = got.get("data") or [{}]
             d0 = data[0] if isinstance(data, list) and data and isinstance(data[0], dict) else {}
             err = OkxError(str(d0.get("sCode") or got.get("code")), str(d0.get("sMsg") or got.get("msg") or ""))
-            err.args = (f"{err.args[0]} [{method} {path.split('?')[0]}]",)  # какой запрос — для разбора
+            err.args = (f"{err.args[0]} [{method} {path.split('?', maxsplit=1)[0]}]",)  # какой запрос — для разбора
             raise err
         data = got.get("data")
         return data if isinstance(data, list) else []
@@ -505,12 +590,17 @@ class Signals:
         # Отбор на сутки — один на все счета (свой и друзей): тот же отрезок —
         # из памяти (LEADER_CACHE_SEC), а не 30 дней базы заново на каждый счёт.
         self._leaders: tuple[tuple[int, int], float, dict[str, list[float]]] | None = None
+        self._lock = threading.Lock()   # счета друзей — из потоков: отбор считает один, остальные ждут
 
     def leader_results(self, since: int, until: int) -> dict[str, list[float]]:
         """Итоги кошельков за [since, until) — для отбора трейдеров
         (core.trader_results): все их сделки (и закрытия, и открытия — для
         длительности позиций), забаненные боты — нет; строки — потоком. Нет
         базы — OSError: ошибка шага, а не выход службы."""
+        with self._lock:
+            return self._leader_results(since, until)
+
+    def _leader_results(self, since: int, until: int) -> dict[str, list[float]]:
         if self._leaders is not None and self._leaders[0] == (since, until) \
                 and time.monotonic() - self._leaders[1] < LEADER_CACHE_SEC:
             return self._leaders[2]
@@ -724,7 +814,7 @@ CLEAN_SEC = 600                    # раз в 10 минут
 LOG_MAX_BYTES = 5 << 20            # live.log больше — в live.log.1 (одна старая копия)
 CACHE_MAX_DAYS = 30                # кеш бэктеста (каталог и ставки OKX) — не старше
 CACHE_MAX_BYTES = 500 << 20        # и не больше 500 МБ (старые — первыми)
-RSS_MAX_MB = 400                   # служба (без бэктеста) больше — перезапуск через systemd
+RSS_MAX_MB = 550                   # служба (без бэктеста; с 500 счетами друзей) больше — перезапуск через systemd (550 + бэктест 1200 < MemoryMax 1792)
 
 
 def rss_mb() -> float:
@@ -1963,9 +2053,12 @@ class Accounts:
 
     def __init__(self, data_dir: str, signals: Signals, vault: bytes | None, simulated: bool = False,
                  clock: Callable[[], int] = now_ms, log: Callable[[str], None] | None = None,
-                 hl: Callable[[dict[str, Any]], Any] = hl_info, transport: Transport | None = None) -> None:
+                 hl: Callable[[dict[str, Any]], Any] = hl_info, transport: Transport | None = None,
+                 shared: Shared | None = None, workers: int = 1) -> None:
         self.dir, self.sig, self.vault, self.simulated = data_dir, signals, vault, simulated
-        self.clock, self.hl, self.transport = clock, hl, transport
+        self.clock, self.transport, self.shared = clock, transport, shared
+        self.hl = shared.hl if shared is not None else hl   # позиции трейдеров — одни на все счета
+        self.pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="friend") if workers > 1 else None
         self._log = log or (lambda s: print(s, flush=True))
         self.traders: dict[str, Trader] = {}
         self.tried: dict[str, float] = {}     # счёт → когда пробовали принять ключ
@@ -2047,7 +2140,7 @@ class Accounts:
             self._fail(acc, "ключ друга не расшифровать (сменился ключ хранилища?) — впишите его заново")
             return
         okx = Okx(str(k.get("key")), str(k.get("secret")), str(k.get("passphrase")), self.simulated,
-                  transport=self.transport)
+                  transport=self.transport, shared=self.shared)
         del k, raw
         tr = Trader(okx, self.sig, self.home(acc), self.clock, self._log, self.hl)
         try:
@@ -2076,6 +2169,7 @@ class Accounts:
         for acc in [a for a in self.traders if a not in reg]:
             self.traders.pop(acc)
             self._log(f"[AUTO-LIVE] счёт {acc} удалён владельцем — бот его больше не ведёт")
+        todo: list[str] = []
         for acc in reg:
             inbox = os.path.join(self.home(acc), "key.inbox")
             fresh = os.path.exists(inbox)
@@ -2085,13 +2179,14 @@ class Accounts:
             if acc in self.traders or (not fresh and now - self.tried.get(acc, -math.inf) < ACCOUNT_RETRY_SEC):
                 continue
             self.tried[acc] = now
-            self._build(acc)
+            todo.append(acc)
+        self._each(todo, self._build)   # ключи — параллельно (500 счетов при старте — не по очереди)
 
     def step(self, now: float) -> None:
-        """Шаг каждого счёта друга; сбой — в его журнал и пауза только ему."""
-        for acc, tr in list(self.traders.items()):
-            if now < self.paused.get(acc, 0.0):
-                continue
+        """Шаг каждого счёта друга (параллельно, ACCOUNT_WORKERS); сбой — в
+        его журнал и пауза только ему."""
+        def one(acc: str) -> None:
+            tr = self.traders[acc]
             try:
                 tr.step()
                 tr.st["error"] = ""
@@ -2101,6 +2196,16 @@ class Accounts:
                 tr.event(f"сбой: {e}")
                 with contextlib.suppress(OSError):
                     tr.save()
+        self._each([a for a in list(self.traders) if now >= self.paused.get(a, 0.0)], one)
+
+    def _each(self, accs: list[str], fn: Callable[[str], None]) -> None:
+        """fn для каждого счёта: с пулом — параллельно (ждём все), без — по очереди."""
+        if self.pool is None or len(accs) < 2:
+            for acc in accs:
+                fn(acc)
+            return
+        for f in [self.pool.submit(fn, acc) for acc in accs]:
+            f.result()
 
 
 def scan_base(raw: object) -> dict[str, dict[str, str]]:
@@ -2163,11 +2268,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[AUTO-LIVE] {msg}", flush=True)
         time.sleep(300)  # служба перезапустится — проверит снова
         return 1
-    okx = Okx(key, secret, pw, os.environ.get("OKX_SIMULATED") == "1")
+    shared = Shared()   # Hyperliquid и публичный OKX — один запрос на все счета
+    okx = Okx(key, secret, pw, os.environ.get("OKX_SIMULATED") == "1", shared=shared)
     del key, secret, pw
     sig = Signals(a.db)   # один на все счета: отбор на сутки — общий
-    tr = Trader(okx, sig, a.dir)
-    friends = Accounts(a.dir, sig, vault_key(os.environ), os.environ.get("OKX_SIMULATED") == "1")
+    tr = Trader(okx, sig, a.dir, hl=shared.hl)
+    friends = Accounts(a.dir, sig, vault_key(os.environ), os.environ.get("OKX_SIMULATED") == "1",
+                       shared=shared, workers=ACCOUNT_WORKERS)
     try:
         base = okx.detect(os.environ.get("OKX_API_BASE", "") or str(tr.st.get("base") or ""))
         tr.st["base"] = base
