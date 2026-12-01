@@ -2532,6 +2532,76 @@ class AccountsTest(Base):
         self.accounts().refresh(0.0)
         self.assertIn("ключ OKX не задан", self.friend_state()["error"])
 
+    def test_key_failures_keep_positions_and_network_retry(self) -> None:
+        """Ключ не принят (порча, нет ключа хранилища, своего ключа нет) —
+        ошибка во вкладку, а записи позиций, «входим», uid и опрос по кругу —
+        как были (иначе с ключом снова бот не узнал бы свои позиции). OKX не
+        ответил при проверке ключа (сеть, а не ключ) — ключ не стёрт, повтор
+        через минуту, а не через 5."""
+        self.register(self.ACC)
+        live = os.path.join(self.home, "live")
+        os.makedirs(live)
+        op = {"coin": "BTC", "inst": "BTC-USDT-SWAP", "side": 1, "opened": 1, "px": 1.0, "size": 1.0, "notional": 1.0,
+              "slot": 0, "copy": {"wallet": "0xt"}}
+        kept = {"opens": [op], "uid": "777", "entering": {"cl": "wtin1"}, "scan_pos": {"0xt": {"BTC": "1"}},
+                "events": ["было"]}
+        with open(os.path.join(live, "state.json"), "w", encoding="utf-8") as f:
+            json.dump(kept, f)
+        self.inbox("{мусор")
+        self.accounts().refresh(0.0)
+        st = self.friend_state()
+        self.assertIn("испорчен", st["error"])
+        self.assertEqual({k: st[k] for k in kept if k != "events"}, {k: v for k, v in kept.items() if k != "events"},
+                         "записи позиций, «входим», uid, опрос — как были")
+        self.assertEqual(st["events"][0], "было")
+        self.assertIn("испорчен", st["events"][-1])
+        self.inbox(self.KEY)
+        self.accounts(vault=None).refresh(0.0)
+        self.assertEqual(self.friend_state()["opens"], [op])
+        net = {"down": True}
+
+        def transport(method: str, url: str, headers: dict, body: bytes | None) -> object:
+            if net["down"]:
+                raise OSError("сеть недоступна")
+            return self.ex(method, url, headers, body)
+        acc = lv.Accounts(self.dir, lv.Signals(self.db), self.VAULT, clock=lambda: self.now, log=self.logs.append,
+                          hl=self.hl, transport=transport)
+        self.ex.uid = "777"
+        self.inbox(self.KEY)
+        acc.refresh(0.0)
+        self.assertEqual(acc.traders, {})
+        self.assertIn("OKX не ответил", self.friend_state()["error"])
+        self.assertTrue(os.path.exists(os.path.join(self.home, "key.next")), "сбой сети — ключ не стёрт")
+        net["down"] = False
+        acc.refresh(lv.ACCOUNT_NET_RETRY_SEC - 1)
+        self.assertEqual(acc.traders, {})
+        acc.refresh(lv.ACCOUNT_NET_RETRY_SEC)
+        self.assertIn(self.ACC, acc.traders, "повтор через минуту — принят")
+        self.assertFalse(os.path.exists(os.path.join(self.home, "key.next")))
+        with open(os.path.join(self.home, "key.vault"), "rb") as f:
+            self.assertEqual(json.loads(lv.unseal(self.VAULT, f.read())), self.KEY)
+        self.assertEqual(acc.traders[self.ACC].st["opens"][0]["copy"], {"wallet": "0xt"}, "позиция — со своим трейдером")
+        self.ex.perm = "read_only,withdraw,trade"
+        self.register(self.ACC, "1b2c3d4e")
+        other = os.path.join(self.dir, "accounts", "1b2c3d4e")
+        os.makedirs(other)
+        with open(os.path.join(other, "key.inbox"), "w", encoding="utf-8") as f:
+            json.dump(self.KEY, f)
+        acc.refresh(100.0)
+        self.assertNotIn("1b2c3d4e", acc.traders)
+        self.assertFalse(os.path.exists(os.path.join(other, "key.next")))
+        self.assertTrue(os.path.exists(os.path.join(other, "key.vault")),
+                        "прежнего ключа нет — непринятый новый остаётся ключом счёта (право вывода правят на OKX)")
+        os.makedirs(os.path.join(self.dir, "live"), exist_ok=True)
+        with open(os.path.join(self.dir, "live", "state.json"), "w", encoding="utf-8") as f:
+            json.dump(kept, f)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("OKX_")}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch("sys.stdout"):
+            self.assertIsNone(lv.owner_trader(self.dir, lv.Signals(self.db), lv.Shared(hl=self.hl)))
+        st = self.state()
+        self.assertIn("нет ключа OKX", st["error"])
+        self.assertEqual((st["opens"], st["uid"]), ([op], "777"), "свой счёт без ключа — записи позиций не стёрты")
+
     def test_friend_failure_pauses_only_him_and_registry_guard(self) -> None:
         """Шаг счёта друга упал — в его журнал и пауза ему (минута), не служба;
         список: только id из 8 hex-знаков и не больше ACCOUNTS_MAX."""
@@ -2565,7 +2635,9 @@ class AccountsTest(Base):
     def test_many_friends_in_parallel_share_public_answers(self) -> None:
         """Много счетов: ключи принимаются и шаги идут параллельно (пул), сбой
         одного — пауза только ему; Hyperliquid и публичный OKX — один запрос на
-        все счета (Shared), приватные запросы — у каждого свои."""
+        все счета (Shared), приватные запросы — у каждого свои. Главный цикл
+        работу пула не ждёт: медленный счёт не держит ни свой счёт владельца,
+        ни других; пока его шаг идёт — второй ему не ставим."""
         ids = [f"{i:08x}" for i in range(6)]
         self.register(*ids)
         for acc in ids:
@@ -2575,8 +2647,9 @@ class AccountsTest(Base):
         shared = lv.Shared(hl=self.hl)
         acc = lv.Accounts(self.dir, lv.Signals(self.db), self.VAULT, clock=lambda: self.now, log=self.logs.append,
                           transport=self.ex, shared=shared, workers=4)
-        self.addCleanup(acc.pool.shutdown)
+        self.addCleanup(acc.close)
         acc.refresh(0.0)
+        acc.wait()
         self.assertEqual(sorted(acc.traders), ids)
         self.assertTrue(all(t.okx.shared is shared for t in acc.traders.values()))
         hl_before = len(self.hl_calls)
@@ -2593,6 +2666,7 @@ class AccountsTest(Base):
             tr.step = (lambda tr=tr, me=me: step(tr, me))  # type: ignore[method-assign]
         calls = len(self.ex.calls)
         acc.step(0.0)
+        acc.wait()
         self.assertEqual(len(self.hl_calls) - hl_before, 1, "позиция трейдера — один запрос на все счета")
         got = [c[1] for c in self.ex.calls[calls:]]
         self.assertEqual((got.count("/api/v5/market/ticker"), got.count("/api/v5/account/balance")), (1, 6),
@@ -2600,15 +2674,36 @@ class AccountsTest(Base):
         self.assertTrue(seen and all(n.startswith("friend") for n in seen), seen)
         self.assertEqual(set(acc.paused), {ids[0]})
         acc.step(1.0)
+        acc.wait()
         self.assertEqual(len([c for c in self.ex.calls if c[1] == "/api/v5/account/balance"]) - got.count(
             "/api/v5/account/balance") - len([c for c in self.ex.calls[:calls] if c[1] == "/api/v5/account/balance"]), 5,
             "упавший — на паузе, остальные пять — шаг")
+        gate, steps = threading.Event(), {a: 0 for a in ids}
+
+        def slow(me: str) -> None:
+            steps[me] += 1
+            if me == ids[1]:
+                gate.wait(5)
+        for me, tr in acc.traders.items():
+            tr.step = (lambda me=me: slow(me))  # type: ignore[method-assign]
+        acc.step(100.0)
+        for a in ids:
+            if a != ids[1]:
+                acc.busy[a].result()
+        acc.refresh(100.0)
+        acc.step(101.0)   # не ждёт медленного: вернулся, пока его шаг идёт
+        self.assertFalse(acc.busy[ids[1]].done(), "медленный ещё идёт — цикл его не ждал")
+        gate.set()
+        acc.wait()
+        self.assertEqual(steps[ids[1]], 1, "пока шаг счёта идёт — второй ему не ставим")
+        self.assertEqual(steps[ids[2]], 2, "остальные — каждый круг")
 
     def test_shared_answers_ttl_and_single_flight(self) -> None:
         """Shared: свежий ответ — из памяти (Hyperliquid — 10 с, каталог OKX —
         10 минут, цена — 1 с), просрочен — запрос заново; прочие пути — без
-        памяти; ошибка не запоминается; одновременные одинаковые запросы —
-        один (остальные ждут его)."""
+        памяти; отказ помнится SHARED_ERR_SEC (не дольше срока ответа);
+        одновременные одинаковые запросы — один (остальные ждут его, и его
+        отказ — тоже: не повторяют по очереди тот же долгий отказ)."""
         t = {"now": 0.0}
         calls: list[dict] = []
 
@@ -2628,7 +2723,28 @@ class AccountsTest(Base):
         for _ in range(2):
             with self.assertRaises(OSError):
                 sh.hl({"boom": 1})
-        self.assertEqual(len(calls), 5, "ошибка не запоминается")
+        self.assertEqual(len(calls), 4, "отказ помнится — второй раз не спрашиваем")
+        t["now"] = 10.0 + lv.SHARED_ERR_SEC
+        with self.assertRaises(OSError):
+            sh.hl({"boom": 1})
+        self.assertEqual(len(calls), 5, "отказ — не дольше SHARED_ERR_SEC")
+        t["now"] = 100.0
+        calls.clear()
+        self.assertEqual(sh.hl({"user": "a"}), {"n": 1}, "после отказа — ответ, как только он есть")
+        ok = {"v": 0}
+
+        def flaky() -> int:
+            ok["v"] += 1
+            if ok["v"] == 1:
+                raise OSError("сеть")
+            return ok["v"]
+        sh.paths["/p"] = 1.0
+        with self.assertRaises(OSError):
+            sh.get("okx https://x/p", flaky)
+        t["now"] = 101.0
+        self.assertEqual(sh.get("okx https://x/p", flaky), 2, "цена (1 с) — отказ не дольше её срока")
+        self.assertEqual(sh._ttl("okx https://www.okx.com/api/v5/market/ticker?instId=BTC-USDT-SWAP demo"), 1.0,
+                         "демо-счёт — свой ключ памяти, тот же срок")
         self.assertEqual(sh._ttl("okx https://www.okx.com/api/v5/public/instruments?instType=SWAP"), 600.0)
         self.assertEqual(sh._ttl("okx https://eea.okx.com/api/v5/market/ticker?instId=BTC-USDT-SWAP"), 1.0)
         self.assertEqual(sh._ttl("okx https://www.okx.com/api/v5/account/balance"), 0.0)
@@ -2647,14 +2763,31 @@ class AccountsTest(Base):
             gate.set()
             self.assertEqual([f.result() for f in futs], ["ok"] * 4)
         self.assertEqual(slow_calls["n"], 1, "одновременные одинаковые — один запрос")
-        okx = lv.Okx("k", "s", "p", False, self.ex, shared=lv.Shared(hl=hl))
+        gate.clear()
+        bad_calls = {"n": 0}
+
+        def slow_bad() -> str:
+            bad_calls["n"] += 1
+            gate.wait(2)
+            raise OSError("тайм-аут")
+        with ThreadPoolExecutor(4) as pool:
+            futs = [pool.submit(sh.get, "hl bad", slow_bad) for _ in range(4)]
+            gate.set()
+            for f in futs:
+                with self.assertRaises(OSError):
+                    f.result()
+        self.assertEqual(bad_calls["n"], 1, "ждавшие получают его отказ, а не ждут каждый свой тайм-аут")
+        one = lv.Shared(hl=hl)
+        okx = lv.Okx("k", "s", "p", False, self.ex, shared=one)
         before = len(self.ex.calls)
         okx.ticker("BTC-USDT-SWAP")
         okx.ticker("BTC-USDT-SWAP")
         okx.equity()
         okx.equity()
+        lv.Okx("k", "s", "p", True, self.ex, shared=one).ticker("BTC-USDT-SWAP")
         got = [c[1] for c in self.ex.calls[before:]]
-        self.assertEqual(got, ["/api/v5/market/ticker", "/api/v5/account/balance", "/api/v5/account/balance"])
+        self.assertEqual(got, ["/api/v5/market/ticker", "/api/v5/account/balance", "/api/v5/account/balance",
+                               "/api/v5/market/ticker"], "цена демо-счёта — не из ответа реального")
 
     def test_one_okx_account_one_trader(self) -> None:
         """Один счёт OKX — один трейдер: ключ счёта владельца или уже
@@ -2687,10 +2820,19 @@ class AccountsTest(Base):
                            "notional": 1.0, "slot": 0}]
         tr.save()
         self.ex.uid, self.ex.ip = "888", ""
-        self.inbox(self.KEY)
+        vault = os.path.join(self.home, "key.vault")
+        with open(vault, "rb") as f:
+            was = f.read()
+        self.inbox({**self.KEY, "key": "OTHER-ACCOUNT-KEY"})
         acc.refresh(301.0)
-        self.assertEqual(acc.traders, {})
-        self.assertIn("от другого счёта OKX", self.friend_state()["error"])
+        self.assertIs(acc.traders.get(self.ACC), tr, "новый ключ не принят — прежний трейдер ведёт позиции дальше")
+        with open(vault, "rb") as f:
+            self.assertEqual(f.read(), was, "и прежний ключ на месте")
+        self.assertFalse(os.path.exists(os.path.join(self.home, "key.next")), "непринятый новый — стёрт")
+        acc.step(301.0)
+        self.assertIn("новый ключ не принят: ключ — от другого счёта OKX", self.friend_state()["error"])
+        self.assertIn("работает прежний", self.friend_state()["error"])
+        self.assertEqual(len(self.friend_state()["opens"]), 1)
         with open(os.path.join(self.home, "live", "state.json"), encoding="utf-8") as f:
             st = json.load(f)
         st["opens"] = []
@@ -2699,12 +2841,14 @@ class AccountsTest(Base):
         self.inbox(self.KEY)
         acc.refresh(302.0)
         self.assertIn(self.ACC, acc.traders, "позиций на прежнем нет — новый счёт можно")
+        self.assertIsNot(acc.traders[self.ACC], tr, "принят — трейдер новый")
         self.assertEqual(acc.uids, {self.ACC: "888"})
+        self.assertEqual(acc.key_error, {}, "принят — прежняя ошибка ключа снята")
         self.assertTrue(any("без привязки к IP" in e for e in self.friend_state()["events"]))
         with mock.patch.object(lv, "Trader", side_effect=RuntimeError("диск")):
             self.inbox(self.KEY)
             acc.refresh(303.0)
-        self.assertIn("счёт не запущен: диск", self.friend_state()["error"])
+        self.assertIn("счёт не запущен: диск", acc.key_error[self.ACC])
         self.register()
         acc.refresh(304.0)
         self.assertEqual(acc.uids, {}, "удалён — его счёт OKX свободен")
@@ -2742,6 +2886,37 @@ class AccountsTest(Base):
         self.assertFalse(lv.switch_on(self.dir))
         self.assertFalse(lv.switch_on(os.path.join(self.dir, "нет")))
         self.assertFalse(lv.Janitor(self.dir, rss=lambda: 1.0).run(None, None, 0.0), "без своего счёта — очистка идёт")
+
+    def test_service_loop_runs_friends_without_waiting_and_closes_pool(self) -> None:
+        """Цикл службы: свой счёт — шаг; счета друзей — refresh и step (с
+        очисткой Janitor в том же шаге счёта); сигнал жизни для API; выход
+        (обновился код) — пул друзей закрывается (идущая работа доделывается)."""
+        self.register(self.ACC)
+        self.inbox(self.KEY)
+        seen: dict[str, object] = {}
+        real_step, real_close = lv.Accounts.step, lv.Accounts.close
+
+        def step(acc: lv.Accounts, now: float, tidy: object = None) -> None:
+            seen["tidy"] = tidy
+            seen["traders"] = list(acc.traders)
+            real_step(acc, now, tidy)  # type: ignore[arg-type]
+
+        def close(acc: lv.Accounts) -> None:
+            seen["closed"] = True
+            real_close(acc)
+        keys = {"OKX_API_KEY": "k", "OKX_API_SECRET": "s", "OKX_API_PASSPHRASE": "p", lv.VAULT_ENV: "ab" * 32}
+        with mock.patch.dict(os.environ, keys), mock.patch.object(lv, "http_transport", self.ex), \
+                mock.patch.object(lv, "hl_info", self.hl), mock.patch("sys.stdout"), \
+                mock.patch.object(lv.Accounts, "step", step), mock.patch.object(lv.Accounts, "close", close), \
+                mock.patch.object(lv, "code_updated", return_value=True):
+            self.assertEqual(lv.main(["--db", self.db, "--dir", self.dir]), 0)
+        self.assertTrue(seen.get("closed"), "выход — пул друзей закрыт")
+        self.assertTrue(any("ключ OKX друга принят" in e for e in self.friend_state()["events"]),
+                        "приём ключа друга (в пуле) доделан до выхода")
+        self.assertTrue(callable(seen["tidy"]), "первый круг — очистка и счетов друзей")
+        self.assertIn("ключ OKX принят", " ".join(self.state()["events"]), "свой счёт — шаг")
+        with open(os.path.join(self.dir, "service.json"), encoding="utf-8") as f:
+            self.assertTrue(json.load(f)["vault"])
 
     def test_leaders_once_for_all_accounts(self) -> None:
         """Отбор на сутки — один на все счета: тот же отрезок — из памяти."""
