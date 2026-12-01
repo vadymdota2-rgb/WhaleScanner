@@ -1002,6 +1002,25 @@ def write_private(path: str, data: bytes) -> None:
     os.replace(tmp, path)
 
 
+EVENT_REPEAT_SEC = 600   # та же строка журнала счёта — не чаще раза в 10 минут
+SAVE_BEAT_MS = 60_000    # state.json без изменений — переписать не реже (сигнал жизни для вкладки)
+
+
+def repeated(events: object, text: str) -> bool:
+    """Последняя строка журнала (вида «YYYY-MM-DD HH:MM:SS текст») — тот же
+    текст и моложе EVENT_REPEAT_SEC."""
+    if not (isinstance(events, list) and events and isinstance(events[-1], str)):
+        return False
+    last = events[-1]
+    if last[20:] != text:
+        return False
+    try:
+        at = datetime.strptime(last[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return False
+    return 0 <= time.time() - at < EVENT_REPEAT_SEC
+
+
 def note_error(live: str, msg: str, at: int) -> None:
     """Ошибка счёта, у которого нет трейдера (ключ не принят), — во вкладку:
     в его state.json — ошибка, сигнал жизни службы и строка журнала; всё
@@ -1020,8 +1039,9 @@ def note_error(live: str, msg: str, at: int) -> None:
         st = {"opens": []}
     ev = st.get("events")
     line = f"{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')} {msg}"
-    st.update(error=msg, heartbeat=at, events=[*(e for e in ev[-49:] if isinstance(e, str)), line]
-              if isinstance(ev, list) else [line])
+    st.update(error=msg, heartbeat=at)
+    if not repeated(ev, msg):   # ключ не принят и при повторе — одна строка, а не по строке в минуту
+        st["events"] = [*(e for e in ev[-49:] if isinstance(e, str)), line] if isinstance(ev, list) else [line]
     write_private(path, json.dumps(st, ensure_ascii=False).encode())
 
 
@@ -1064,6 +1084,8 @@ class Trader:
         self._fee_at = 0.0                   # комиссии счёта — запрошены (time.time())
         self.leaders: dict[str, list[float]] = {}   # трейдеры на сутки: кошелёк → итоги core.trader_results
         self.leaders_day = -1                       # сутки (UTC), на которые отобраны
+        self._logged: dict[str, float] = {}         # повторяющийся сбой → когда последний раз в журнал службы
+        self._saved: tuple[str, float] = ("", -math.inf)   # что и когда записано в state.json (без сигнала жизни)
 
     # состояние
     def _load(self) -> dict[str, Any]:
@@ -1122,14 +1144,29 @@ class Trader:
     def save(self) -> None:
         # Во вкладку (wt_autotrade.live): счёт, позиции на нём и сигнал жизни.
         self.st["scan_pos"] = {w: {c: str(v) for c, v in p.items()} for w, p in self.scan_pos.items()}
-        self.st.update(heartbeat=self.clock(), simulated=self.okx.simulated, equity=self.equity,
+        self.st.update(simulated=self.okx.simulated, equity=self.equity,
                        positions=[{k: p.get(k) for k in ("instId", "upl")} for p in self.positions])
+        # Ничего не изменилось — файл не переписываем, пока сигнал жизни не
+        # старше SAVE_BEAT_MS (вкладка считает службу живой 2 минуты): шаг —
+        # раз в 5 с, а 500 счетов × файл на каждом шаге — сотни ГБ записи в сутки.
+        body = json.dumps({k: v for k, v in self.st.items() if k != "heartbeat"}, ensure_ascii=False, sort_keys=True)
+        now = self.clock()
+        if body == self._saved[0] and now - self._saved[1] < SAVE_BEAT_MS:
+            return
+        self.st["heartbeat"] = now
         tmp = os.path.join(self.dir, "state.json.tmp")
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(self.st, f, ensure_ascii=False)
         os.replace(tmp, os.path.join(self.dir, "state.json"))
+        self._saved = (body, now)
 
     def event(self, text: str) -> None:
+        """Строка в журнал счёта (вкладка, live.log) и службы. Та же строка,
+        что последняя, моложе EVENT_REPEAT_SEC, — не повторяется: сбой,
+        который держится (OKX не отдаёт каталог, ключ не принят), не
+        вытесняет из 50 строк журнала входы и выходы."""
+        if repeated(self.st.get("events"), text):
+            return
         line = f"{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')} {text}"
         self._log(f"[AUTO-LIVE] {text}")
         self.st["events"] = [*self.st.get("events", [])[-49:], line]
@@ -1138,6 +1175,15 @@ class Trader:
                 f.write(line + "\n")
         except OSError:
             pass
+
+    def _log_once(self, kind: str, text: str) -> None:
+        """Сбой, который повторяется на каждом шаге (Hyperliquid или база не
+        отвечают), — в журнал службы не чаще раза в EVENT_REPEAT_SEC на счёт
+        (500 счетов × шаг раз в 5 с затопили бы журнал)."""
+        now = time.time()
+        if now - self._logged.get(kind, -math.inf) >= EVENT_REPEAT_SEC:
+            self._logged[kind] = now
+            self._log(text)
 
     def is_on(self) -> bool:
         try:
@@ -1474,7 +1520,7 @@ class Trader:
         try:
             got = self.hl({"type": "clearinghouseState", "user": wallet, **({"dex": dex} if dex else {})})
         except (OkxError, OSError, ValueError) as e:
-            self._log(f"[AUTO-LIVE] позиция трейдера не получена — {e}; повтор позже")
+            self._log_once("hl", f"[AUTO-LIVE] позиция трейдера не получена — {e}; повтор позже")
             return None
         if not (isinstance(got, dict) and isinstance(got.get("marginSummary"), dict)
                 and isinstance(got.get("assetPositions"), list)):
@@ -1739,7 +1785,7 @@ class Trader:
         try:
             picked, funnel, wallets = self.sig.leaders(start)
         except (OSError, sqlite3.Error) as e:
-            self._log(f"[AUTO-LIVE] трейдеры не отобраны — {e}; повтор")
+            self._log_once("leaders", f"[AUTO-LIVE] трейдеры не отобраны — {e}; повтор")
             return
         self.leaders, self.leaders_day = picked, day
         top = sorted(self.leaders.items(), key=lambda kv: (-kv[1][1] / kv[1][0], -kv[1][0]))[:30]
@@ -2144,6 +2190,9 @@ class Accounts:
     def home(self, acc: str) -> str:
         return os.path.join(self.dir, "accounts", acc)
 
+    def _log_acc(self, acc: str, text: str) -> None:
+        self._log(text.replace("[AUTO-LIVE] ", f"[AUTO-LIVE] счёт {acc}: ", 1))
+
     def _fail(self, acc: str, msg: str) -> None:
         """Ключ счёта друга не принят — во вкладку и в журнал службы: трейдер
         есть (новый ключ не подошёл) — в его ошибку, он работает дальше по
@@ -2232,7 +2281,9 @@ class Accounts:
         okx = Okx(str(k.get("key")), str(k.get("secret")), str(k.get("passphrase")), self.simulated,
                   transport=self.transport, shared=self.shared)
         del k, raw
-        tr = Trader(okx, self.sig, self.home(acc), self.clock, self._log, self.hl)
+        # Строки журнала службы — с номером счёта: иначе входы и сбои 500 друзей
+        # и свои смешались бы без подписи.
+        tr = Trader(okx, self.sig, self.home(acc), self.clock, functools.partial(self._log_acc, acc), self.hl)
         try:
             base = okx.detect(str(tr.st.get("base") or ""))
             cfg = okx.config()

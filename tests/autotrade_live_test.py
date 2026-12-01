@@ -2597,6 +2597,65 @@ class AccountsTest(Base):
         self.assertIn("нет ключа OKX", st["error"])
         self.assertEqual((st["opens"], st["uid"]), ([op], "777"), "свой счёт без ключа — записи позиций не стёрты")
 
+    def test_repeated_failures_do_not_flood_logs(self) -> None:
+        """Сбой, который держится, — одна строка журнала счёта за
+        EVENT_REPEAT_SEC, а не по строке на каждую сверку (50 строк журнала —
+        для входов и выходов); то же — ключ, который снова и снова не
+        принят; в журнал службы — не чаще раза в 10 минут на счёт; строки
+        счёта друга в журнале службы — с номером счёта."""
+        self.register(self.ACC)
+        self.inbox(self.KEY)
+        acc = self.accounts()
+        acc.refresh(0.0)
+        tr = acc.traders[self.ACC]
+        n = len(tr.st["events"])
+        for _ in range(3):
+            tr.event("каталог бумаг OKX недоступен — 50001")
+        tr.event("другое")
+        tr.event("каталог бумаг OKX недоступен — 50001")
+        self.assertEqual(tr.st["events"][n:][0][20:], "каталог бумаг OKX недоступен — 50001")
+        self.assertEqual(len(tr.st["events"]) - n, 3, "повтор подряд — одной строкой; после другой — снова")
+        old = lv.datetime.fromtimestamp(lv.time.time() - lv.EVENT_REPEAT_SEC - 1, lv.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        tr.st["events"][-1] = old + tr.st["events"][-1][19:]
+        tr.event("каталог бумаг OKX недоступен — 50001")
+        self.assertEqual(len(tr.st["events"]) - n, 4, "держится дольше 10 минут — строка снова")
+        self.assertTrue(any(x.startswith(f"[AUTO-LIVE] счёт {self.ACC}: каталог") for x in self.logs), self.logs[-3:])
+        before = len(self.logs)
+        with mock.patch.object(tr, "hl", side_effect=OSError("сеть")):
+            for _ in range(5):
+                self.assertIsNone(tr._hl_state("0xt"))
+        self.assertEqual(len(self.logs) - before, 1, "Hyperliquid молчит — в журнал службы раз в 10 минут")
+        live = os.path.join(self.dir, "other", "live")
+        for _ in range(3):
+            lv.note_error(live, "ключ OKX не принят: 50113", 1)
+        with open(os.path.join(live, "state.json"), encoding="utf-8") as f:
+            self.assertEqual(len(json.load(f)["events"]), 1, "ключ снова не принят — та же строка не множится")
+
+    def test_state_written_only_when_changed_or_beat_due(self) -> None:
+        """state.json — только когда что-то изменилось или сигналу жизни пора
+        (SAVE_BEAT_MS): шаг раз в 5 с × 500 счетов — не 100 записей файла в
+        секунду."""
+        self.register(self.ACC)
+        self.inbox(self.KEY)
+        acc = self.accounts()
+        acc.refresh(0.0)
+        tr = acc.traders[self.ACC]
+        with mock.patch.object(lv.os, "replace", wraps=lv.os.replace) as rep:
+            tr.save()
+            tr.save()
+            self.assertEqual(rep.call_count, 0, "ничего не изменилось — не пишем")
+            tr.st["last_skip"] = {"coin": "BTC"}
+            tr.save()
+            self.assertEqual(rep.call_count, 1, "изменилось — пишем")
+            beat = self.friend_state()["heartbeat"]
+            self.now += lv.SAVE_BEAT_MS - 1
+            tr.save()
+            self.assertEqual(rep.call_count, 1)
+            self.now += 1
+            tr.save()
+            self.assertEqual(rep.call_count, 2, "сигнал жизни — не реже раза в минуту")
+        self.assertEqual(self.friend_state()["heartbeat"], beat + lv.SAVE_BEAT_MS)
+
     def test_friend_failure_pauses_only_him_and_registry_guard(self) -> None:
         """Шаг счёта друга упал — в его журнал и пауза ему (минута), не служба;
         список: только id из 8 hex-знаков и не больше ACCOUNTS_MAX."""

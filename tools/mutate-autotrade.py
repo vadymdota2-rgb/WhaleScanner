@@ -26,6 +26,13 @@ ENV = {**os.environ, "AUTOTRADE_PROPS": "400", "AUTOTRADE_FUZZ": "400", "AUTOTRA
 EQUIV: set[str] = {"повтор: свеча — по началу"}
 
 MUTS = [
+    ('        if repeated(self.st.get("events"), text):\n            return', '        if False:\n            return', "журнал: повтор строки — одной"),
+    ('    return 0 <= time.time() - at < EVENT_REPEAT_SEC', '    return True', "журнал: повтор — снова через 10 минут"),
+    ('    if not repeated(ev, msg):', '    if True:', "ключ не принят снова — строка не множится"),
+    ('        if now - self._logged.get(kind, -math.inf) >= EVENT_REPEAT_SEC:', '        if True:', "журнал службы: повторяющийся сбой — раз в 10 минут"),
+    ('functools.partial(self._log_acc, acc)', 'self._log', "журнал службы: строки друга — с номером счёта"),
+    ('        if body == self._saved[0] and now - self._saved[1] < SAVE_BEAT_MS:', '        if False:', "state.json: без изменений — не пишем"),
+    ('        if body == self._saved[0] and now - self._saved[1] < SAVE_BEAT_MS:', '        if body == self._saved[0]:', "state.json: сигнал жизни — раз в минуту"),
     ('            if uid and (uid == self.owner_uid or uid in {u for a, u in self.uids.items() if a != acc}):', '            if uid and uid in {u for a, u in self.uids.items() if a != acc}:', "друзья: счёт владельца — не второй раз"),
     ('            if uid and (uid == self.owner_uid or uid in {u for a, u in self.uids.items() if a != acc}):', '            if uid and uid == self.owner_uid:', "друзья: счёт другого друга — не второй раз"),
     ('        if prev and uid and prev != uid and tr.st["opens"]:', '        if False:', "друзья: ключ другого счёта при позициях — нет"),
