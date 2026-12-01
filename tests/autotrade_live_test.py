@@ -485,7 +485,8 @@ class TradeTest(Base):
         tr = self.go()
         self.opened(tr)
         st = self.state()
-        self.assertEqual((st["fee_rate"]["taker"], st["fee_rate"]["maker"], st["fee_rate"]["inst_type"]), (0.05, 0.02, "SWAP"))
+        self.assertEqual((st["fee_rate"]["taker"], st["fee_rate"]["maker"]), (0.05, 0.02))
+        self.assertEqual({c[2]["instType"] for c in self.ex.calls if c[1] == "/api/v5/account/trade-fee"}, {"SWAP"})
 
     def test_same_instrument_as_manual_is_skipped(self) -> None:
         """Ручная позиция на той же бумаге: сделка бота смешалась бы с ней
@@ -720,7 +721,7 @@ class ExitTest(Base):
         tr = self.trader()
         tr.sync()   # первая сверка шага после перезапуска
         op = tr.st["opens"][0]
-        self.assertEqual((op.get("adopted"), op["wallet"], op["copy"]["our_prev"]), (None, "0xt", 50.0))
+        self.assertEqual((op["wallet"], op["copy"]["our_prev"]), ("0xt", 50.0), "из записи «входим» — с трейдером")
         self.out(tr)
         self.step(tr)
         self.assertEqual(self.trades()[-1]["why"], "трейдер вышел")
@@ -945,7 +946,7 @@ class EeaTest(Base):
         self.xperp()
         tr = self.go(on=False)
         self.step(tr)
-        self.assertEqual(self.state()["fee_rate"]["inst_type"], "FUTURES")
+        self.assertEqual([c[2]["instType"] for c in self.ex.calls if c[1] == "/api/v5/account/trade-fee"], ["FUTURES"])
         tr.instr = {}
         with mock.patch.object(tr.okx, "instruments", side_effect=lv.OkxError("50001", "сбой")):
             self.step(tr)
@@ -955,7 +956,7 @@ class EeaTest(Base):
         tr = self.go()
         self.step(tr)
         self.assertEqual(tr.inst_for("BTC"), "BTC-USDT-SWAP")
-        self.assertEqual(self.state()["fee_rate"]["inst_type"], "SWAP")
+        self.assertEqual([c[2]["instType"] for c in self.ex.calls if c[1] == "/api/v5/account/trade-fee"], ["SWAP"])
 
 
 class RejectTest(Base):
@@ -1096,7 +1097,7 @@ class RecoverTest(Base):
         tr.sync()
         tr.save()
         op = self.open()
-        self.assertEqual((op["inst"], op.get("adopted"), op["wallet"], op["copy"]["wallet"]), ("BTC-USDT-SWAP", None, "0xt", "0xt"))
+        self.assertEqual((op["inst"], op["wallet"], op["copy"]["wallet"]), ("BTC-USDT-SWAP", "0xt", "0xt"))
         self.assertNotIn("entering", self.state())
         self.step(tr)
         self.assertEqual(len(self.market_orders()), 1, "повторного входа нет")
@@ -1110,7 +1111,7 @@ class RecoverTest(Base):
         tr.sync()
         tr.save()
         op = self.open()
-        self.assertEqual((op["inst"], op["adopted"], "copy" in op, op["td"], op["lev"]), ("BTC-USDT-SWAP", True, False, "isolated", 10),
+        self.assertEqual((op["inst"], "copy" in op, "wallet" in op, op["td"], op["lev"]), ("BTC-USDT-SWAP", False, False, "isolated", 10),
                          "режим маржи и плечо — с позиции на бирже")
         self.assertTrue(any("трейдер неизвестен" in e for e in self.state()["events"]))
         # Вести её не за кем — бот её не закрывает и через трое суток (закроет владелец).
@@ -1193,8 +1194,8 @@ class RecoverTest(Base):
         tr2 = self.trader()
         self.now += MIN
         tr2.sync()
-        self.assertEqual([(o["inst"], o["copy"]["wallet"], o.get("adopted", False)) for o in tr2.st["opens"]],
-                         [(o["inst"], o["copy"]["wallet"], False) for o in before])
+        self.assertEqual([(o["inst"], o["copy"]["wallet"]) for o in tr2.st["opens"]],
+                         [(o["inst"], o["copy"]["wallet"]) for o in before])
 
 
 class ReviewTest(Base):

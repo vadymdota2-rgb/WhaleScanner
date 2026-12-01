@@ -165,6 +165,9 @@ print("сигнал жизни:", round((now - st.get("heartbeat", 0)) / 1000), 
 print("ошибка:", st.get("error") or "нет")
 print("ключ OKX:", st.get("key_problem") or "в порядке")
 print("капитал:", st.get("equity"))
+jan = st.get("janitor") or {}
+print("память службы:", jan.get("rss_mb"), "МБ (предел 550 — перезапуск), очистка",
+      round((now - jan.get("at", now)) / 60000), "мин назад")
 lead = st.get("leaders") or {}
 print("трейдеров на сутки:", lead.get("count"), "из", lead.get("wallets"))
 print("позиции бота:", [(o.get("inst"), "лонг" if o.get("side") == 1 else "шорт", o.get("px"), o.get("size"), o.get("wallet"),

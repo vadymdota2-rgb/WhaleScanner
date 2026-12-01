@@ -1199,7 +1199,7 @@ class Trader:
                 fee = None
                 self.event(f"комиссии счёта OKX не получены — {e}")
             if fee is not None:   # для бэктеста: те же комиссии, что у счёта
-                self.st["fee_rate"] = {"taker": fee[0], "maker": fee[1], "inst_type": kind, "at": self.clock()}
+                self.st["fee_rate"] = {"taker": fee[0], "maker": fee[1], "at": self.clock()}
         held = {str(p.get("instId")) for p in self.positions}
         if self.st.get("own_unknown"):
             self.st["own_unknown"] = {k: v for k, v in self.st["own_unknown"].items() if k in held}
@@ -1990,7 +1990,7 @@ class Trader:
         opened = int(num(order.get("fillTime")) or num(order.get("cTime")) or self.clock())
         op: dict[str, Any] = {"coin": inst.split("-", 1)[0], "inst": inst, "side": side, "opened": opened, "px": px,
                               "size": size, "notional": round(size * ct * (1 if in_usd else px), 2),
-                              "in_id": str(order.get("ordId") or ""), "adopted": True,
+                              "in_id": str(order.get("ordId") or ""),
                               "td": "isolated" if p.get("mgnMode") == "isolated" else "cross",
                               "lev": int(num(p.get("lever"), LEVERAGE)) or LEVERAGE,
                               "slot": self.free_slot(), "slot_cap": self.equity / MAX_OPEN}

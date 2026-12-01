@@ -515,7 +515,7 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--live-dir", default="", help="каталог живого бота: комиссия его счёта OKX")
     ap.add_argument("--margin", choices=("cross", "isolated"), default="cross",
                     help="режим маржи трейдеров (в базе его нет): cross — по умолчанию у Hyperliquid, его капитал — "
-                         "наше стойло; isolated — его доля капитала и плечо")
+                         "половина стойла; isolated — его доля капитала и плечо")
     ap.add_argument("--now", type=int, default=None, help="повтор на этот момент, мс UTC (нет — сейчас): воспроизводимый прогон")
     ap.add_argument("--nice", type=int, default=0, help="понизить приоритет процесса на столько (служба — 19)")
     ap.add_argument("--fee-taker", type=float, default=None,
