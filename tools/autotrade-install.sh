@@ -47,6 +47,16 @@ if ! grep -qE '^OKX_API_KEY=.+' "$ENV" && [ -t 0 ]; then
     chmod 600 "$ENV"
     echo "ключ записан в $ENV (root, 600)"
 fi
+# Ключ хранилища ключей друзей (счета друзей во вкладке): 32 случайных байта,
+# только здесь (root, 600) — служба шифрует им ключи друзей на диске.
+if ! grep -qE '^AUTOTRADE_VAULT_KEY=[0-9a-f]{64}' "$ENV"; then
+    umask 077
+    sed -i '/^AUTOTRADE_VAULT_KEY=/d' "$ENV"
+    printf 'AUTOTRADE_VAULT_KEY=%s\n' "$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')" >>"$ENV"
+    chown root:root "$ENV"
+    chmod 600 "$ENV"
+    echo "ключ хранилища для счетов друзей создан в $ENV (не менять: иначе ключи друзей придётся вписать заново)"
+fi
 install -d -o "$USER_NAME" -g "$USER_NAME" -m 755 "$DATA" "$DATA/live"
 systemctl daemon-reload
 systemctl enable whale-autotrade >/dev/null

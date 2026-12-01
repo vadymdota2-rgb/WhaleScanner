@@ -28,6 +28,7 @@ import tempfile
 import unittest
 import urllib.parse
 from decimal import Decimal
+from typing import ClassVar
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -72,6 +73,7 @@ class FakeOkx:
         self.bid: dict[str, float] = {}    # стакан: лучшие цены покупателя и продавца (нет — цена сделки)
         self.ask: dict[str, float] = {}
         self.rest = False                  # лимиты мейкера висят (не исполняются сразу)
+        self.perm = "read_only,trade"      # права ключа (account/config)
 
     def __call__(self, method: str, url: str, headers: dict, body: bytes | None):
         u = urllib.parse.urlparse(url)
@@ -88,7 +90,7 @@ class FakeOkx:
             return ok([{"instId": q["instId"], "last": str(last), "bidPx": str(self.bid.get(q["instId"], last)),
                         "askPx": str(self.ask.get(q["instId"], last))}])
         if p == "/api/v5/account/config":
-            return ok([{"posMode": self.pos_mode, "acctLv": "2"}])
+            return ok([{"posMode": self.pos_mode, "acctLv": "2", "perm": self.perm}])
         if p == "/api/v5/account/balance":
             return ok([{"totalEq": str(self.eq)}])
         if p == "/api/v5/account/positions":
@@ -2397,6 +2399,177 @@ sys.exit(code)
 """
 
 
+class AccountsTest(Base):
+    """Счета друзей (правило владельца 01.12.2026): ключ — во входящем от API,
+    служба сразу шифрует его в хранилище и стирает входящий; на каждый счёт —
+    свой трейдер с теми же правилами, свой «Старт»/«Стоп»; ключ с правом
+    вывода — нет; сбой счёта друга — пауза только ему."""
+
+    ACC = "0a1b2c3d"
+    VAULT = bytes(range(32))
+
+    def setUp(self) -> None:
+        super().setUp()
+        make_db(self.db, [])
+        self.picked()
+        self.home = os.path.join(self.dir, "accounts", self.ACC)
+
+    def register(self, *ids: str) -> None:
+        with open(os.path.join(self.dir, "accounts.json"), "w", encoding="utf-8") as f:
+            json.dump({"accounts": [{"id": i, "name": "Друг"} for i in ids]}, f)
+
+    def inbox(self, body: object) -> str:
+        os.makedirs(self.home, exist_ok=True)
+        path = os.path.join(self.home, "key.inbox")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(body if isinstance(body, str) else json.dumps(body))
+        return path
+
+    def accounts(self, vault: bytes | None = VAULT) -> lv.Accounts:
+        return lv.Accounts(self.dir, lv.Signals(self.db), vault, clock=lambda: self.now, log=self.logs.append,
+                           hl=self.hl, transport=self.ex)
+
+    def friend_state(self) -> dict:
+        with open(os.path.join(self.home, "live", "state.json"), encoding="utf-8") as f:
+            return json.load(f)
+
+    KEY: ClassVar[dict[str, str]] = {"key": "FRIEND-KEY", "secret": "FRIEND-SECRET-private", "passphrase": "FRIEND-PASS"}
+
+    def test_vault_seal_and_key(self) -> None:
+        """Шифр хранилища: тот же ключ — то же; другой ключ, порча, обрезок —
+        None; ключ хранилища — 32 байта и больше в hex, иначе None."""
+        blob = lv.seal(self.VAULT, b"secret text")
+        self.assertNotIn(b"secret", blob)
+        self.assertEqual(lv.unseal(self.VAULT, blob), b"secret text")
+        self.assertNotEqual(lv.seal(self.VAULT, b"secret text"), blob, "nonce — свой каждый раз")
+        self.assertIsNone(lv.unseal(bytes(32), blob))
+        self.assertIsNone(lv.unseal(self.VAULT, blob[:20] + bytes([blob[20] ^ 1]) + blob[21:]))
+        self.assertIsNone(lv.unseal(self.VAULT, blob[:47]))
+        self.assertEqual(lv.unseal(self.VAULT, lv.seal(self.VAULT, b"")), b"")
+        long = bytes(range(256)) * 3
+        self.assertEqual(lv.unseal(self.VAULT, lv.seal(self.VAULT, long)), long, "больше одного блока потока")
+        self.assertEqual(lv.vault_key({lv.VAULT_ENV: "ab" * 32}), bytes([0xAB]) * 32)
+        for bad in ("ab" * 31, "zz" * 32, ""):
+            self.assertIsNone(lv.vault_key({lv.VAULT_ENV: bad}), bad)
+        self.assertIsNone(lv.vault_key({}))
+
+    def test_friend_key_to_vault_and_own_trading(self) -> None:
+        """Ключ из входящего — в хранилище (600, зашифрован), входящий стёрт;
+        трейдер друга торгует по тем же сигналам от своего капитала, когда у
+        него «Старт»; «Стоп» — не входит; удалён из списка — не ведём."""
+        self.register(self.ACC)
+        inbox = self.inbox(self.KEY)
+        acc = self.accounts()
+        acc.refresh(0.0)
+        self.assertFalse(os.path.exists(inbox), "входящий стёрт")
+        vault = os.path.join(self.home, "key.vault")
+        self.assertEqual(os.stat(vault).st_mode & 0o777, 0o600)
+        with open(vault, "rb") as f:
+            raw = f.read()
+        self.assertNotIn(b"FRIEND", raw)
+        self.assertEqual(json.loads(lv.unseal(self.VAULT, raw)), self.KEY)
+        tr = acc.traders[self.ACC]
+        self.assertEqual(tr.dir, os.path.join(self.home, "live"))
+        self.assertIn("ключ OKX друга принят", self.friend_state()["events"][-1])
+        self.assertFalse(any("FRIEND" in x for x in self.logs), "ключ — не в журнал")
+        tr.scan_pos = PrimedScan()
+        self.his("0xt", "BTC", 0, 0.5, "B", 100_000.0, ago=MIN)
+        acc.step(0.0)
+        self.assertEqual(self.market_orders(), [], "у друга «Стоп» — не входит")
+        with open(os.path.join(self.home, "switch.json"), "w") as f:
+            json.dump({"on": True}, f)
+        for _ in range(3):
+            self.now += MIN
+            tr.last_sync = 0
+            acc.step(0.0)
+        [m] = self.market_orders()
+        self.assertEqual((m["side"], m["sz"]), ("buy", "50"), "от его капитала: тот же расчёт, что у владельца")
+        self.assertEqual(len(self.friend_state()["opens"]), 1)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "live", "state.json")), "свой счёт владельца не тронут")
+        self.register()
+        acc.refresh(1.0)
+        self.assertEqual(acc.traders, {})
+
+    def test_bad_inbox_no_vault_withdraw_and_retry(self) -> None:
+        """Входящий испорчен — ошибка во вкладку, стёрт; нет ключа хранилища —
+        ключ не сохраняется (и входящий стёрт); ключ с правом вывода — не
+        берём; повтор не раньше чем через 5 минут; хранилище другим ключом —
+        «не расшифровать»."""
+        self.register(self.ACC)
+        for body in ("{мусор", {"key": "k", "secret": "", "passphrase": "p"}, {"key": " k", "secret": "s", "passphrase": "p"},
+                     {"key": "k" * 129, "secret": "s", "passphrase": "p"}, {"key": "ключ", "secret": "s", "passphrase": "p"}):
+            path = self.inbox(body)
+            self.accounts().refresh(0.0)
+            self.assertFalse(os.path.exists(path), body)
+            self.assertIn("испорчен", self.friend_state()["error"], body)
+        path = self.inbox(self.KEY)
+        self.accounts(vault=None).refresh(0.0)
+        self.assertFalse(os.path.exists(path))
+        self.assertFalse(os.path.exists(os.path.join(self.home, "key.vault")))
+        self.assertIn("нет AUTOTRADE_VAULT_KEY", self.friend_state()["error"])
+        self.ex.perm = "read_only,withdraw,trade"
+        self.inbox(self.KEY)
+        acc = self.accounts()
+        acc.refresh(0.0)
+        self.assertEqual(acc.traders, {})
+        self.assertIn("право вывода", self.friend_state()["error"])
+        calls = len(self.ex.calls)
+        acc.refresh(299.0)
+        self.assertEqual(len(self.ex.calls), calls, "повтор — не раньше 5 минут")
+        self.ex.perm = "read_only,trade"
+        acc.refresh(300.0)
+        self.assertIn(self.ACC, acc.traders)
+        other = self.accounts(vault=bytes(32))
+        other.refresh(0.0)
+        self.assertEqual(other.traders, {})
+        self.assertIn("не расшифровать", self.friend_state()["error"])
+        os.remove(os.path.join(self.home, "key.vault"))
+        self.accounts().refresh(0.0)
+        self.assertIn("ключ OKX не задан", self.friend_state()["error"])
+
+    def test_friend_failure_pauses_only_him_and_registry_guard(self) -> None:
+        """Шаг счёта друга упал — в его журнал и пауза ему (минута), не служба;
+        список: только id из 8 hex-знаков и не больше ACCOUNTS_MAX."""
+        self.register(self.ACC)
+        self.inbox(self.KEY)
+        acc = self.accounts()
+        acc.refresh(0.0)
+        tr = acc.traders[self.ACC]
+        calls = {"n": 0}
+
+        def boom() -> None:
+            calls["n"] += 1
+            raise RuntimeError("биржа ответила мусором")
+        tr.step = boom  # type: ignore[method-assign]
+        acc.step(100.0)
+        acc.step(159.0)
+        self.assertEqual(calls["n"], 1, "пауза минуту")
+        acc.step(160.0)
+        self.assertEqual(calls["n"], 2)
+        self.assertIn("сбой: биржа ответила мусором", self.friend_state()["events"][-1])
+        with open(os.path.join(self.dir, "accounts.json"), "w", encoding="utf-8") as f:
+            json.dump({"accounts": [{"id": "../../etc"}, {"id": "ABCDEF12"}, {"id": 5}, "x",
+                                    *({"id": f"{i:08x}", "name": "n" * 50} for i in range(12))]}, f)
+        reg = acc.registry()
+        self.assertEqual(sorted(reg), [f"{i:08x}" for i in range(lv.ACCOUNTS_MAX)])
+        self.assertEqual({len(n) for n in reg.values()}, {40})
+        with open(os.path.join(self.dir, "accounts.json"), "w", encoding="utf-8") as f:
+            f.write("[мусор")
+        self.assertEqual(acc.registry(), {})
+
+    def test_leaders_once_for_all_accounts(self) -> None:
+        """Отбор на сутки — один на все счета: тот же отрезок — из памяти."""
+        sig = lv.Signals(self.db)
+        with mock.patch.object(lv.core, "trader_results", wraps=lv.core.trader_results) as tr_res:
+            first = sig.leader_results(0, 10)
+            self.assertIs(sig.leader_results(0, 10), first)
+            sig.leader_results(0, 11)
+            self.assertEqual(tr_res.call_count, 2)
+            with mock.patch.object(lv.time, "monotonic", return_value=lv.time.monotonic() + lv.LEADER_CACHE_SEC + 1):
+                sig.leader_results(0, 11)
+            self.assertEqual(tr_res.call_count, 3, "из памяти — не дольше LEADER_CACHE_SEC")
+
+
 class BacktestServiceTest(unittest.TestCase):
     """Бэктест — в службе торговли, не в API: по запросу и ночью, пока
     модуль включён; итог — latest/prev; «Стоп» прерывает; предел памяти
@@ -2625,13 +2798,14 @@ class BacktestServiceTest(unittest.TestCase):
 class SignalsDbTest(Base):
     def test_backtest_keeps_one_connection_service_opens_each_time(self) -> None:
         """База бота — только для отбора (и бэктеста): keep — одно соединение на
-        все запросы; без keep (служба) — своё на каждый запрос."""
+        все запросы; без keep (служба) — своё на каждый запрос (тот же отрезок —
+        из памяти, AccountsTest)."""
         make_db(self.db, [])
         for keep, want in ((True, 1), (False, 3)):
             sig = lv.Signals(self.db, keep=keep)
             with mock.patch.object(lv.core, "open_ro", wraps=lv.core.open_ro) as opened:
-                for _ in range(3):
-                    sig.leader_results(0, self.now)
+                for i in range(3):
+                    sig.leader_results(0, self.now + i)
             self.assertEqual(opened.call_count, want, keep)
             sig.close()
             sig.close()   # повторно — без ошибки

@@ -66,6 +66,15 @@
 Кнопки «Старт»/«Стоп» во вкладке пишут switch.json: «Стоп» — новых входов
 нет; открытые позиции бот ведёт вслед за трейдерами до выхода.
 
+Счета друзей (правило владельца 01.12.2026, Accounts): владелец вписывает их
+ключи OKX во вкладке; API кладёт ключ во входящий файл
+accounts/<id>/key.inbox, служба сразу шифрует его в key.vault (ключом
+AUTOTRADE_VAULT_KEY из /etc/whale-autotrade.env — он есть только у службы)
+и стирает входящий. На каждый счёт — свой трейдер с теми же правилами, от
+капитала этого счёта (те же сигналы, свои стойла и позиции), свой
+«Старт»/«Стоп» (accounts/<id>/switch.json) и своё состояние
+(accounts/<id>/live). Ключ с правом вывода — не принимается.
+
 Состояние — в каталоге модуля (WT_AUTOTRADE_DIR/live): state.json (для
 вкладки; там же позиции отобранных с прошлого опроса), trades.jsonl
 (закрытые сделки), catalog.json (бумаги счёта — для бэктеста), live.log.
@@ -84,6 +93,7 @@ import hmac
 import json
 import math
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -150,6 +160,11 @@ FILL_TOL = 0.05            # цена исполнения входа — не �
 ADOPT_TOL = 0.5            # подхват позиции: средняя цена — не дальше 50 % от рынка
 MISS_WAIT_MS = 60_000      # ордер входа не исполнился — этот сигнал снова не раньше чем через минуту
 POLL_SEC = 5               # опрос базы
+LEADER_CACHE_SEC = 600     # отбор на сутки — общий для всех счетов (Signals.leader_results)
+ACCOUNTS_MAX = 10          # счетов друзей — не больше
+ACCOUNT_RETRY_SEC = 300    # ключ друга не принят — повтор через 5 минут
+ACCOUNT_FAIL_PAUSE_SEC = 60   # шаг счёта друга упал — пауза только ему
+ACCOUNT_ID = re.compile(r"[0-9a-f]{8}")
 SYNC_SEC = 15              # сверка счёта
 INSTR_TTL = 3600           # каталог OKX — раз в час
 TAG = "wt"                 # приставка clOrdId наших ордеров
@@ -487,22 +502,30 @@ class Signals:
         self.db = db
         self.keep = keep   # бэктест: одно соединение на весь проход; служба — на запрос (бот мог пересоздать базу)
         self._kept: sqlite3.Connection | None = None
+        # Отбор на сутки — один на все счета (свой и друзей): тот же отрезок —
+        # из памяти (LEADER_CACHE_SEC), а не 30 дней базы заново на каждый счёт.
+        self._leaders: tuple[tuple[int, int], float, dict[str, list[float]]] | None = None
 
     def leader_results(self, since: int, until: int) -> dict[str, list[float]]:
         """Итоги кошельков за [since, until) — для отбора трейдеров
         (core.trader_results): все их сделки (и закрытия, и открытия — для
         длительности позиций), забаненные боты — нет; строки — потоком. Нет
         базы — OSError: ошибка шага, а не выход службы."""
+        if self._leaders is not None and self._leaders[0] == (since, until) \
+                and time.monotonic() - self._leaders[1] < LEADER_CACHE_SEC:
+            return self._leaders[2]
         con = self._kept if self.keep and self._kept is not None else core.open_ro(self.db)
         if self.keep:
             self._kept = con
         try:
             banned = con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'hl_banned'").fetchone()
             sql = LEADER_SQL_BAN if banned else LEADER_SQL
-            return core.trader_results(con.execute(sql, (since, until)), until, since)
+            got = core.trader_results(con.execute(sql, (since, until)), until, since)
         finally:
             if not self.keep:
                 con.close()
+        self._leaders = ((since, until), time.monotonic(), got)
+        return got
 
     def close(self) -> None:
         if self._kept is not None:
@@ -730,6 +753,18 @@ class Janitor:
     def run(self, tr: Trader, bts: Backtests | None, now: float) -> bool:
         """Очистка; True — пора перезапуститься (память не вернулась)."""
         self.last = now
+        self.tidy(tr, now)
+        busy = bts is not None and bts.proc is not None   # идёт пересчёт — его лог и кеш не трогаем
+        if not busy:
+            self.rotate(os.path.join(self.dir, "last_run.log"))
+            self.clean_cache(os.path.join(self.dir, "cache"), now)
+        gc.collect()
+        mb = self.rss()
+        tr.st["janitor"] = {"at": int(now * 1000), "rss_mb": round(mb, 1)}
+        return mb > RSS_MAX_MB and not busy and "entering" not in tr.st
+
+    def tidy(self, tr: Trader, now: float) -> None:
+        """Счёт (свой и каждого друга): истёкшие запреты бумаг и паузы — убрать, журнал — с ротацией."""
         # Истёкшие запреты бумаг (15 минут — сбой, неделя — OKX не даёт) — убрать.
         blocked = tr.st.get("blocked")
         ms = int(now * 1000)
@@ -740,14 +775,6 @@ class Janitor:
         tr.st["market_block"] = {k: v for k, v in mb.items() if isinstance(v, dict) and ms - num(v.get("at")) < MARKET_PAUSE_MS} \
             if isinstance(mb, dict) else {}
         self.rotate(os.path.join(tr.dir, "live.log"))
-        busy = bts is not None and bts.proc is not None   # идёт пересчёт — его лог и кеш не трогаем
-        if not busy:
-            self.rotate(os.path.join(self.dir, "last_run.log"))
-            self.clean_cache(os.path.join(self.dir, "cache"), now)
-        gc.collect()
-        mb = self.rss()
-        tr.st["janitor"] = {"at": int(now * 1000), "rss_mb": round(mb, 1)}
-        return mb > RSS_MAX_MB and not busy and "entering" not in tr.st
 
     @staticmethod
     def rotate(path: str) -> None:
@@ -787,6 +814,60 @@ class Janitor:
             except OSError:
                 pass
         return freed
+
+
+# ── хранилище ключей друзей ──────────────────────────────────────────────────
+
+VAULT_ENV = "AUTOTRADE_VAULT_KEY"   # 64 шестнадцатеричных знака в /etc/whale-autotrade.env (только у службы)
+
+
+def vault_key(env: dict[str, str] | os._Environ[str]) -> bytes | None:
+    """Ключ хранилища из окружения службы: 32 байта и больше (hex); нет или
+    мусор — None (ключи друзей тогда не принимаются)."""
+    raw = str(env.get(VAULT_ENV, "")).strip()
+    try:
+        key = bytes.fromhex(raw)
+    except ValueError:
+        return None
+    return key if len(key) >= 32 else None
+
+
+def _stream(key: bytes, nonce: bytes, n: int) -> bytes:
+    """Поток для шифра: HMAC-SHA256(ключ, nonce ‖ номер блока) — PRF в режиме счётчика."""
+    return b"".join(hmac.new(key, nonce + i.to_bytes(4, "big"), hashlib.sha256).digest()
+                    for i in range((n + 31) // 32))[:n]
+
+
+def seal(key: bytes, plain: bytes) -> bytes:
+    """Зашифровать и подписать (encrypt-then-MAC: поток HMAC-SHA256 в режиме
+    счётчика и HMAC-SHA256 над nonce и шифротекстом; ключи шифра и подписи —
+    свои, из ключа хранилища): nonce 16 ‖ шифротекст ‖ подпись 32."""
+    ek, mk = (hmac.new(key, tag, hashlib.sha256).digest() for tag in (b"wt-vault-enc", b"wt-vault-mac"))
+    nonce = os.urandom(16)
+    ct = bytes(a ^ b for a, b in zip(plain, _stream(ek, nonce, len(plain)), strict=True))
+    return nonce + ct + hmac.new(mk, nonce + ct, hashlib.sha256).digest()
+
+
+def unseal(key: bytes, blob: bytes) -> bytes | None:
+    """Расшифровать seal; подпись не сошлась (другой ключ, порча) — None."""
+    if len(blob) < 48:
+        return None
+    ek, mk = (hmac.new(key, tag, hashlib.sha256).digest() for tag in (b"wt-vault-enc", b"wt-vault-mac"))
+    nonce, ct, sig = blob[:16], blob[16:-32], blob[-32:]
+    if not hmac.compare_digest(sig, hmac.new(mk, nonce + ct, hashlib.sha256).digest()):
+        return None
+    return bytes(a ^ b for a, b in zip(ct, _stream(ek, nonce, len(ct)), strict=True))
+
+
+def write_private(path: str, data: bytes) -> None:
+    """Файл только для владельца службы (600), атомарно."""
+    tmp = path + ".tmp"
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(tmp)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    os.replace(tmp, path)
 
 
 # ── трейдер ──────────────────────────────────────────────────────────────────
@@ -1870,6 +1951,158 @@ class Trader:
         self.save()
 
 
+class Accounts:
+    """Счета друзей (правило владельца 01.12.2026: «добавлять друзей, чтобы им
+    клонировало всё»): список — accounts.json (пишет API: id и имя, без
+    ключей); ключ — из входящего accounts/<id>/key.inbox (пишет API) сразу в
+    зашифрованный accounts/<id>/key.vault (seal ключом хранилища), входящий
+    стирается. На каждый счёт — свой Trader (те же правила и сигналы, от
+    капитала этого счёта; свой «Старт»/«Стоп» — accounts/<id>/switch.json;
+    состояние — accounts/<id>/live). Ключ с правом вывода — не принимается.
+    Сбой счёта друга не трогает ни свой счёт, ни других: пауза только ему."""
+
+    def __init__(self, data_dir: str, signals: Signals, vault: bytes | None, simulated: bool = False,
+                 clock: Callable[[], int] = now_ms, log: Callable[[str], None] | None = None,
+                 hl: Callable[[dict[str, Any]], Any] = hl_info, transport: Transport | None = None) -> None:
+        self.dir, self.sig, self.vault, self.simulated = data_dir, signals, vault, simulated
+        self.clock, self.hl, self.transport = clock, hl, transport
+        self._log = log or (lambda s: print(s, flush=True))
+        self.traders: dict[str, Trader] = {}
+        self.tried: dict[str, float] = {}     # счёт → когда пробовали принять ключ
+        self.paused: dict[str, float] = {}    # счёт → до какого времени пауза после сбоя шага
+
+    def registry(self) -> dict[str, str]:
+        """Счета друзей из accounts.json: {id: имя}; порча, чужие id — без них."""
+        try:
+            with open(os.path.join(self.dir, "accounts.json"), encoding="utf-8") as f:
+                got = json.load(f)
+        except (OSError, ValueError):
+            return {}
+        rows = got.get("accounts") if isinstance(got, dict) else None
+        out: dict[str, str] = {}
+        for r in rows if isinstance(rows, list) else []:
+            if isinstance(r, dict) and isinstance(r.get("id"), str) and ACCOUNT_ID.fullmatch(r["id"]) \
+                    and len(out) < ACCOUNTS_MAX:
+                out[r["id"]] = str(r.get("name") or "")[:40]
+        return out
+
+    def home(self, acc: str) -> str:
+        return os.path.join(self.dir, "accounts", acc)
+
+    def _fail(self, acc: str, msg: str) -> None:
+        """Ошибка счёта друга — во вкладку (его state.json) и в журнал службы."""
+        live = os.path.join(self.home(acc), "live")
+        os.makedirs(live, exist_ok=True)
+        line = f"{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')} {msg}"
+        write_private(os.path.join(live, "state.json"), json.dumps(
+            {"error": msg, "heartbeat": self.clock(), "opens": [], "events": [line]}, ensure_ascii=False).encode())
+        self._log(f"[AUTO-LIVE] счёт {acc}: {msg}")
+
+    def _take_inbox(self, acc: str, inbox: str) -> bool:
+        """Входящий ключ — в хранилище (зашифрованным); входящий — стереть
+        всегда. Не принят (порча, нет ключа хранилища) — False."""
+        try:
+            with open(inbox, encoding="utf-8") as f:
+                got = json.load(f)
+        except (OSError, ValueError):
+            got = None
+        finally:
+            with contextlib.suppress(OSError):
+                size = os.path.getsize(inbox)
+                with open(inbox, "r+b") as f:   # сначала затереть, потом удалить
+                    f.write(b"\0" * size)
+                os.remove(inbox)
+        self.traders.pop(acc, None)
+        self.tried.pop(acc, None)
+        fields = ("key", "secret", "passphrase")
+        if not (isinstance(got, dict) and all(isinstance(got.get(k), str) and 0 < len(got[k]) <= 128
+                                              and got[k].isascii() and got[k].strip() == got[k] for k in fields)):
+            self._fail(acc, "ключ OKX друга испорчен — впишите его заново")
+            return False
+        if self.vault is None:
+            self._fail(acc, f"нет {VAULT_ENV} в /etc/whale-autotrade.env — ключ друга не сохранён "
+                            "(sudo bash tools/autotrade-install.sh создаст его), впишите ключ заново")
+            return False
+        write_private(os.path.join(self.home(acc), "key.vault"),
+                      seal(self.vault, json.dumps({k: got[k] for k in fields}).encode()))
+        self._log(f"[AUTO-LIVE] счёт {acc}: ключ OKX принят в хранилище")
+        return True
+
+    def _build(self, acc: str) -> None:
+        """Трейдер счёта друга: ключ из хранилища, адрес OKX, права ключа."""
+        path = os.path.join(self.home(acc), "key.vault")
+        if not os.path.exists(path):
+            self._fail(acc, "ключ OKX не задан")
+            return
+        if self.vault is None:
+            self._fail(acc, f"нет {VAULT_ENV} в /etc/whale-autotrade.env — ключ друга не прочитать")
+            return
+        with open(path, "rb") as f:
+            raw = unseal(self.vault, f.read())
+        try:
+            k = json.loads(raw) if raw is not None else None
+        except ValueError:
+            k = None
+        if not isinstance(k, dict):
+            self._fail(acc, "ключ друга не расшифровать (сменился ключ хранилища?) — впишите его заново")
+            return
+        okx = Okx(str(k.get("key")), str(k.get("secret")), str(k.get("passphrase")), self.simulated,
+                  transport=self.transport)
+        del k, raw
+        tr = Trader(okx, self.sig, self.home(acc), self.clock, self._log, self.hl)
+        try:
+            tr.st["base"] = okx.detect(str(tr.st.get("base") or ""))
+            perm = str(okx.config().get("perm") or "")
+        except (OkxError, OSError) as e:
+            tr.st["error"] = f"ключ OKX друга не принят: {e}"[:300]
+            tr.event(tr.st["error"])
+            tr.save()
+            return
+        if "withdraw" in perm:
+            tr.st["error"] = "у ключа есть право вывода — бот такой не берёт: создайте ключ только с правом «Торговля»"
+            tr.event(tr.st["error"])
+            tr.save()
+            return
+        tr.st["error"] = ""
+        tr.event(f"ключ OKX друга принят: {tr.st['base']}; права: {perm or '?'}")
+        tr.save()
+        self.traders[acc] = tr
+
+    def refresh(self, now: float) -> None:
+        """Список счетов из accounts.json: удалённые — больше не ведём;
+        новый ключ во входящем — в хранилище и трейдер заново; нет трейдера —
+        принять ключ (не чаще ACCOUNT_RETRY_SEC)."""
+        reg = self.registry()
+        for acc in [a for a in self.traders if a not in reg]:
+            self.traders.pop(acc)
+            self._log(f"[AUTO-LIVE] счёт {acc} удалён владельцем — бот его больше не ведёт")
+        for acc in reg:
+            inbox = os.path.join(self.home(acc), "key.inbox")
+            fresh = os.path.exists(inbox)
+            if fresh and not self._take_inbox(acc, inbox):
+                self.tried[acc] = now   # ошибка уже во вкладке — ждём новый ключ
+                continue
+            if acc in self.traders or (not fresh and now - self.tried.get(acc, -math.inf) < ACCOUNT_RETRY_SEC):
+                continue
+            self.tried[acc] = now
+            self._build(acc)
+
+    def step(self, now: float) -> None:
+        """Шаг каждого счёта друга; сбой — в его журнал и пауза только ему."""
+        for acc, tr in list(self.traders.items()):
+            if now < self.paused.get(acc, 0.0):
+                continue
+            try:
+                tr.step()
+                tr.st["error"] = ""
+            except Exception as e:  # noqa: BLE001 — счёт друга не должен ронять службу и другие счета
+                self.paused[acc] = now + ACCOUNT_FAIL_PAUSE_SEC
+                tr.st["error"] = str(e)[:300]
+                tr.event(f"сбой: {e}")
+                with contextlib.suppress(OSError):
+                    tr.save()
+
+
 def scan_base(raw: object) -> dict[str, dict[str, str]]:
     """Позиции отобранных с прошлого опроса из state.json: {кошелёк: {бумага:
     размер}}; порча (не те типы, размер не число или абсурд) — без неё."""
@@ -1932,7 +2165,9 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     okx = Okx(key, secret, pw, os.environ.get("OKX_SIMULATED") == "1")
     del key, secret, pw
-    tr = Trader(okx, Signals(a.db), a.dir)
+    sig = Signals(a.db)   # один на все счета: отбор на сутки — общий
+    tr = Trader(okx, sig, a.dir)
+    friends = Accounts(a.dir, sig, vault_key(os.environ), os.environ.get("OKX_SIMULATED") == "1")
     try:
         base = okx.detect(os.environ.get("OKX_API_BASE", "") or str(tr.st.get("base") or ""))
         tr.st["base"] = base
@@ -1964,6 +2199,8 @@ def main(argv: list[str] | None = None) -> int:
     while True:
         if jan.due(time.time()):
             try:
+                for ftr in friends.traders.values():
+                    jan.tidy(ftr, time.time())
                 if jan.run(tr, bts, time.time()):
                     tr.event(f"служба заняла {tr.st['janitor']['rss_mb']:.0f} МБ (больше {RSS_MAX_MB}) — перезапуск")
                     tr.save()
@@ -1985,6 +2222,11 @@ def main(argv: list[str] | None = None) -> int:
             with contextlib.suppress(OSError):
                 tr.save()
             time.sleep(min(300, 5 * 2 ** min(fails, 6)))
+        try:
+            friends.refresh(time.time())
+            friends.step(time.time())
+        except Exception as e:  # noqa: BLE001 — счета друзей не должны ронять свой счёт
+            tr.event(f"счета друзей: {e}")
         if code_updated(me, stamp, bts, tr):
             return 0
         time.sleep(POLL_SEC)

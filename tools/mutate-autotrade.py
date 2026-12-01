@@ -26,6 +26,23 @@ ENV = {**os.environ, "AUTOTRADE_PROPS": "400", "AUTOTRADE_FUZZ": "400", "AUTOTRA
 EQUIV: set[str] = {"повтор: свеча — по началу"}
 
 MUTS = [
+    ('        if "withdraw" in perm:', '        if False:', "друзья: ключ с правом вывода — не берём"),
+    ('                      seal(self.vault, json.dumps({k: got[k] for k in fields}).encode()))', '                      json.dumps({k: got[k] for k in fields}).encode())', "друзья: ключ — в хранилище зашифрованным"),
+    ('                os.remove(inbox)', '                pass', "друзья: входящий ключ стирается"),
+    ('            if fresh and not self._take_inbox(acc, inbox):', '            if fresh and self._take_inbox(acc, inbox):', "друзья: ключ не принят — трейдера нет"),
+    ('(not fresh and now - self.tried.get(acc, -math.inf) < ACCOUNT_RETRY_SEC)', '(not fresh and False)', "друзья: повтор ключа — не чаще 5 минут"),
+    ('            if now < self.paused.get(acc, 0.0):', '            if False:', "друзья: сбой — пауза счёту"),
+    ('                self.paused[acc] = now + ACCOUNT_FAIL_PAUSE_SEC', '                self.paused[acc] = now', "друзья: пауза — минута"),
+    ('and ACCOUNT_ID.fullmatch(r["id"]) \\', 'and True \\', "друзья: id — 8 hex-знаков (не путь)"),
+    ('                    and len(out) < ACCOUNTS_MAX:', '                    and True:', "друзья: не больше 10 счетов"),
+    ('        for acc in [a for a in self.traders if a not in reg]:', '        for acc in []:', "друзья: удалённый — не ведём"),
+    ('    if not hmac.compare_digest(sig, hmac.new(mk, nonce + ct, hashlib.sha256).digest()):', '    if False:', "хранилище: подпись проверяется"),
+    ('    return key if len(key) >= 32 else None', '    return key if len(key) >= 0 else None', "хранилище: ключ — от 32 байт"),
+    ('        if self._leaders is not None and self._leaders[0] == (since, until) \\', '        if self._leaders is not None \\', "отбор: из памяти — только тот же отрезок"),
+    ('                and time.monotonic() - self._leaders[1] < LEADER_CACHE_SEC:', '                and True:', "отбор: из памяти — не дольше 10 минут"),
+    ('and got[k].isascii() and got[k].strip() == got[k] for k in fields)):', 'and got[k].isascii() for k in fields)):', "друзья: ключ без пробелов по краям"),
+    ('all(isinstance(got.get(k), str) and 0 < len(got[k]) <= 128', 'all(isinstance(got.get(k), str) and 0 < len(got[k])', "друзья: ключ не длиннее 128"),
+    ('    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)', '    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)', "хранилище: файл — только владельцу (600)"),
     ('        if td_of(op) == "isolated" and not hl[4] and hl[2] > 0', '        if not hl[4] and hl[2] > 0', "маржа вслед за ним — только изолированная"),
     ('            self._copy_margin(op, hl[2] / (float(abs(szi)) * hl[5]))', '            pass', "маржа вслед за ним — докладываем"),
     ('                margin = max(0.0, num(lv_.get("rawUsd")) + float(szi) * entry)', '                margin = max(0.0, num(pos.get("marginUsed")))', "его маржа — внесённая (rawUsd), без итога позиции"),

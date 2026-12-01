@@ -189,7 +189,10 @@ class FuzzTest(Base):
                     d = r.choice([0.1, 0.25, his])
                     self.his("0xt", "BTC", his if side == "B" else -his, d, "A" if side == "B" else "B", 100_000.0, ago=-1)
                     his = round(his - d, 9)
-                known = bool(tr.st.get("opens"))   # своя позиция до шага; вышли за шаг (wtex) — уже нет
+                # Своя позиция до шага: запись есть и на бирже позиция есть (выход
+                # прошлого шага исполнился — запись снимет сверка этого шага, и вход
+                # после разворота трейдера — законный); вышли за шаг (wtex) — уже нет.
+                known = bool(tr.st.get("opens")) and bool(self.ex.pos)
                 before = len(self.ex.orders)
                 try:
                     tr.step()
