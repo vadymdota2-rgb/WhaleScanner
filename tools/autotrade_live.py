@@ -16,7 +16,9 @@
   закрывает полностью в течение 7 дней (ни одна не держалась дольше, сейчас
   нет открытой старше); не «залётный»: первая сделка — не позже 14 дней до
   суток, закрытия — в 2 разных днях, ни одной ликвидации, плюсов не меньше
-  2 × минусов — core.pick_traders;
+  2 × минусов; не спасает позиции деньгами (30.11): пополнял счёт, пока
+  позиция в убытке, не больше 2 раз, доливал в убыточную позицию не больше
+  3 раз — core.pick_traders (core.trader_rules);
 - сигнал — новая позиция отобранного трейдера только с Hyperliquid:
   отобранные опрашиваются по кругу, один кошелёк в минуту (SCAN_SEC;
   основная площадка и xyz; круг — столько минут, сколько трейдеров, без
@@ -78,7 +80,7 @@ AUTOTRADE_VAULT_KEY из /etc/whale-autotrade.env — он есть только
 
 Состояние — в каталоге модуля (WT_AUTOTRADE_DIR/live): state.json (для
 вкладки; там же позиции отобранных с прошлого опроса), trades.jsonl
-(закрытые сделки), catalog.json (бумаги счёта — для бэктеста), live.log.
+(закрытые сделки), live.log.
 Ключи туда не пишутся.
 
     python3 tools/autotrade_live.py --db ~/WhaleScanner/hyperliquid.db
@@ -152,7 +154,7 @@ COPY_WAIT_MS = 2 * 3_600_000
 PX_EPS = 1e-9
 # Цена OKX дальше этого от цены трейдера — другой актив с тем же именем (пропуск).
 MATCH_TOL = 0.10
-# Размер без его данных (Hyperliquid не ответил и капитала в базе нет) — 5 % доступной маржи × 10×.
+# Размер без его данных (Hyperliquid не ответил и капитала в базе нет) — 5 % стойла × 10×.
 MARGIN_FRAC = 0.05
 LEVERAGE = core.COPY_MAX_LEV   # плечо — его, но не выше 10×
 MAX_OPEN = 3     # стойл — 3 по трети капитала (правило владельца 29.11.2026), в каждом одна позиция, по одной на бумагу
@@ -610,6 +612,9 @@ class Signals:
         # из памяти (LEADER_CACHE_SEC), а не 30 дней базы заново на каждый счёт.
         self._leaders: tuple[tuple[int, int], float, dict[str, list[float]]] | None = None
         self._lock = threading.Lock()   # счета друзей — из потоков: отбор считает один, остальные ждут
+        # Отобранные и отбор по шагам — тоже один раз на все счета (500 счетов
+        # не пересчитывают правила по всем кошелькам каждый в полночь).
+        self._picked: tuple[dict[str, list[float]], int, tuple[dict[str, list[float]], dict[str, list[list[Any]]]]] | None = None
 
     def leader_results(self, since: int, until: int) -> dict[str, list[float]]:
         """Итоги кошельков за [since, until) — для отбора трейдеров
@@ -618,6 +623,17 @@ class Signals:
         базы — OSError: ошибка шага, а не выход службы."""
         with self._lock:
             return self._leader_results(since, until)
+
+    def leaders(self, start: int) -> tuple[dict[str, list[float]], dict[str, list[list[Any]]], int]:
+        """Отбор на сутки с началом start: (отобранные core.pick_traders, отбор
+        по шагам core.trader_funnel, сколько кошельков с закрытиями) — один на
+        все счета: те же итоги — из памяти. Отобранные — только для чтения."""
+        res = self.leader_results(start - core.LEADER_DAYS * core.DAY_MS, start)
+        with self._lock:
+            if self._picked is None or self._picked[0] is not res or self._picked[1] != start:
+                self._picked = (res, start, (core.pick_traders(res, start), core.trader_funnel(res, start)))
+            picked, funnel = self._picked[2]
+        return picked, funnel, len(res)
 
     def _leader_results(self, since: int, until: int) -> dict[str, list[float]]:
         if self._leaders is not None and self._leaders[0] == (since, until) \
@@ -747,8 +763,12 @@ class Backtests:
         self.proc = subprocess.Popen(  # свой скрипт, аргументы списком — без оболочки
             [sys.executable, "-I", self.script, "--db", self.db, "--out", out, "--cache",
              os.path.join(self.dir, "cache"), "--pause", str(BT_PAUSE_SEC), "--max-mem-mb", str(BT_MEM_MB),
-             "--since-days", str(BT_DAYS), "--deposit", str(self.deposit()), "--live-dir", os.path.join(self.dir, "live")],
-            stdout=self.log, stderr=subprocess.STDOUT, preexec_fn=lambda: os.nice(19))  # noqa: PLW1509 — однопоточная служба
+             "--since-days", str(BT_DAYS), "--deposit", str(self.deposit()), "--live-dir", os.path.join(self.dir, "live"),
+             "--nice", "19"],
+            # Низкий приоритет — сам бэктест (--nice), а не preexec_fn: служба
+            # многопоточная (счета друзей), а preexec_fn при потоках небезопасен
+            # (дочерний процесс может зависнуть на замке, взятом другим потоком).
+            stdout=self.log, stderr=subprocess.STDOUT)
         self.st.update(running=True, started=int(now), error="", progress="запуск")
         self._write()
 
@@ -1152,23 +1172,7 @@ class Trader:
                     if "_XPERP" in i:
                         xperp.setdefault(i.split("-", 1)[0], i)
                 self.xperp = xperp
-                self._save_catalog()
         return self.instr
-
-    def _save_catalog(self) -> None:
-        """Бумаги счёта — для бэктеста (autotrade_replay.account): на
-        европейском OKX — его бессрочные XPERP с параметрами контракта;
-        пусто — глобальный счёт (все USDT-SWAP). Не записать — не беда."""
-        keys = ("instId", "ctVal", "ctMult", "ctValCcy", "lotSz", "minSz")
-        cat = {"at": self.clock(), "base": self.okx.base,
-               "xperp": {b: {k: self.instr[i].get(k) for k in keys} for b, i in self.xperp.items()}}
-        tmp = os.path.join(self.dir, "catalog.json.tmp")
-        try:
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(cat, f, ensure_ascii=False)
-            os.replace(tmp, os.path.join(self.dir, "catalog.json"))
-        except OSError:
-            pass
 
     def inst_for(self, base: str) -> str:
         """Контракт для бумаги: европейский бессрочный (XPERP), если есть, иначе USDT-SWAP."""
@@ -1183,7 +1187,7 @@ class Trader:
         self.equity = self.okx.equity()
         self.last_sync = time.time()
         try:
-            self.instruments()   # каталог (и catalog.json для бэктеста) — и когда модуль выключен
+            self.instruments()   # каталог (XPERP европейского счёта) — до комиссий: их вид рынка от него
         except OkxError as e:
             self.event(f"каталог бумаг OKX недоступен — {e}")
         if time.time() - self._fee_at >= FEE_TTL:
@@ -1733,21 +1737,17 @@ class Trader:
             return
         start = day * core.DAY_MS
         try:
-            res = self.sig.leader_results(start - core.LEADER_DAYS * core.DAY_MS, start)
+            picked, funnel, wallets = self.sig.leaders(start)
         except (OSError, sqlite3.Error) as e:
             self._log(f"[AUTO-LIVE] трейдеры не отобраны — {e}; повтор")
             return
-        self.leaders, self.leaders_day = core.pick_traders(res, start), day
+        self.leaders, self.leaders_day = picked, day
         top = sorted(self.leaders.items(), key=lambda kv: (-kv[1][1] / kv[1][0], -kv[1][0]))[:30]
-        funnel = core.trader_funnel(res, start)
-        self.st["leaders"] = {"day": start, "count": len(self.leaders), "wallets": len(res), "funnel": funnel,
+        self.st["leaders"] = {"day": start, "count": len(self.leaders), "wallets": wallets, "funnel": funnel,
                               "top": [{"wallet": w, "trades": int(r[0]), "wins": int(r[1]), "pnl": round(r[2], 2),
                                        "hold_h": round(r[3] / core.HOUR_MS, 1)} for w, r in top]}
-        self.event(f"трейдеры на сутки: {len(self.leaders)} из {len(res)} кошельков (за {core.LEADER_DAYS} дней: "
-                   f"{core.TRADER_MIN_TRADES}–{core.TRADER_MAX_TRADES} закрытий, винрейт {core.TRADER_WINRATE} %, "
-                   f"позиции не дольше {core.TRADER_MAX_HOLD_MS // core.DAY_MS} дней; не «залётные»: торгуют от "
-                   f"{core.TRADER_MIN_AGE_DAYS} дней, закрытия в {core.TRADER_MIN_DAYS} разных днях, без ликвидаций, "
-                   f"плюсов не меньше {core.TRADER_MIN_PF:g} × минусов)")
+        self.event(f"трейдеры на сутки: {len(self.leaders)} из {wallets} кошельков (за {core.LEADER_DAYS} дней: "
+                   + "; ".join(name for name, _, _ in core.trader_rules(start)) + ")")
         self.event("отбор по шагам: " + " → ".join(f"{n} {k}" for n, k in funnel["steps"])
                    + "; если снять одно правило «залётных»: " + ", ".join(f"без «{n}» — {k}" for n, k in funnel["without"]))
 

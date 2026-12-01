@@ -912,11 +912,7 @@ class EeaTest(Base):
             self.assertEqual((m["instId"], m["sz"], m["posSide"]), (self.X, str(int(50_000 / ct_usd)), "long"), ccy)
             self.assertAlmostEqual(self.open()["notional"], 50_000, delta=1)
             self.assertFalse(any(c[2].get("instId") == "BTC-USDT-SWAP" for c in self.ex.calls if c[1] == "/api/v5/trade/order"))
-            # Бумаги счёта — для бэктеста (те же контракты XPERP).
-            with open(os.path.join(tr.dir, "catalog.json"), encoding="utf-8") as f:
-                cat = json.load(f)
-            self.assertEqual(cat["xperp"], {"BTC": {"instId": self.X, "ctVal": ct_val, "ctMult": "1", "ctValCcy": ccy,
-                                                    "lotSz": "1", "minSz": "1"}}, ccy)
+            self.assertFalse(os.path.exists(os.path.join(tr.dir, "catalog.json")), "бэктест его не читает — не пишем")
 
     def test_xperp_close_recorded_from_futures_history(self) -> None:
         self.xperp()
@@ -942,14 +938,14 @@ class EeaTest(Base):
             self.step(tr)
             self.assertEqual(self.trades()[-1]["why"], "ликвидация", kind)
 
-    def test_catalog_written_even_when_module_is_off(self) -> None:
-        """Каталог бумаг счёта (для бэктеста) — при сверке счёта, и когда модуль
-        выключен «Стопом»; OKX не отдал каталог — запись в журнал, шаг идёт."""
+    def test_catalog_before_fees_even_when_module_is_off(self) -> None:
+        """Каталог бумаг — при сверке счёта, и когда модуль выключен «Стопом»,
+        до комиссий: у европейского счёта (XPERP) комиссии — рынка FUTURES;
+        OKX не отдал каталог — запись в журнал, шаг идёт."""
         self.xperp()
         tr = self.go(on=False)
         self.step(tr)
-        with open(os.path.join(tr.dir, "catalog.json"), encoding="utf-8") as f:
-            self.assertEqual(list(json.load(f)["xperp"]), ["BTC"])
+        self.assertEqual(self.state()["fee_rate"]["inst_type"], "FUTURES")
         tr.instr = {}
         with mock.patch.object(tr.okx, "instruments", side_effect=lv.OkxError("50001", "сбой")):
             self.step(tr)
@@ -957,13 +953,9 @@ class EeaTest(Base):
 
     def test_global_account_without_xperp_keeps_usdt_swap(self) -> None:
         tr = self.go()
+        self.step(tr)
         self.assertEqual(tr.inst_for("BTC"), "BTC-USDT-SWAP")
-        with open(os.path.join(tr.dir, "catalog.json"), encoding="utf-8") as f:
-            self.assertEqual(json.load(f)["xperp"], {}, "глобальный счёт — бэктест берёт все USDT-SWAP")
-        os.chmod(tr.dir, 0o500)   # каталог не записать — торговля идёт дальше
-        self.addCleanup(os.chmod, tr.dir, 0o700)
-        tr.instr = {}
-        self.assertIn("BTC-USDT-SWAP", tr.instruments())
+        self.assertEqual(self.state()["fee_rate"]["inst_type"], "SWAP")
 
 
 class RejectTest(Base):
@@ -2357,7 +2349,9 @@ class CopyTest(Base):
         self.assertEqual(self.state()["leaders"]["funnel"]["steps"][-3:], [["плюсов не меньше 2 × минусов", 1],
                                                                            ["пополнял счёт в убытке не больше 2 раз", 1],
                                                                            ["доливов в убыток не больше 3 в позиции", 1]])
-        self.assertTrue(any("трейдеры на сутки: 1 из 1 кошельков" in e and "винрейт 99 %" in e for e in self.state()["events"]))
+        self.assertTrue(any("трейдеры на сутки: 1 из 1 кошельков" in e and "винрейт от 99 %" in e
+                            and "пополнял счёт в убытке не больше 2 раз" in e and "доливов в убыток не больше 3" in e
+                            for e in self.state()["events"]), "в журнале — все правила отбора, и новые тоже")
 
     def test_list_once_a_day_and_db_failure_keeps_list(self) -> None:
         tr = self.go()
@@ -2919,7 +2913,19 @@ class AccountsTest(Base):
             self.assertTrue(json.load(f)["vault"])
 
     def test_leaders_once_for_all_accounts(self) -> None:
-        """Отбор на сутки — один на все счета: тот же отрезок — из памяти."""
+        """Отбор на сутки — один на все счета: тот же отрезок — из памяти;
+        отобранные и отбор по шагам — тоже (500 счетов не пересчитывают
+        правила по всем кошелькам каждый)."""
+        sig = lv.Signals(self.db)
+        with mock.patch.object(lv.core, "pick_traders", wraps=lv.core.pick_traders) as pick, \
+                mock.patch.object(lv.core, "trader_funnel", wraps=lv.core.trader_funnel) as fun:
+            day = self.now // lv.core.DAY_MS * lv.core.DAY_MS
+            first = sig.leaders(day)
+            self.assertIs(sig.leaders(day)[0], first[0])
+            self.assertEqual((pick.call_count, fun.call_count), (1, 1))
+            self.assertEqual(first[0], {"0xt": first[0]["0xt"]})
+            sig.leaders(day + lv.core.DAY_MS)
+            self.assertEqual(pick.call_count, 2, "другие сутки — заново")
         sig = lv.Signals(self.db)
         with mock.patch.object(lv.core, "trader_results", wraps=lv.core.trader_results) as tr_res:
             first = sig.leader_results(0, 10)
@@ -3062,6 +3068,30 @@ class BacktestServiceTest(unittest.TestCase):
 
         lv.Backtests._stop(P(), terminate=True)  # type: ignore[arg-type]
         self.assertEqual(calls, ["term", "wait", "kill", "wait"])
+
+    def test_low_priority_by_flag_not_preexec(self) -> None:
+        """Низкий приоритет пересчёта — флагом самого бэктеста (--nice 19), а не
+        preexec_fn: служба многопоточная (счета друзей), preexec_fn при
+        потоках небезопасен. Бэктест с --nice понижает себе приоритет."""
+        b = self.bts("0")
+        self.request()
+        with mock.patch.object(lv.subprocess, "Popen") as popen:
+            popen.return_value.poll.return_value = None
+            b.tick(False)
+        args, kw = popen.call_args
+        self.assertNotIn("preexec_fn", kw)
+        self.assertEqual(args[0][args[0].index("--nice") + 1], "19")
+        self.assertEqual(args[0][args[0].index("--live-dir") + 1], os.path.join(self.dir, "live"), "комиссии — как у счёта")
+        if b.log is not None:
+            b.log.close()
+        import autotrade_replay as rp
+        with mock.patch.object(rp.os, "nice") as nice, mock.patch.object(rp, "run", side_effect=KeyboardInterrupt), \
+                mock.patch.object(rp.core, "limit_memory"):
+            for flag, calls in ((["--nice", "19"], [mock.call(19)]), ([], [])):
+                nice.reset_mock()
+                with self.assertRaises(KeyboardInterrupt):
+                    rp.main(["--out", self.dir, *flag])
+                self.assertEqual(nice.call_args_list, calls)
 
     def test_cgroup_garbage_is_no_limit(self) -> None:
         import io

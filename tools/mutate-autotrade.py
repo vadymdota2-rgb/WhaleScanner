@@ -121,8 +121,10 @@ MUTS = [
     ('COPY_CHASE = 0.005 ', 'COPY_CHASE = 0.006 ', "копия: вход не хуже 0,5 % (в коде)"),
     ('        if day == self.leaders_day:\n            return', '        if False:\n            return', "трейдеры — раз в сутки"),
     ('        start = day * core.DAY_MS\n        try:', '        start = now\n        try:', "трейдеры — до начала суток (без будущего)"),
-    ('start - core.LEADER_DAYS * core.DAY_MS, start)\n        except', '0, start)\n        except', "трейдеры — за 30 дней"),
-    ('"wallets": len(res), "funnel": funnel,', '"wallets": len(res),', "отбор по шагам — во вкладке"),
+    ('        res = self.leader_results(start - core.LEADER_DAYS * core.DAY_MS, start)', '        res = self.leader_results(0, start)', "трейдеры — за 30 дней"),
+    ('"wallets": wallets, "funnel": funnel,', '"wallets": wallets,', "отбор по шагам — во вкладке"),
+    ('            if self._picked is None or self._picked[0] is not res or self._picked[1] != start:', '            if True:', "отбор: отобранные — один раз на все счета"),
+    ('                   + "; ".join(name for name, _, _ in core.trader_rules(start)) + ")")', '                   + ")")', "отбор: в журнале — все правила"),
     ('COPY_MIN_STEP = 0.05 ', 'COPY_MIN_STEP = 0.0 ', "копия — мелочь не гоняем"),
     ('if hl is not None and (core.copy_closed(his_hl, max(his_hl, int(cp["his0"]))) or', 'if hl is not None and (his_hl == 0 or', "копия — по Hyperliquid закрыл 90 % до входа — не входим"),
     ('or (hl[0] > 0) != (s["side"] > 0)):\n            return self._skip("whale_out", f"трейдер', '):\n            return self._skip("whale_out", f"трейдер', "копия — по Hyperliquid развернул до входа — не входим"),
@@ -261,9 +263,8 @@ MUTS = [
     ('if not (os.path.exists(req) or (on and nightly)):', 'if not (on and (os.path.exists(req) or nightly)):', "пересчёт по кнопке — и при «Стопе»"),
     ('if not (os.path.exists(req) or (on and nightly)):', 'if not (os.path.exists(req) or nightly):', "ночной пересчёт — только при «Старте»"),
     ('            self.st["next"] = next_run(now)   # при «Стопе»', '            pass   # при «Стопе»', "ночной при «Стопе» — пропущен, а не отложен"),
-    ('"--live-dir", os.path.join(self.dir, "live")]', ']', "бэктест — бумаги счёта и сверка с ботом"),
-    ('                self._save_catalog()\n', '', "бумаги счёта — для бэктеста"),
-    ('            self.instruments()   # каталог (и catalog.json для бэктеста) — и когда модуль выключен\n', '            pass\n', "каталог для бэктеста — и при выключенном модуле"),
+    ('"--live-dir", os.path.join(self.dir, "live"),\n', '\n', "бэктест — комиссии счёта"),
+    ('            self.instruments()   # каталог (XPERP европейского счёта) — до комиссий: их вид рынка от него\n', '            pass\n', "каталог — до комиссий (вид рынка XPERP)"),
     ("            proc.terminate()\n", "", "«Стоп» прерывает пересчёт"),
     ("            except subprocess.TimeoutExpired:\n                pass\n        proc.kill()", "            except subprocess.TimeoutExpired:\n                pass\n            return\n        proc.kill()",
      "не вышел по «Стоп» — kill"),
@@ -273,6 +274,7 @@ MUTS = [
 ]
 
 RP_MUTS = [
+    ('    if a.nice > 0:\n        os.nice(a.nice)', '    if False:\n        os.nice(a.nice)', "повтор: низкий приоритет — сам (--nice)"),
     ('        "halves": halves(trades, since, now),', '', 'повтор: итог по половинам — в итоге'),
     ('"fees": round(sum(t.fees for t in trades), 2),', '"fees": round(sum(t.pnl for t in trades), 2),', 'повтор: комиссии — в итогах'),
     ('for t in trades if t.entry_t < mid), 0.0), 2),', 'for t in trades if t.entry_t <= mid), 0.0), 2),', 'повтор: половины — середина во второй'),

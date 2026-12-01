@@ -471,7 +471,7 @@ def summary(a: argparse.Namespace, rp: Replay, since: int, now: int) -> dict[str
         "criteria": crit,
         "period": {"from": since, "to": now},
         # У каждого трейдера — своё стойло (slot_pct % капитала), все его позиции — в нём: margin_mode — режим
-        # маржи трейдеров (кросс — его капитал — стойло), плечо — не выше leverage; доливы — до max_margin_pct
+        # маржи трейдеров (кросс — его капитал — половина стойла), плечо — не выше leverage; доливы — до max_margin_pct
         # % стойла; каждая наша сделка — тейкер (fee_taker_pct % за сторону).
         "sizing": {"deposit": a.deposit, "deposit_end": round(rp.equity, 2), "leverage": lv.LEVERAGE,
                    "max_margin_pct": core.copy_add_max(a.margin == "cross") * 100, "margin_mode": a.margin,
@@ -517,6 +517,7 @@ def parser() -> argparse.ArgumentParser:
                     help="режим маржи трейдеров (в базе его нет): cross — по умолчанию у Hyperliquid, его капитал — "
                          "наше стойло; isolated — его доля капитала и плечо")
     ap.add_argument("--now", type=int, default=None, help="повтор на этот момент, мс UTC (нет — сейчас): воспроизводимый прогон")
+    ap.add_argument("--nice", type=int, default=0, help="понизить приоритет процесса на столько (служба — 19)")
     ap.add_argument("--fee-taker", type=float, default=None,
                     help="комиссия тейкера OKX (каждая наша сделка), %% (нет — как у счёта живого бота, иначе 0,05)")
     return ap
@@ -561,10 +562,9 @@ def run(a: argparse.Namespace, fetch: Fetch | None = None, now_ms: int | None = 
     text = "\n".join([
         "Бэктест: сделки отобранных трейдеров, наложенные на бота",
         f"Период: {fmt(since)} — {fmt(now)}; капитал {a.deposit:.2f} $ → {rp.equity:.2f} $ (закрытые сделки); "
-        f"трейдеры — как у бота сегодня, {len(rp.leaders)} (за 30 дней до суток: {core.TRADER_MIN_TRADES}–{core.TRADER_MAX_TRADES} закрытий, "
-        f"винрейт {core.TRADER_WINRATE} %, позиции не дольше {core.TRADER_MAX_HOLD_MS // core.DAY_MS} дней, торгуют от "
-        f"{core.TRADER_MIN_AGE_DAYS} дней в {core.TRADER_MIN_DAYS} разных днях, без ликвидаций, плюсы ≥ "
-        f"{core.TRADER_MIN_PF:g} × минусы); каждая его новая позиция — наша, всегда, по его цене в момент его сделки, "
+        f"трейдеры — как у бота сегодня, {len(rp.leaders)} (за {core.LEADER_DAYS} дней до суток: "
+        + "; ".join(name for name, _, _ in core.trader_rules(rp.leaders_at))
+        + "); каждая его новая позиция — наша, всегда, по его цене в момент его сделки, "
         f"у каждого трейдера — своё стойло (треть капитала), все его позиции — в нём; маржа — "
         f"{'кросс: его капитал — половина стойла (вторая — запас)' if a.margin == 'cross' else 'изолированная: его доля капитала от стойла'} "
         f"(плечо не выше {lv.LEVERAGE}×); доливы (пока маржа меньше {core.copy_add_max(a.margin == 'cross') * 100:g} % стойла) и "
@@ -597,6 +597,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     a = parser().parse_args(argv)
     if not a.out:
         a.out = tempfile.mkdtemp(prefix="autotrade-replay-")
+    if a.nice > 0:
+        os.nice(a.nice)   # бэктест не отнимает процессор у торговли и бота
     core.limit_memory(a.max_mem_mb)
     try:
         r = run(a, now_ms=a.now)
