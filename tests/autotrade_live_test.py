@@ -3011,6 +3011,9 @@ class AccountsTest(Base):
             beat = json.load(f)
         self.assertEqual(beat["vault"], True)
         self.assertGreater(beat["at"], 0)
+        lv.write_beat(self.dir, self.accounts(vault=None))
+        with open(path, encoding="utf-8") as f:
+            self.assertIs(json.load(f)["vault"], False, "ключа хранилища нет — API не возьмёт ключ друга (no_vault)")
         self.on(True)
         self.assertTrue(lv.switch_on(self.dir))
         self.on(False)
