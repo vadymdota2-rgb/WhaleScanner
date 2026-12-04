@@ -345,7 +345,8 @@ class Replay:
         (тейкером): закрыл всё, развернул или закрыл core.COPY_CLOSE_PCT % —
         выходим всем (его ликвидация — «трейдер ликвидирован»); долил —
         доливаем точно в его пропорции, пока маржа позиции меньше
-        core.copy_add_max её стойла (половины);
+        core.copy_add_max её стойла (половины), а все его позиции вместе — не
+        больше стойла (как slot_room у бота);
         закрыл часть — та же доля нашего. Он уже
         был без позиции или в другую сторону до этой сделки — его выход в
         базу не попал: выходим сейчас по этой цене."""
@@ -361,8 +362,10 @@ class Replay:
         his, prev = abs(after), cur["his_prev"]
         cur["his_prev"] = his
         target = cur["coins"] * his / prev
-        if his > prev:   # долив — пока маржа позиции меньше core.copy_add_max её стойла (кросс — половины)
-            room = max(0.0, core.copy_add_max(cur["td"] == "cross") * cur["slot_cap"] - cur["margin"])
+        if his > prev:   # долив — пока маржа позиции меньше core.copy_add_max её стойла и всё стойло — не больше стойла
+            used = sum(self.opens[(cur["wallet"], c)]["margin"] for c in self.slots[cur["wallet"]]["coins"])
+            room = max(0.0, min(core.copy_add_max(cur["td"] == "cross") * cur["slot_cap"] - cur["margin"],
+                                cur["slot_cap"] - used))
             target = min(target, cur["coins"] + room * cur["lev"] / px)
         q = abs(target - cur["coins"])
         if q <= 0:

@@ -1863,6 +1863,9 @@ class CopyTest(Base):
         self.his("0xu", "C5", 0, 10.0, "B", 10.0, lev=1)
         self.step(tr)
         self.assertEqual((len(self.market_orders()), skipped("slot_full")), (n, 1), "стойло 0xu занято целиком")
+        stx_op = next(o for o in tr.st["opens"] if o["inst"] == "STX-USDT-SWAP")
+        self.assertGreater(lv.core.copy_add_max(False) * 40_000 - tr.op_margin(stx_op), 0, "своя половина пустила бы долив")
+        self.assertEqual(tr.slot_room(stx_op), 0.0, "но стойло 0xu занято целиком — его доливы не берём")
         # Стойло 3 (0xv) освободилось — в него ждущий сигнал 0xw.
         self.ex.pos = [p for p in self.ex.pos if p["instId"] != "C1-USDT-SWAP"]
         self.ex.history.insert(0, {"instId": "C1-USDT-SWAP", "type": "2", "uTime": str(self.now), "realizedPnl": "0",

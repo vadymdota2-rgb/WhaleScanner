@@ -238,6 +238,20 @@ class CopyAllTest(ReplayBase):
         self.assertEqual(sorted((t.coin, round(t.notional, 6)) for t in r["trades"]), [("BTC", 100_000), ("ETH", 100_000)])
         self.assertEqual(r["skips"], {"entered": 2, "slot_full": 1})
 
+    def test_add_capped_by_his_whole_slot(self) -> None:
+        """Долив — и всё его стойло не больше стойла (как slot_room у бота):
+        кросс, его капитал 10 000, стойло 20 000. BTC на 10 капиталов — маржа
+        10 000, ETH на 6 — 6 000, SOL на 2 — 2 000: занято 18 000. Он удвоил
+        ETH — своя половина пустила бы ещё 4 000, но в стойле осталось 2 000:
+        ETH — 80 000 $, а не 100 000."""
+        rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 1.0, "B", 100_000.0),
+                self.his("0xt", "ETH", T + MIN, 0, 0.6, "B", 100_000.0),
+                self.his("0xt", "SOL", T + 2 * MIN, 0, 0.2, "B", 100_000.0),
+                self.his("0xt", "ETH", T + 3 * MIN, 0.6, 0.6, "B", 100_000.0)]
+        r = self.go(rows)
+        self.assertEqual(sorted((t.coin, round(t.notional, 6)) for t in r["trades"]),
+                         [("BTC", 100_000), ("ETH", 80_000), ("SOL", 20_000)])
+
     def test_slot_fixed_while_he_holds_then_fresh(self) -> None:
         """Стойло — треть капитала по закрытым сделкам, когда он открыл первую
         позицию: пока у него есть наши копии — то же (прибыль 0xu +9 895 до
