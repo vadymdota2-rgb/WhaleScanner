@@ -3240,6 +3240,23 @@ class KeptTest(Base):
         self.step(tr)
         self.assertNotIn(self.W, tr.leaders, "владелец удалил — фильтры снова решают")
 
+    def test_new_kept_same_day_no_new_pick(self) -> None:
+        """Сохранённый появился в те же сутки — в трейдерах сразу, а отбор на
+        сутки не повторяется (база — раз в сутки)."""
+        t = {"now": 1000.0}
+        kept = lv.Kept(self.dir, clock=lambda: t["now"])
+        tr = self.go()
+        tr.kept = kept
+        tr.step()
+        self.assertNotIn(self.W, tr.leaders)
+        for i in range(4):
+            self.trade(self.dir, self.W, 5.0, 100 + i)
+        t["now"] += lv.KEPT_SEC
+        with mock.patch.object(tr.sig, "leader_results", wraps=tr.sig.leader_results) as got:
+            tr.step()
+            self.assertIn(self.W, tr.leaders, "сохранённый — сразу")
+            self.assertEqual(got.call_count, 0, "в те же сутки — без нового отбора")
+
     def test_backtest_takes_kept_traders_too(self) -> None:
         """Бэктест — те же трейдеры, что у бота: и сохранённые."""
         import autotrade_replay as rp
