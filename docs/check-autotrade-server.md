@@ -103,22 +103,22 @@ cp -r ~/WalletTracker/tests "$T/wt/"
 ```bash
 (cd "$T/ws/tools" && python3 - <<'EOF'
 import autotrade_live as lv
-want = {"MATCH_TOL": 0.10, "COPY_WAIT_MS": 7_200_000, "SCAN_DEXES": ("", "xyz"), "MARGIN_FRAC": 0.05, "LEVERAGE": 10,
-        "MAX_OPEN": 3, "SCAN_SEC": 60, "OPENS_KEEP": 12, "FEE_TTL": 86_400, "MAKER_WAIT_MS": 20_000, "COPY_CHASE": 0.002,
-        "COPY_MIN_STEP": 0.05, "COPY_POLL_SEC": 30}
+want = {"MATCH_TOL": 0.10, "COPY_WAIT_MS": 600_000, "SCAN_DEXES": ("", "xyz"), "MARGIN_FRAC": 0.05, "LEVERAGE": 10,
+        "MAX_OPEN": 3, "SCAN_SEC": 30, "OPENS_KEEP": 12, "FEE_TTL": 86_400, "MAKER_WAIT_MS": 20_000, "COPY_CHASE": 0.008,
+        "COPY_MIN_STEP": 0.05, "COPY_POLL_SEC": 30, "KEPT_MIN_WINS": 4}
 gone = [k for k in ("ON_LOG_KEEP", "DOWN_MS", "FRESH_MS", "ENTRY_WAIT_MS", "MAX_SLIP", "COPY_MAX_MARGIN", "COPY_MAX_HOLD_MS", "HOLD_WHY", "FILTERS", "LEADERS_ONLY", "WHALE_EXIT", "COPY", "TP", "CHASE", "MA_REQUIRED", "MIN_WHALE_USD",
                     "COIN_PAUSE_MS", "LOSS_STREAK", "SIGNAL_MS", "WINDOW_MS") if hasattr(lv, k)]
 gone += [k for k in ("COPY_RISK", "copy_notional", "his_leverage", "STOP_PCT", "Rating", "Window", "ma_ok", "fixed_stop", "MA_BARS", "margin_share", "FLIP", "CLOSE_SHORT", "LIQ_SHORT", "liq_price", "COPY_MMR") if hasattr(lv.core, k)]
 assert not gone, f"прежних стратегий в коде быть не должно: {gone}"
 bad = {k: (getattr(lv, k), v) for k, v in want.items() if getattr(lv, k) != v}
 c = lv.core
-if c.COPY_CLOSE_PCT != 90 or c.COPY_MAX_LEV != 10 or c.COPY_ADD_MAX != 0.95:
-    bad["копия — плечо не выше 10×, доливы до 95 % капитала, закрыл 90 % — всё"] = (
-        c.COPY_CLOSE_PCT, c.COPY_MAX_LEV, c.COPY_ADD_MAX)
+copy = (c.COPY_CLOSE_PCT, c.COPY_MAX_LEV, c.COPY_CROSS_SHARE, c.ISO_MAX_SHARE, c.ISO_MAX_LEV)
+if copy != (90, 10, 0.5, 0.5, 5):
+    bad["копия — закрыл 90 % — всё; кросс: плечо 10, половина стойла; изолированная: до половины стойла, плечо до 5×"] = copy
 lead = (c.LEADER_DAYS, c.TRADER_MIN_TRADES, c.TRADER_MAX_TRADES, c.TRADER_WINRATE, c.TRADER_MAX_HOLD_MS,
-        c.TRADER_MIN_AGE_DAYS, c.TRADER_MIN_DAYS, c.TRADER_MIN_PF)
-if lead != (30, 5, 200, 99, 604_800_000, 14, 2, 2.0):
-    bad["отбор трейдеров"] = (lead, (30, 5, 200, 99, 604_800_000, 14, 2, 2.0))
+        c.TRADER_MIN_AGE_DAYS, c.TRADER_MIN_DAYS, c.TRADER_MIN_PF, c.TRADER_MIN_ROI)
+if lead != (30, 5, 200, 98, 604_800_000, 14, 2, 2.0, 10):
+    bad["отбор трейдеров"] = (lead, (30, 5, 200, 98, 604_800_000, 14, 2, 2.0, 10))
 print("правила — как у владельца" if not bad else f"РАСХОЖДЕНИЕ: {bad}")
 EOF
 )
@@ -165,6 +165,12 @@ print("сигнал жизни:", round((now - st.get("heartbeat", 0)) / 1000), 
 print("ошибка:", st.get("error") or "нет")
 print("ключ OKX:", st.get("key_problem") or "в порядке")
 print("капитал:", st.get("equity"))
+try:
+    kept = json.load(open(os.path.join(d, "kept.json"), encoding="utf-8")).get("kept", [])
+except (OSError, ValueError):
+    kept = []
+print("сохранённые трейдеры (больше 3 сделок в плюс, мимо фильтров):",
+      [(k.get("wallet"), k.get("wins"), k.get("pnl")) for k in kept] or "нет")
 jan = st.get("janitor") or {}
 print("память службы:", jan.get("rss_mb"), "МБ (предел 550 — перезапуск), очистка",
       round((now - jan.get("at", now)) / 60000), "мин назад")

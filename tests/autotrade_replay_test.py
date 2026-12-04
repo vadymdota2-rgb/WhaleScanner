@@ -71,8 +71,10 @@ def make_db(path: str, rows: list[tuple]) -> None:
     con.close()
 
 
-def cls(tid: int, wallet: str, coin: str, side: int, ts: int, pnl: float) -> tuple:
-    return (tid, wallet, coin, 3 if side > 0 else 4, ts, int(5000 * 1e9), "0.05", int(pnl * 1e9), "")
+def cls(tid: int, wallet: str, coin: str, side: int, ts: int, pnl: float, acct: float = 200.0) -> tuple:
+    """Его закрытие для отбора; капитал acct $ — база ROI (10 плюсов по 5 $ при 200 $ — 25 %)."""
+    return (tid, wallet, coin, 3 if side > 0 else 4, ts, int(5000 * 1e9), "0.05", int(pnl * 1e9), "", "", "", 0, None, 0,
+            int(acct * 1e9))
 
 
 class ReplayBase(unittest.TestCase):
@@ -224,6 +226,18 @@ class CopyAllTest(ReplayBase):
                                ("0xt", "SOL", 15_000, "открыта"), ("0xu", "BTC", 50_000, "открыта")])
         self.assertEqual(r["skips"], {"entered": 4})
 
+    def test_his_positions_together_not_more_than_his_slot(self) -> None:
+        """Все его позиции вместе — не больше его стойла (как у бота, правило
+        03.12.2026): кросс, его капитал 10 000 — BTC на 10 капиталов — у нас
+        половина стойла 20 000 (10 000 $ маржи); ETH так же — вторая половина;
+        стойло занято целиком — SOL не берём («slot_full»)."""
+        rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 1.0, "B", 100_000.0),
+                self.his("0xt", "ETH", T + MIN, 0, 1.0, "B", 100_000.0),
+                self.his("0xt", "SOL", T + 2 * MIN, 0, 1.0, "B", 100_000.0)]
+        r = self.go(rows)
+        self.assertEqual(sorted((t.coin, round(t.notional, 6)) for t in r["trades"]), [("BTC", 100_000), ("ETH", 100_000)])
+        self.assertEqual(r["skips"], {"entered": 2, "slot_full": 1})
+
     def test_slot_fixed_while_he_holds_then_fresh(self) -> None:
         """Стойло — треть капитала по закрытым сделкам, когда он открыл первую
         позицию: пока у него есть наши копии — то же (прибыль 0xu +9 895 до
@@ -255,13 +269,14 @@ class CopyAllTest(ReplayBase):
         self.assertAlmostEqual(tr.notional, 75_250.0, places=2)
         self.assertEqual((tr.exit_t, tr.exit_px), (T + 30 * MIN, 103_000.0))
 
-    def test_add_capped_cross_half_isolated_95_pct(self) -> None:
+    def test_add_capped_at_half_slot_cross_and_isolated(self) -> None:
         """Долил в 10 раз (его 25 капиталов). Кросс: доливы — только до
         половины стойла: маржа 5 000 + 5 000 = 10 000 при плече 10 — позиция
         1 BTC; закрыл половину — и мы половину (маржа — 5 000); долил обратно
-        вдвое — и мы вдвое (снова 10 000). Изолированная (его капитал 20 000:
-        его маржа — четверть, у нас 5 000): до 95 % стойла — 19 000, позиция
-        1,9 BTC; дальше — так же."""
+        вдвое — и мы вдвое (снова 10 000). Изолированная (правило 03.12: до
+        половины стойла и плечо до 5×; его капитал 20 000, его маржа —
+        четверть, у нас 5 000 при плече 5 — 0,25 BTC): до половины стойла —
+        10 000, позиция 0,5 BTC; дальше — так же."""
         def rows(acct: float) -> list[tuple]:
             return [*self.picked(), self.his("0xt", "BTC", T, 0, 0.5, "B", 100_000.0, acct=acct),
                     self.his("0xt", "BTC", T + 10 * MIN, 0.5, 4.5, "B", 100_000.0, acct=acct),
@@ -273,8 +288,8 @@ class CopyAllTest(ReplayBase):
         self.assertAlmostEqual(tr.notional, 100_000.0)
         self.assertAlmostEqual(tr.fees, (0.5 + 0.5 + 0.5 + 0.5 + 1.0) * 100_000 * TAKER)
         [tr] = self.go(rows(20_000.0), margin="isolated")["trades"]
-        self.assertAlmostEqual(tr.notional, 190_000.0)
-        self.assertAlmostEqual(tr.fees, (0.5 + 1.4 + 0.95 + 0.95 + 1.9) * 100_000 * TAKER)
+        self.assertAlmostEqual(tr.notional, 50_000.0)
+        self.assertAlmostEqual(tr.fees, (0.25 + 0.25 + 0.25 + 0.25 + 0.5) * 100_000 * TAKER)
 
     def test_every_adjustment_followed_and_ninety_percent_exits_all(self) -> None:
         """Каждую его подстройку повторяем, даже мелкую (2 %); закрыл 90 % —
@@ -352,12 +367,13 @@ class CopyAllTest(ReplayBase):
         self.assertEqual((r["summary"]["sizing"]["deposit_end"], len(r["summary"]["active"])), (60_000.0, 1))
 
     def test_no_liquidation_we_exit_only_with_him(self) -> None:
-        """Своей ликвидации нет: цена ушла на −80 % (провал 80 000 $ — вчетверо
-        больше стойла), он не вышел — и мы держим; вышел по 100 000 — и мы."""
+        """Своей ликвидации нет: цена ушла на −80 % (изолированная — половина
+        стойла × 5: позиция 50 000 $, провал 40 000 $ — вдвое больше стойла),
+        он не вышел — и мы держим; вышел по 100 000 — и мы."""
         rows = [*self.copy(), self.tick("BTC", T + 10 * MIN, 20_000.0), self.tick("BTC", T + 20 * MIN, 100_000.0)]
         [tr] = self.go(rows, margin="isolated")["trades"]
         self.assertEqual((tr.why, tr.exit_px), ("трейдер вышел", 100_000.0))
-        self.assertAlmostEqual(tr.mae, 80_000.0)
+        self.assertAlmostEqual(tr.mae, 40_000.0)
         [tr] = self.go(rows)["trades"]
         self.assertEqual(tr.why, "трейдер вышел")
 
@@ -381,16 +397,16 @@ class CopyAllTest(ReplayBase):
         """Кросс (по умолчанию): его капитал — половина стойла (10 000), плечо
         40 не важно — 1 BTC при капитале 20 000 (5×) — у нас 50 000 $.
         Изолированная (--margin isolated): его маржа 2 500 (плечо 40) —
-        12,5 % стойла × 10 = 25 000 $. Капитала нет — 5 % стойла × 10× =
-        10 000 $, изолированная."""
+        12,5 % стойла × 5 (плечо — не выше 5×) = 12 500 $. Капитала нет — 5 %
+        стойла × 5× = 5 000 $, изолированная."""
         rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 1.0, "B", 100_000.0, lev=40, acct=20_000.0)]
-        for kw, want, td in (({}, 50_000.0, "cross"), ({"margin": "isolated"}, 25_000.0, "isolated")):
+        for kw, want, td in (({}, 50_000.0, "cross"), ({"margin": "isolated"}, 12_500.0, "isolated")):
             [tr] = self.go(rows, **kw)["trades"]
             self.assertEqual(tr.td, td, kw)
             self.assertAlmostEqual(tr.notional, want, msg=str(kw))
         rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 1.0, "B", 100_000.0, acct=0.0)]
         [tr] = self.go(rows)["trades"]
-        self.assertEqual((round(tr.notional, 6), tr.td), (10_000, "isolated"))
+        self.assertEqual((round(tr.notional, 6), tr.td), (5_000, "isolated"))
 
     def test_no_capital_left_no_entry(self) -> None:
         """Капитала не осталось (0) — входить не на что: «no_equity»."""

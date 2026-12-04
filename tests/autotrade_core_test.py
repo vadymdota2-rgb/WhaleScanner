@@ -111,8 +111,10 @@ class ScaleTest(unittest.TestCase):
             hold = min(r.randrange(1, 24 * 3_600_000) if wi < top else r.randrange(1, 3_600_000), now - 60_000 - ts)
             pairs.append((ts + hold, w, c, 3 if side == "B" else 4, sz, "A" if side == "B" else "B", px,
                           sz if side == "B" else -sz, pnl))
+        # Капитал: у отобранных — 1000 $ (≈ 50 плюсов по 5 $ — ROI ≈ 25 %, проходит
+        # TRADER_MIN_ROI), у остальных — 50 000 $.
         rows = [(i + 1, w, c, code, ts, int(sz * px * 1e9), repr(sz), int(pnl * 1e9), "", side, repr(px), 0,
-                 round(st * 1e9), 10, int(50_000e9))
+                 round(st * 1e9), 10, int(1_000e9 if int(w, 16) < top else 50_000e9))
                 for i, (ts, w, c, code, sz, side, px, st, pnl) in enumerate(sorted(pairs))]
         t.make_db(db, rows)
         # Кеш каталога и ставок — заранее (как после прошлого прогона): процесс без сети.

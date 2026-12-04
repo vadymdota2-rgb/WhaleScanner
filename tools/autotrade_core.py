@@ -76,7 +76,7 @@ def okx_candidate(coin: str) -> tuple[str, float]:
 LEADER_DAYS = 30
 TRADER_MIN_TRADES = 5
 TRADER_MAX_TRADES = 200
-TRADER_WINRATE = 99
+TRADER_WINRATE = 98   # правило владельца 03.12.2026 (было 99)
 TRADER_MAX_HOLD_MS = 7 * 24 * 3_600_000
 TRADER_MIN_AGE_DAYS = 14
 TRADER_MIN_DAYS = 2
@@ -93,6 +93,12 @@ TRADER_MAX_DEPOSITS = 2
 # долива в пределах LOSS_ADD_GAP_MS — один долив).
 TRADER_MAX_LOSS_ADDS = 3
 LOSS_ADD_GAP_MS = 60_000
+# Доходность (правило владельца 03.12.2026: «фильтр по ROI»): итог его
+# закрытий за окно — не меньше TRADER_MIN_ROI % от его капитала на самой
+# ранней сделке окна. Винрейт 98 % на копейках от большого капитала — не тот,
+# за кем стоит идти: стойло — доля его капитала, и наш доход — его ROI.
+# Капитала нет (старые записи базы) — правило не пройдено.
+TRADER_MIN_ROI = 10
 
 
 def size_nanos(sz: Any) -> int | None:
@@ -129,7 +135,8 @@ def trader_results(rows: Iterable[Any], until: int, since: int | None = None) ->
     и времени → {кошелёк: [сделок, плюсовых, итог $, самая долгая позиция мс,
     первая сделка мс, дней с закрытиями, ликвидаций, сумма плюсов $, сумма
     минусов $, позиций с пополнением в убытке, наибольшее число доливов в
-    убыток в одной позиции]}. Пополнение в убытке — сделка по открытой
+    убыток в одной позиции, его капитал $ на самой ранней сделке окна (0 —
+    неизвестен), время этой сделки мс]}. Пополнение в убытке — сделка по открытой
     позиции, когда она в убытке (по цене этой сделки от его средней), а его
     капитал больше капитала при её открытии на TRADER_DEPOSIT_PCT % и больше
     (позиция считается один раз). Долив в убыток — увеличение позиции по
@@ -156,9 +163,11 @@ def trader_results(rows: Iterable[Any], until: int, since: int | None = None) ->
             r[3] = max(r[3], till - opened)
 
     for wallet, coin, ts, code, flat, nanos, start, sz, side, *more in rows:
-        r = out.setdefault(str(wallet), [0, 0, 0.0, 0, int(ts), 0, 0, 0.0, 0.0, 0, 0])
+        r = out.setdefault(str(wallet), [0, 0, 0.0, 0, int(ts), 0, 0, 0.0, 0.0, 0, 0, 0.0, 0])
         r[4] = min(r[4], int(ts))
         px, acct = (_num(more[0]), _num(more[1]) / NANOS) if len(more) >= 2 else (0.0, 0.0)
+        if acct > 0 and (r[11] <= 0 or int(ts) < r[12]):
+            r[11], r[12] = acct, int(ts)   # капитал на самой ранней сделке окна — база ROI
         if (str(wallet), str(coin)) != key:
             if key is not None:
                 hold(out[key[0]], until)
@@ -219,7 +228,8 @@ def trader_rules(start: int) -> list[tuple[str, bool, Callable[[list[float]], bo
     TRADER_MIN_AGE_DAYS до start, закрытия — в TRADER_MIN_DAYS разных днях,
     ни одной ликвидации, плюсов не меньше TRADER_MIN_PF × минусов, пополнял
     счёт, пока позиция в убытке, не больше TRADER_MAX_DEPOSITS раз, доливал
-    в убыток не больше TRADER_MAX_LOSS_ADDS раз в одной позиции."""
+    в убыток не больше TRADER_MAX_LOSS_ADDS раз в одной позиции; ROI за окно
+    (итог закрытий / капитал на самой ранней сделке) — от TRADER_MIN_ROI %."""
     return [(f"{TRADER_MIN_TRADES}–{TRADER_MAX_TRADES} закрытий", False, lambda r: TRADER_MIN_TRADES <= r[0] <= TRADER_MAX_TRADES),
             (f"винрейт от {TRADER_WINRATE} %", False, lambda r: 100 * r[1] >= TRADER_WINRATE * r[0]),
             (f"позиции не дольше {TRADER_MAX_HOLD_MS // DAY_MS} дней", False, lambda r: r[3] <= TRADER_MAX_HOLD_MS),
@@ -228,7 +238,9 @@ def trader_rules(start: int) -> list[tuple[str, bool, Callable[[list[float]], bo
             ("без ликвидаций", True, lambda r: r[6] == 0),
             (f"плюсов не меньше {TRADER_MIN_PF:g} × минусов", True, lambda r: r[7] >= TRADER_MIN_PF * r[8]),
             (f"пополнял счёт в убытке не больше {TRADER_MAX_DEPOSITS} раз", True, lambda r: r[9] <= TRADER_MAX_DEPOSITS),
-            (f"доливов в убыток не больше {TRADER_MAX_LOSS_ADDS} в позиции", True, lambda r: r[10] <= TRADER_MAX_LOSS_ADDS)]
+            (f"доливов в убыток не больше {TRADER_MAX_LOSS_ADDS} в позиции", True, lambda r: r[10] <= TRADER_MAX_LOSS_ADDS),
+            (f"ROI за {LEADER_DAYS} дней от {TRADER_MIN_ROI} %", False,
+             lambda r: r[11] > 0 and 100 * r[2] >= TRADER_MIN_ROI * r[11])]
 
 
 def pick_traders(res: dict[str, list[float]], start: int) -> dict[str, list[float]]:
@@ -267,10 +279,12 @@ def copy_closed(his: int, peak: int) -> bool:
 # Плечо копии — как у трейдера, но не выше этого (правило владельца 29.11.2026:
 # «всё, что выше 10 плеча, ставим 10»).
 COPY_MAX_LEV = 10
-# Доливы (усреднение) — пока маржа всех позиций меньше этой доли капитала
-# (правило владельца 29.11.2026: «если 3 позиции использовали на усреднение
-# 95 % денег, дальше не усредняем»).
-COPY_ADD_MAX = 0.95
+# Изолированная (правило владельца 03.12.2026: «на изолированной марже
+# максимум до 50 % от стойла и на ×5»): маржа позиции — не больше
+# ISO_MAX_SHARE стойла (с доливами и докладкой маржи тоже), плечо — не выше
+# ISO_MAX_LEV.
+ISO_MAX_SHARE = 0.5
+ISO_MAX_LEV = 5
 # Кросс (правило владельца 30.11.2026): весь его капитал — половина стойла,
 # вторая половина — запас против ликвидации; доливы кросса — тоже в этой
 # половине (иначе они съели бы запас).
@@ -279,8 +293,8 @@ COPY_CROSS_SHARE = 0.5
 
 def copy_add_max(cross: bool) -> float:
     """До какой доли стойла маржа позиции с доливами: кросс — COPY_CROSS_SHARE,
-    изолированная — COPY_ADD_MAX."""
-    return COPY_CROSS_SHARE if cross else COPY_ADD_MAX
+    изолированная — ISO_MAX_SHARE."""
+    return COPY_CROSS_SHARE if cross else ISO_MAX_SHARE
 
 
 def copy_size(avail: float, notional: float, lev: float, acct: float, margin: float = 0.0,
@@ -291,9 +305,9 @@ def copy_size(avail: float, notional: float, lev: float, acct: float, margin: fl
     Изолированная у него — и у нас: маржа — та же доля стойла, какую он
     вложил в позицию от своего капитала (его маржа margin; её нет — его
     позиция notional / его плечо lev; плечо неизвестно — notional /
-    COPY_MAX_LEV), не больше всего стойла; плечо — его, выше COPY_MAX_LEV —
-    COPY_MAX_LEV (неизвестно — COPY_MAX_LEV). При том же плече ликвидация —
-    как у него (у изолированной позиции она зависит только от плеча).
+    COPY_MAX_LEV), не больше ISO_MAX_SHARE стойла; плечо — его, выше
+    ISO_MAX_LEV — ISO_MAX_LEV (неизвестно — ISO_MAX_LEV). Плечо не выше его —
+    ликвидация не ближе, чем у него.
 
     Кросс у него (cross) — и у нас кросс: весь его капитал — половина
     стойла (COPY_CROSS_SHARE; вторая — запас против ликвидации): наша
@@ -302,7 +316,7 @@ def copy_size(avail: float, notional: float, lev: float, acct: float, margin: fl
     COPY_MAX_LEV (у кросса оно задаёт лишь начальную маржу: позиция /
     плечо — та маржа, что занята от стойла); ликвидацию держит весь счёт."""
     known = math.isfinite(lev) and lev >= 1
-    ours = min(COPY_MAX_LEV, int(lev)) if known else COPY_MAX_LEV
+    ours = min(ISO_MAX_LEV, int(lev)) if known else ISO_MAX_LEV
     if not (math.isfinite(avail) and avail > 0 and math.isfinite(acct) and acct > 0):
         return 0.0, COPY_MAX_LEV if cross else ours
     if cross:
@@ -312,7 +326,7 @@ def copy_size(avail: float, notional: float, lev: float, acct: float, margin: fl
     m = margin if math.isfinite(margin) and margin > 0 else notional / (lev if known else COPY_MAX_LEV)
     if not (math.isfinite(m) and m > 0):
         return 0.0, ours
-    return avail * min(1.0, m / acct), ours
+    return avail * min(ISO_MAX_SHARE, m / acct), ours
 
 
 def safe_name(name: str) -> str:

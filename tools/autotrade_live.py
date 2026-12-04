@@ -9,51 +9,54 @@
     OKX_API_KEY, OKX_API_SECRET, OKX_API_PASSPHRASE   — ключ OKX (права: только торговля)
     OKX_SIMULATED=1                                    — демо-счёт OKX (по умолчанию 0 — реальный)
 
-Правила владельца (28.11.2026, ночь; винрейт и «залётные» — 29.11):
+Правила владельца (28.11.2026, ночь; винрейт и «залётные» — 29.11; 03.12):
 - трейдеры — как рейтинг Hyperliquid во вкладке, за 30 дней до начала суток
   (UTC), список раз в сутки: от 5 до 200 закрытий (больше — бот), винрейт
-  от 99 % (точно, без округления), не забанен как бот, и каждую позицию
+  от 98 % (точно, без округления), не забанен как бот, и каждую позицию
   закрывает полностью в течение 7 дней (ни одна не держалась дольше, сейчас
   нет открытой старше); не «залётный»: первая сделка — не позже 14 дней до
   суток, закрытия — в 2 разных днях, ни одной ликвидации, плюсов не меньше
   2 × минусов; не спасает позиции деньгами (30.11): пополнял счёт, пока
   позиция в убытке, не больше 2 раз, доливал в убыточную позицию не больше
-  3 раз — core.pick_traders (core.trader_rules);
+  3 раз; ROI за 30 дней — от 10 % его капитала (03.12) — core.pick_traders
+  (core.trader_rules);
+- сохранённые трейдеры (03.12, Kept): с кем у счёта больше 3 сделок в плюс,
+  — в списке навсегда, мимо фильтров; убрать — только владелец во вкладке;
 - сигнал — новая позиция отобранного трейдера только с Hyperliquid:
-  отобранные опрашиваются по кругу, один кошелёк в минуту (SCAN_SEC;
-  основная площадка и xyz; круг — столько минут, сколько трейдеров, без
-  ускорения; правило владельца 29.11.2026). База бота (только чтение) — лишь
-  для отбора трейдеров и бэктеста;
-- три «стойла» (MAX_OPEN) по трети капитала: сигнал занимает свободное
-  стойло, и для него треть — как весь депозит; по одной позиции на бумагу;
-  сделка в стойле закрылась — стойло свободно, бот берёт следующий сигнал
-  (и ждущий — если цена входа подходит);
-- вход — в его сторону рыночным ордером, когда цена OKX не хуже 0,5 % от
-  его цены входа (COPY_CHASE: лонг — не выше его входа × 1,005, шорт — не
-  ниже × 0,995); цена хуже — ждём до 2 часов с тех пор, как увидели его
-  позицию (COPY_WAIT_MS), за всеми отобранными сразу: первая бумага, где цена дошла, —
-  вход, остальные сигналы снимаются; трейдер вышел (или закрыл 90 %), пока
-  ждали, — его сигнал снят;
-- маржа — как у него (правила владельца 29.11.2026, core.copy_size): у
-  него изолированная — и у нас: та же доля стойла (трети капитала на входе),
-  какую он вложил в позицию от своего капитала, плечо — его, выше 10× — 10×
-  (core.COPY_MAX_LEV), так что ликвидация — как у него; у него кросс — и у
-  нас кросс, а весь его капитал — половина стойла (правило владельца
-  30.11.2026: вторая половина — запас против ликвидации): позиция — половина
-  стойла × его позиция / его капитал (не больше 5 стойл), плечо на OKX —
-  10 (начальная маржа), ликвидацию держит весь счёт; его маржа, плечо, режим и капитал — с Hyperliquid в момент входа (не
-  ответил — из опроса по кругу); его данных нет совсем — 5 % стойла × 10×,
-  изолированная; не больше доступной маржи счёта;
+  отобранные опрашиваются по кругу, два кошелька в минуту (SCAN_SEC = 30;
+  основная площадка и xyz). База бота (только чтение) — лишь для отбора
+  трейдеров и бэктеста;
+- три «стойла» (MAX_OPEN) по трети капитала, одно стойло — на трейдера:
+  его первый сигнал занимает свободное стойло, следующие его позиции,
+  пока там есть его открытая, — в том же стойле (03.12), каждая — в той же
+  доле стойла, какую он вложил от своего капитала, вместе — не больше
+  стойла; по одной позиции на бумагу; последняя его сделка в стойле
+  закрылась — стойло свободно;
+- вход — в его сторону рыночным ордером, когда цена OKX не хуже 0,8 % от
+  его цены входа (COPY_CHASE, 03.12: лонг — не выше его входа × 1,008,
+  шорт — не ниже × 0,992); цена хуже — ждём до 10 минут с тех пор, как
+  увидели его позицию (COPY_WAIT_MS, 03.12), за всеми отобранными сразу;
+  трейдер вышел (или закрыл 90 %), пока ждали, — его сигнал снят;
+- маржа — как у него (core.copy_size): у него изолированная — и у нас: та
+  же доля стойла, какую он вложил в позицию от своего капитала, но не
+  больше половины стойла (core.ISO_MAX_SHARE), плечо — его, но не выше 5×
+  (core.ISO_MAX_LEV; 03.12); у него кросс — и у нас кросс, а весь его
+  капитал — половина стойла (30.11: вторая половина — запас против
+  ликвидации): позиция — половина стойла × его позиция / его капитал (не
+  больше 5 стойл), плечо на OKX — 10 (начальная маржа), ликвидацию держит
+  весь счёт; его маржа, плечо, режим и капитал — с Hyperliquid в момент
+  входа (не ответил — из опроса по кругу); его данных нет совсем — 5 %
+  стойла × 5×, изолированная; не больше доступной маржи счёта;
 - держим, сколько держит он: своего выхода по времени нет (правило
   владельца 29.11.2026: «полностью следуем за трейдером»);
 - дальше — всё как он: долил — доливаем в его пропорции, пока маржа позиции
-  меньше 95 % её стойла (кросс — половины: core.copy_add_max; дальше не
-  усредняем), закрыл
-  часть — закрываем ту же долю; изолированная — он доложил маржу в позицию
-  (без изменения размера), и мы докладываем до той же доли маржи от
-  позиции (_copy_margin; до 95 % стойла); доливы и частичные закрытия — лимитным
-  ордером мейкера (post_only) по своей стороне стакана (покупка — по лучшей
-  цене покупателя, продажа — продавца): комиссия меньше; не исполнился за
+  меньше половины её стойла (и у кросса, и у изолированной:
+  core.copy_add_max; дальше не усредняем), закрыл часть — закрываем ту же
+  долю; изолированная — он доложил маржу в позицию (без изменения размера),
+  и мы докладываем до той же доли маржи от позиции (_copy_margin; до
+  половины стойла); доливы и частичные закрытия — лимитным ордером мейкера
+  (post_only) по своей стороне стакана (покупка — по лучшей цене
+  покупателя, продажа — продавца): комиссия меньше; не исполнился за
   MAKER_WAIT_MS — снимаем и ставим заново по новой цене, пока не исполнится
   (правило владельца 29.11.2026); закрыл 90 % позиции и больше (от самой
   большой за копию, core.COPY_CLOSE_PCT), закрыл всё или развернул —
@@ -61,7 +64,8 @@
 - зеркало — по времени, а не по цене: раз в 30 секунд (COPY_POLL_SEC) его
   позиция по бумаге прямо с Hyperliquid (один кошелёк, только пока копия
   открыта) — сработал его тейк или стоп, закрыл руками, долил — мы сразу так
-  же; своих тейка и стопа нет;
+  же; своих тейка и стопа нет; каждый счёт (свой и каждого друга) ведёт свои
+  копии сам: закрыл позицию руками на своём — друзья ведут свои дальше;
 - бумага должна быть на OKX и цена сходиться с ценой трейдера (±10 %) —
   иначе это другой актив; на бумагу с ручной позицией владельца бот не входит.
 
@@ -134,7 +138,7 @@ OKX_HINTS = {
 NANOS = core.NANOS
 
 # Копирование трейдеров (правила владельца 28.11.2026, ночь — в начале файла).
-COPY_CHASE = 0.005       # вход по рынку, когда цена не хуже 0,5 % от его цены входа (правило владельца 01.12.2026)
+COPY_CHASE = 0.008       # вход по рынку, когда цена не хуже 0,8 % от его цены входа (правило владельца 03.12.2026)
 COPY_MIN_STEP = 0.05     # подстройка объёма — от 5 % позиции (мелочь не гоняем ордерами)
 MARGIN_ADD_MIN_USD = 1.0   # доложить маржу вслед за трейдером — от 1 $ (и от COPY_MIN_STEP нашей маржи)
 # Доливы и частичные закрытия — лимитом мейкера по своей стороне стакана; не
@@ -146,19 +150,20 @@ MAKER_WAIT_MS = 20_000
 # изменение позиции.
 COPY_POLL_SEC = 30
 HL_INFO = "https://api.hyperliquid.xyz/info"
-# Сигнал ждёт цену 2 часа с тех пор, как бот увидел позицию («смотрим за
-# всеми 2 часа, пока не зайдём в любую монету»).
-COPY_WAIT_MS = 2 * 3_600_000
+# Сигнал ждёт цену 10 минут с тех пор, как бот увидел позицию (правило
+# владельца 03.12.2026: «не ждём 2 часа, а максимум 10 минут — за 2 часа цена
+# может вырасти и упасть»).
+COPY_WAIT_MS = 10 * 60_000
 # Цена — дробь с погрешностью (100 000 × 1,005 = 100 499,99999999999): цена
 # ровно на границе «его вход ± COPY_CHASE» должна проходить. Допуск — 1e-9.
 PX_EPS = 1e-9
 # Цена OKX дальше этого от цены трейдера — другой актив с тем же именем (пропуск).
 MATCH_TOL = 0.10
-# Размер без его данных (Hyperliquid не ответил и капитала в базе нет) — 5 % стойла × 10×.
+# Размер без его данных (Hyperliquid не ответил и капитала в базе нет) — 5 % стойла, изолированная × ISO_MAX_LEV.
 MARGIN_FRAC = 0.05
 LEVERAGE = core.COPY_MAX_LEV   # плечо — его, но не выше 10×
 MAX_OPEN = 3     # стойл — 3 по трети капитала (правило владельца 29.11.2026), в каждом одна позиция, по одной на бумагу
-SCAN_SEC = 60    # отобранные трейдеры — с Hyperliquid по кругу, один кошелёк в минуту
+SCAN_SEC = 30    # отобранные трейдеры — с Hyperliquid по кругу, два кошелька в минуту (правило владельца 03.12.2026)
 SCAN_DEXES = ("", "xyz")   # площадки кошелька за один опрос: основная и HIP-3 xyz (акции, золото…)
 OPENS_KEEP = 12  # записей своих позиций при загрузке — не больше (порча файла — не больше)
 FEE_TTL = 86_400             # комиссии счёта OKX — раз в сутки
@@ -658,6 +663,103 @@ class Signals:
             self._kept = None
 
 
+# ── сохранённые трейдеры ─────────────────────────────────────────────────────
+
+# Правило владельца 03.12.2026: «трейдер, с которым мы сделали больше 3
+# сделок в плюс, — сохраняем навсегда: фильтры убрать его не могут; ведём
+# статистику с ним; удалить могу только я вручную».
+KEPT_MIN_WINS = 4          # больше 3 сделок в плюс с трейдером — на одном счёте (свой или друга)
+KEPT_SEC = 60              # список — пересчёт не чаще раза в минуту (и только когда сделки изменились)
+WALLET = re.compile(r"0x[0-9a-fA-F]{40}")
+
+
+def kept_rows(data_dir: str) -> dict[str, dict[str, Any]]:
+    """Сохранённые трейдеры по сделкам всех счетов (свой — live/trades.jsonl,
+    друзей — accounts/<id>/live/trades.jsonl): {кошелёк: {trades, wins,
+    pnl $, accounts, since мс}} — у кого на каком-то счёте не меньше
+    KEPT_MIN_WINS сделок в плюс. Владелец удалил трейдера
+    (kept_removed.json: {кошелёк: когда мс}, пишет API) — считаются только
+    сделки, открытые после удаления. Статистика — по всем счетам."""
+    removed: dict[str, float] = {}
+    with contextlib.suppress(OSError, ValueError):
+        with open(os.path.join(data_dir, "kept_removed.json"), encoding="utf-8") as f:
+            got = json.load(f)
+        removed = {str(w): num(t) for w, t in got.items()} if isinstance(got, dict) else {}
+    paths = [os.path.join(data_dir, "live", "trades.jsonl")]
+    with contextlib.suppress(OSError):
+        paths += [os.path.join(e.path, "live", "trades.jsonl") for e in os.scandir(os.path.join(data_dir, "accounts"))
+                  if e.is_dir(follow_symlinks=False) and ACCOUNT_ID.fullmatch(e.name)]
+    total: dict[str, dict[str, Any]] = {}
+    best: dict[str, int] = {}
+    for path in paths:
+        mine: dict[str, list[float]] = {}   # кошелёк → [сделок, в плюс, итог, первая]
+        try:
+            with open(path, encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        t = json.loads(line)
+                    except ValueError:
+                        continue
+                    w = t.get("wallet") if isinstance(t, dict) else None
+                    if not (isinstance(w, str) and WALLET.fullmatch(w)) or num(t.get("opened")) <= removed.get(w, -1.0):
+                        continue
+                    r = mine.setdefault(w, [0, 0, 0.0, math.inf])
+                    pnl = num(t.get("pnl"))
+                    r[0], r[1], r[2], r[3] = r[0] + 1, r[1] + (pnl > 0), r[2] + pnl, min(r[3], num(t.get("opened")))
+        except OSError:
+            continue
+        for w, r in mine.items():
+            best[w] = max(best.get(w, 0), int(r[1]))
+            row = total.setdefault(w, {"wallet": w, "trades": 0, "wins": 0, "pnl": 0.0, "accounts": 0, "since": r[3]})
+            row.update(trades=row["trades"] + int(r[0]), wins=row["wins"] + int(r[1]), pnl=row["pnl"] + r[2],
+                       accounts=row["accounts"] + 1, since=min(row["since"], r[3]))
+    return {w: {**row, "pnl": round(row["pnl"], 2), "since": int(row["since"])}
+            for w, row in total.items() if best.get(w, 0) >= KEPT_MIN_WINS}
+
+
+class Kept:
+    """Сохранённые трейдеры для всех счетов службы (kept_rows): один расчёт
+    на всех, не чаще KEPT_SEC и только когда сделки или удалённые
+    изменились; итог — в kept.json (его читает вкладка)."""
+
+    def __init__(self, data_dir: str, clock: Callable[[], float] = time.time) -> None:
+        self.dir, self.clock = data_dir, clock
+        self._lock = threading.Lock()
+        self._at = -math.inf
+        self._sig: object = None
+        self._rows: dict[str, dict[str, Any]] = {}
+
+    def _signature(self) -> object:
+        def stamp(p: str) -> tuple[str, int, int] | None:
+            try:
+                st = os.stat(p)
+            except OSError:
+                return None
+            return (p, st.st_mtime_ns, st.st_size)
+        paths = [os.path.join(self.dir, "live", "trades.jsonl"), os.path.join(self.dir, "kept_removed.json")]
+        with contextlib.suppress(OSError):
+            paths += sorted(os.path.join(e.path, "live", "trades.jsonl") for e in os.scandir(os.path.join(self.dir, "accounts"))
+                            if e.is_dir(follow_symlinks=False))
+        return tuple(stamp(p) for p in paths)
+
+    def get(self) -> dict[str, dict[str, Any]]:
+        """Сохранённые трейдеры сейчас (только для чтения)."""
+        with self._lock:
+            now = self.clock()
+            if now - self._at < KEPT_SEC:
+                return self._rows
+            self._at = now
+            sig = self._signature()
+            if sig == self._sig:
+                return self._rows
+            self._sig, self._rows = sig, kept_rows(self.dir)
+            with contextlib.suppress(OSError):
+                write_private(os.path.join(self.dir, "kept.json"), json.dumps(
+                    {"at": int(now * 1000), "kept": sorted(self._rows.values(), key=lambda r: -r["pnl"])},
+                    ensure_ascii=False).encode())
+            return self._rows
+
+
 # ── бэктест: ночью и по кнопке, в этой службе (не в API) ─────────────────────
 
 BT_HOUR_UTC, BT_MINUTE = 3, 17
@@ -1149,6 +1251,9 @@ class Trader:
         self._fee_at = 0.0                   # комиссии счёта — запрошены (time.time())
         self.leaders: dict[str, list[float]] = {}   # трейдеры на сутки: кошелёк → итоги core.trader_results
         self.leaders_day = -1                       # сутки (UTC), на которые отобраны
+        self.picked: dict[str, list[float]] = {}    # отобранные фильтрами на эти сутки
+        self.kept: Kept | None = None               # сохранённые трейдеры (общие на все счета службы)
+        self._kept_keys: frozenset[str] = frozenset()
         self._logged: dict[str, float] = {}         # повторяющийся сбой → когда последний раз в журнал службы
         self._saved: tuple[str, float] = ("", -math.inf)   # что и когда записано в state.json (без сигнала жизни)
 
@@ -1342,16 +1447,26 @@ class Trader:
         used = {o.get("slot") for o in self.st["opens"]}
         return min(i for i in range(OPENS_KEEP + 1) if i not in used)
 
+    def op_margin(self, op: dict[str, Any]) -> float:
+        """Маржа нашей позиции сейчас: с биржи (изолированная — margin, кросс —
+        imr); позиции на бирже ещё нет — объём / плечо."""
+        live = [p for p in self.positions if p.get("instId") == op["inst"] and self._side_of(p) == op["side"]]
+        return max(0.0, num(live[0].get("margin")) or num(live[0].get("imr"))) if live \
+            else num(op.get("notional")) / max(1.0, num(op.get("lev"), LEVERAGE))
+
+    def slot_used(self, slot: object) -> float:
+        """Маржа всех позиций стойла (у трейдера их может быть несколько)."""
+        return sum(self.op_margin(o) for o in self.st["opens"] if o.get("slot") == slot)
+
     def slot_room(self, op: dict[str, Any]) -> float:
         """Маржа на долив в стойле позиции: до core.copy_add_max её стойла
-        (трети капитала на входе; кросс — до половины, изолированная — до
-        95 %) минус маржа позиции сейчас; дальше не усредняем (0); и не
-        больше доступной маржи счёта."""
+        (трети капитала на входе; и у кросса, и у изолированной — до
+        половины) минус маржа позиции сейчас, и всё стойло (все позиции
+        трейдера в нём) — не больше самого стойла; дальше не усредняем (0);
+        и не больше доступной маржи счёта."""
         cap = num(op.get("slot_cap")) or self.equity / MAX_OPEN
-        live = [p for p in self.positions if p.get("instId") == op["inst"] and self._side_of(p) == op["side"]]
-        used = max(0.0, num(live[0].get("margin")) or num(live[0].get("imr"))) if live \
-            else num(op.get("notional")) / max(1.0, num(op.get("lev"), LEVERAGE))
-        return max(0.0, min(core.copy_add_max(op.get("td") == "cross") * cap - used, self.available()))
+        own = core.copy_add_max(op.get("td") == "cross") * cap - self.op_margin(op)
+        return max(0.0, min(own, cap - self.slot_used(op.get("slot")), self.available()))
 
     def _track_open(self) -> None:
         """Наши позиции: есть — цена и итог сейчас; нет — закрылась (руками
@@ -1551,7 +1666,7 @@ class Trader:
         """Изолированная: он доложил маржу в позицию (правило владельца
         30.11.2026: «повторяем») — его маржа сейчас his_ratio от его позиции
         (по его цене входа); у нас меньше этой доли от нашей — докладываем
-        разницу (запрос OKX margin-balance), пока маржа позиции меньше 95 %
+        разницу (запрос OKX margin-balance), пока маржа позиции меньше половины
         её стойла (slot_room); разница меньше MARGIN_ADD_MIN_USD и
         COPY_MIN_STEP нашей маржи — не гоняем. Сбой — в журнал, повтор на
         следующем опросе."""
@@ -1709,7 +1824,7 @@ class Trader:
         if px <= 0:
             return "wait"
         if add:
-            # Долив — пока маржа позиции меньше 95 % её стойла (slot_room), при плече позиции.
+            # Долив — пока маржа позиции меньше половины её стойла (slot_room), при плече позиции.
             diff = min(diff, contract_size(ins, self.slot_room(op) * num(op.get("lev"), LEVERAGE), px))
             if diff < max(lot, min_sz):
                 return "small"
@@ -1835,32 +1950,50 @@ class Trader:
                 continue
             seen.add(key)
             out.append(s)
-        out.sort(key=lambda s: (-self.leaders[s["wallet"]][1] / self.leaders[s["wallet"]][0], -self.leaders[s["wallet"]][0]))
+        out.sort(key=lambda s: (-self.leaders[s["wallet"]][1] / max(1.0, self.leaders[s["wallet"]][0]),
+                                -self.leaders[s["wallet"]][0]))
         return out
 
     def refresh_leaders(self) -> None:
-        """Трейдеры на сутки — раз в сутки (UTC): по их сделкам за
-        core.LEADER_DAYS до начала суток (core.pick_traders). База не
-        ответила — прежний список, повтор на следующем шаге."""
+        """Трейдеры: отобранные на сутки — раз в сутки (UTC), по их сделкам за
+        core.LEADER_DAYS до начала суток (core.pick_traders), и сохранённые
+        (Kept: больше 3 сделок в плюс с нами — мимо фильтров, правило
+        владельца 03.12.2026) — как только список сохранённых изменился. База
+        не ответила — прежний отбор, повтор на следующем шаге."""
         now = self.clock()
         day = now // core.DAY_MS
-        if day == self.leaders_day:
+        kept = self.kept.get() if self.kept is not None else {}
+        keys = frozenset(kept)
+        if day == self.leaders_day and keys == self._kept_keys:
             return
-        start = day * core.DAY_MS
-        try:
-            picked, funnel, wallets = self.sig.leaders(start)
-        except (OSError, sqlite3.Error) as e:
-            self._log_once("leaders", f"[AUTO-LIVE] трейдеры не отобраны — {e}; повтор")
-            return
-        self.leaders, self.leaders_day = picked, day
-        top = sorted(self.leaders.items(), key=lambda kv: (-kv[1][1] / kv[1][0], -kv[1][0]))[:30]
-        self.st["leaders"] = {"day": start, "count": len(self.leaders), "wallets": wallets, "funnel": funnel,
-                              "top": [{"wallet": w, "trades": int(r[0]), "wins": int(r[1]), "pnl": round(r[2], 2),
-                                       "hold_h": round(r[3] / core.HOUR_MS, 1)} for w, r in top]}
-        self.event(f"трейдеры на сутки: {len(self.leaders)} из {wallets} кошельков (за {core.LEADER_DAYS} дней: "
-                   + "; ".join(name for name, _, _ in core.trader_rules(start)) + ")")
-        self.event("отбор по шагам: " + " → ".join(f"{n} {k}" for n, k in funnel["steps"])
-                   + "; если снять одно правило «залётных»: " + ", ".join(f"без «{n}» — {k}" for n, k in funnel["without"]))
+        if day != self.leaders_day:
+            start = day * core.DAY_MS
+            try:
+                picked, funnel, wallets = self.sig.leaders(start)
+            except (OSError, sqlite3.Error) as e:
+                self._log_once("leaders", f"[AUTO-LIVE] трейдеры не отобраны — {e}; повтор")
+                if keys == self._kept_keys:
+                    return
+            else:
+                self.picked, self.leaders_day = picked, day
+                top = sorted(picked.items(), key=lambda kv: (-kv[1][1] / kv[1][0], -kv[1][0]))[:30]
+                self.st["leaders"] = {"day": start, "count": len(picked), "wallets": wallets, "funnel": funnel,
+                                      "top": [{"wallet": w, "trades": int(r[0]), "wins": int(r[1]), "pnl": round(r[2], 2),
+                                               "hold_h": round(r[3] / core.HOUR_MS, 1)} for w, r in top]}
+                self.event(f"трейдеры на сутки: {len(picked)} из {wallets} кошельков (за {core.LEADER_DAYS} дней: "
+                           + "; ".join(name for name, _, _ in core.trader_rules(start)) + ")")
+                self.event("отбор по шагам: " + " → ".join(f"{n} {k}" for n, k in funnel["steps"])
+                           + "; если снять одно правило «залётных»: "
+                           + ", ".join(f"без «{n}» — {k}" for n, k in funnel["without"]))
+        if keys != self._kept_keys:
+            self.event(f"сохранённые трейдеры (больше {KEPT_MIN_WINS - 1} сделок в плюс с нами, мимо фильтров): "
+                       + (", ".join(f"{w[:10]}…" for w in sorted(keys)) or "нет"))
+        self._kept_keys = keys
+        # Сохранённые — с нашими итогами с ним (для порядка сигналов: сделок, в плюс, итог);
+        # отобранные сегодня — с его итогами за 30 дней.
+        self.leaders = {**{w: [float(r["trades"]), float(r["wins"]), r["pnl"], 0.0] for w, r in kept.items()}, **self.picked}
+        if isinstance(self.st.get("leaders"), dict):
+            self.st["leaders"]["kept"] = len(keys - set(self.picked))
 
     def _skip(self, code: str, why: str) -> str:
         """Причина пропуска: текст — вкладке, код — в счётчик за сутки."""
@@ -1885,8 +2018,15 @@ class Trader:
         """Вход по сигналу копирования; возвращает причину пропуска ('' — вошли)."""
         now = self.clock()
         mine = {o["inst"] for o in self.st["opens"]}
-        if len(mine) >= MAX_OPEN:
-            return self._skip("own_open", f"у бота уже {len(mine)} позиции ({', '.join(sorted(mine))}) — больше {MAX_OPEN} не открываем")
+        # Одно стойло на трейдера (правило владельца 03.12.2026): у него уже есть
+        # наша открытая копия — новая его позиция в том же стойле; нет — нужно
+        # свободное стойло.
+        his = next((o for o in self.st["opens"] if s.get("wallet") and o.get("wallet") == s.get("wallet")
+                    and isinstance(o.get("slot"), int)), None)
+        slots = {o.get("slot") for o in self.st["opens"]}
+        if (his is None and len(slots) >= MAX_OPEN) or len(self.st["opens"]) >= OPENS_KEEP:
+            return self._skip("own_open", f"все {MAX_OPEN} стойла заняты ({', '.join(sorted(mine))}) — "
+                                          "новый трейдер — когда одно освободится")
         if self.st.get("entering"):
             return self._skip("entering", "прошлый ордер входа ещё не исполнен — по одному")
         if self.unverified:
@@ -1925,16 +2065,16 @@ class Trader:
         ref = s["ref_px"] / scale
         if s["side"] * (last * scale / s["ref_px"] - 1) > COPY_CHASE + PX_EPS:
             return self._skip("chase", f"цена {last:.6g} хуже входа трейдера {ref:.6g} больше чем на {COPY_CHASE * 100:g} % — "
-                                       "ждём (до 2 часов от его сделки)")
+                                       f"ждём (до {COPY_WAIT_MS // 60_000} минут от его сделки)")
         avail = self.available()
         if avail <= 0:
             return self._skip("no_equity", "доступной маржи нет" if self.equity > 0 else "капитал счёта 0")
         # Размер (core.copy_size): стойло — треть капитала, для сигнала это весь
         # депозит; у него изолированная — его доля капитала в этой позиции от
-        # стойла, плечо — его (не выше 10×); кросс — его капитал — половина
+        # стойла, но не больше половины, плечо — его (не выше 5×); кросс — его капитал — половина
         # стойла (кросс на OKX, плечо 10); его маржа, плечо, режим и капитал — с
         # Hyperliquid сейчас, не ответил — из опроса по кругу; он уже вышел (или
-        # закрыл 90 %) — не входим; его данных нет — 5 % стойла × 10×; не больше
+        # закрыл 90 %) — не входим; его данных нет — 5 % стойла × 5×; не больше
         # доступной маржи счёта.
         hl = self._hl_pos(str(cp["wallet"]), s["coin"])
         his_hl = int(abs(hl[0]) * NANOS) if hl is not None else 0
@@ -1944,7 +2084,8 @@ class Trader:
         if hl is not None:
             cp["his_now"] = cp["his_prev"] = his_hl
         his_n = (his_hl or int(cp["his0"])) / NANOS * num(cp.get("px"))
-        slot, cap = self.free_slot(), self.equity / MAX_OPEN
+        slot, cap = (int(his["slot"]), num(his.get("slot_cap")) or self.equity / MAX_OPEN) if his is not None \
+            else (self.free_slot(), self.equity / MAX_OPEN)
         if hl is not None and hl[1] > 0 and hl[2] > 0 and hl[3] > 0:   # с Hyperliquid — всё сразу
             cross = hl[4]
             margin, lev = core.copy_size(cap, his_n, hl[1], hl[3], hl[2], cross=cross)
@@ -1952,8 +2093,14 @@ class Trader:
             cross = cp.get("cross") is True
             margin, lev = core.copy_size(cap, his_n, num(cp.get("lev")), num(cp.get("acct")) / NANOS, cross=cross)
         if margin <= 0:
-            margin, lev, cross = cap * MARGIN_FRAC, LEVERAGE, False
+            margin, lev, cross = cap * MARGIN_FRAC, core.ISO_MAX_LEV, False
         td = "cross" if cross else "isolated"   # как у трейдера: кросс — его капитал — половина стойла
+        if his is not None:
+            # Его стойло: все его позиции вместе — не больше самого стойла.
+            room = cap - self.slot_used(slot)
+            if room <= 0:
+                return self._skip("slot_full", f"стойло {slot + 1} трейдера {s['wallet'][:10]}… занято его позициями целиком")
+            margin = min(margin, room)
         margin = min(margin, avail)
         frac = margin / self.equity
         notional = margin * lev
@@ -2116,7 +2263,7 @@ class Trader:
         ордером (метка clOrdId «wtin…» за последние 7 дней) — свои,
         принять. Нет такой метки — чужие (владельца): не трогать. Каждую
         бумагу — не чаще раза в час."""
-        if len(self.st["opens"]) >= MAX_OPEN:
+        if len(self.st["opens"]) >= OPENS_KEEP:
             return   # больше своих быть не может: остальные — владельца
         e = self.st.get("entering")
         waiting = str(e.get("inst")) if isinstance(e, dict) else ""
@@ -2216,8 +2363,9 @@ class Accounts:
     def __init__(self, data_dir: str, signals: Signals, vault: bytes | None, simulated: bool = False,
                  clock: Callable[[], int] = now_ms, log: Callable[[str], None] | None = None,
                  hl: Callable[[dict[str, Any]], Any] = hl_info, transport: Transport | None = None,
-                 shared: Shared | None = None, workers: int = 1) -> None:
+                 shared: Shared | None = None, workers: int = 1, kept: Kept | None = None) -> None:
         self.dir, self.sig, self.vault, self.simulated = data_dir, signals, vault, simulated
+        self.kept = kept   # сохранённые трейдеры — общие со своим счётом
         self.clock, self.transport, self.shared = clock, transport, shared
         self.hl = shared.hl if shared is not None else hl   # позиции трейдеров — одни на все счета
         self.pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="friend") if workers > 1 else None
@@ -2349,6 +2497,7 @@ class Accounts:
         # Строки журнала службы — с номером счёта: иначе входы и сбои 500 друзей
         # и свои смешались бы без подписи.
         tr = Trader(okx, self.sig, self.home(acc), self.clock, functools.partial(self._log_acc, acc), self.hl)
+        tr.kept = self.kept
         try:
             base = okx.detect(str(tr.st.get("base") or ""))
             cfg = okx.config()
@@ -2656,9 +2805,12 @@ def main(argv: list[str] | None = None) -> int:
                 os.chmod(e.path, 0o600)
     shared = Shared()   # Hyperliquid и публичный OKX — один запрос на все счета
     sig = Signals(a.db)   # один на все счета: отбор на сутки — общий
+    kept = Kept(a.dir)    # сохранённые трейдеры — одни на все счета
     friends = Accounts(a.dir, sig, vault_key(os.environ), os.environ.get("OKX_SIMULATED") == "1",
-                       shared=shared, workers=ACCOUNT_WORKERS)
+                       shared=shared, workers=ACCOUNT_WORKERS, kept=kept)
     tr = owner_trader(a.dir, sig, shared, friends)
+    if tr is not None:
+        tr.kept = kept
     if tr is None and not friends.registry():
         time.sleep(300)  # служба перезапустится и попробует снова
         return 1
@@ -2687,6 +2839,8 @@ def main(argv: list[str] | None = None) -> int:
             if tr is None and now - owner_at >= ACCOUNT_NET_RETRY_SEC:
                 owner_at = now
                 tr = owner_trader(a.dir, sig, shared, friends)
+                if tr is not None:
+                    tr.kept = kept
             tidy = jan.due(now)
             if tidy:
                 try:
