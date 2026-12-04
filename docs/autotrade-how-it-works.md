@@ -3092,3 +3092,26 @@ Hyperliquid, ни OKX, ни саму службу:
 `test_waits_ten_minutes_for_any_trader`, `test_trader_results_and_pick`
 (98 %, ROI), `test_copy_size_math` (изолированная), `KeptTest`,
 `test_his_positions_together_not_more_than_his_slot` (бэктест).
+
+## 112. Пятая жёсткая ревизия (04.12.2026)
+
+- **Найдено и исправлено:** удалили счёт друга — его каталог стирался вместе
+  со сделками (`trades.jsonl`), и трейдер, сохранённый по сделкам этого
+  друга, молча пропадал из «навсегда». Теперь перед удалением сделки счёта
+  переносятся в `kept_history/<счёт>-<мс>.jsonl` (и при удалении во вкладке —
+  API `account_remove`, и при автоочистке — `Accounts.purge`): `kept_rows`
+  считает их как ещё один счёт (`trade_files`), подпись `Kept` их видит.
+  Пустой файл не переносится; Janitor этот каталог не трогает. Убрать такого
+  трейдера по-прежнему может только владелец.
+- **Устаревшие тексты:** описание опроса (`scan`: два кошелька в минуту, круг
+  — N × 30 с), комментарий к винрейту в core (98 %: до 50 закрытий — ни
+  одного убытка), правила в `check-autotrade-server.md` (98 %, ROI, 0,8 %,
+  10 минут, изолированная — до половины стойла × 5, одно стойло на трейдера,
+  сохранённые) и коды пропусков (`own_open`, `slot_full`, `own_same`).
+- Перечитаны заново: вход в стойло трейдера (`try_enter`, `slot_used`,
+  `slot_room`), `refresh_leaders`, `Kept`/`kept_rows`, отбор с ROI, размер
+  копии — ошибок не найдено.
+
+Тесты — `test_kept_survives_friend_removal`, `test_purge_removed_accounts`
+(сделки удалённого — в историю), в Wallet-Tracker —
+`test_friend_remove_only_stopped_and_empty`.

@@ -2769,6 +2769,10 @@ class AccountsTest(Base):
                     f.write(b"secret")
         with open(os.path.join(root, held, "live", "state.json"), "w", encoding="utf-8") as f:
             json.dump({"opens": [{"inst": "BTC-USDT-SWAP"}]}, f)
+        deal = json.dumps({"wallet": "0x" + "a" * 40, "pnl": 1.0, "opened": 5}) + "\n"
+        with open(os.path.join(root, gone, "live", "trades.jsonl"), "w", encoding="utf-8") as f:
+            f.write(deal)
+        open(os.path.join(root, fresh, "live", "trades.jsonl"), "w").close()   # пустой
         acc = self.accounts()
         later = lv.time.time() + 10   # свежий каталог (только что создан) — моложе часа
         for a in (listed, gone, held):
@@ -2787,6 +2791,11 @@ class AccountsTest(Base):
             acc.purge(later)
         self.assertEqual(sorted(os.listdir(root)), sorted([listed, fresh, held]))
         self.assertIn(os.path.join(root, gone, "key.vault"), shredded, "ключ удалённого — затёрт, потом стёрт")
+        hist = os.path.join(self.dir, lv.KEPT_HISTORY)
+        self.assertEqual(os.listdir(hist), [f"{gone}-{int(later * 1000)}.jsonl"], "его сделки — в историю (сохранённые трейдеры)")
+        with open(os.path.join(hist, os.listdir(hist)[0]), encoding="utf-8") as f:
+            self.assertEqual(f.read(), deal)
+        self.assertEqual(oct(os.stat(hist).st_mode & 0o777), "0o700")
         self.assertTrue(any(f"счёт {held}: нет в списке, но у бота на нём позиции" in x for x in self.logs))
         self.assertFalse(os.path.exists(os.path.join(root, listed, "key.inbox.tmp")), "обрывок входящего ключа — стёрт")
         self.assertTrue(os.path.exists(os.path.join(root, listed, "key.vault")), "ключ счёта из списка — на месте")
@@ -3173,6 +3182,28 @@ class KeptTest(Base):
         for i in range(3):
             self.trade(self.dir, self.W, 5.0, 500 + i)
         self.assertEqual(list(lv.kept_rows(self.dir)), [self.W], "после удаления — снова 4 новых в плюс (103 и 500–502)")
+
+    def test_kept_survives_friend_removal(self) -> None:
+        """Сохранён по сделкам друга, друга удалили — трейдер остаётся (его
+        сделки — в kept_history, их тоже считаем); пустой файл — не переносим."""
+        friend = os.path.join(self.dir, "accounts", "0a1b2c3d")
+        for i in range(4):
+            self.trade(friend, self.W, 2.0, 100 + i)
+        empty = os.path.join(self.dir, "accounts", "1b2c3d4e")
+        os.makedirs(os.path.join(empty, "live"))
+        open(os.path.join(empty, "live", "trades.jsonl"), "w").close()   # пустой
+        kept = lv.Kept(self.dir, clock=lambda: 1000.0)
+        before = kept._signature()
+        lv.archive_trades(self.dir, friend, "0a1b2c3d", 7.0)
+        lv.archive_trades(self.dir, empty, "1b2c3d4e", 7.0)
+        lv.archive_trades(self.dir, os.path.join(self.dir, "nope"), "2c3d4e5f", 7.0)
+        shutil.rmtree(os.path.join(self.dir, "accounts"))
+        self.assertEqual(os.listdir(os.path.join(self.dir, lv.KEPT_HISTORY)), ["0a1b2c3d-7000.jsonl"])
+        with open(os.path.join(self.dir, lv.KEPT_HISTORY, "notes.txt"), "w", encoding="utf-8") as f:
+            f.write("".join(json.dumps({"wallet": self.V, "pnl": 1, "opened": i}) + "\n" for i in range(5)))   # не .jsonl — не сделки
+        got = lv.kept_rows(self.dir)
+        self.assertEqual(got, {self.W: {"wallet": self.W, "trades": 4, "wins": 4, "pnl": 8.0, "accounts": 1, "since": 100}})
+        self.assertNotEqual(kept._signature(), before, "история — в подписи: пересчёт")
 
     def test_kept_trader_bypasses_filters_and_kept_json(self) -> None:
         """Сохранённый — в трейдерах счёта, хоть фильтры его и не отобрали

@@ -671,11 +671,37 @@ class Signals:
 KEPT_MIN_WINS = 4          # больше 3 сделок в плюс с трейдером — на одном счёте (свой или друга)
 KEPT_SEC = 60              # список — пересчёт не чаще раза в минуту (и только когда сделки изменились)
 WALLET = re.compile(r"0x[0-9a-fA-F]{40}")
+# Сделки удалённого счёта друга — сюда (<счёт>-<мс>.jsonl), а не в корзину:
+# сохранённый по ним трейдер остаётся навсегда (убрать — только владелец).
+KEPT_HISTORY = "kept_history"
+
+
+def archive_trades(data_dir: str, home: str, acc: str, now: float) -> None:
+    """Перед удалением каталога счёта: его сделки — в KEPT_HISTORY."""
+    src = os.path.join(home, "live", "trades.jsonl")
+    with contextlib.suppress(OSError):
+        if os.path.getsize(src) > 0:
+            dst = os.path.join(data_dir, KEPT_HISTORY)
+            os.makedirs(dst, mode=0o700, exist_ok=True)
+            os.replace(src, os.path.join(dst, f"{acc}-{int(now * 1000)}.jsonl"))
+
+
+def trade_files(data_dir: str) -> list[str]:
+    """Файлы сделок всех счетов: свой, друзей и удалённых друзей."""
+    paths = [os.path.join(data_dir, "live", "trades.jsonl")]
+    with contextlib.suppress(OSError):
+        paths += sorted(os.path.join(e.path, "live", "trades.jsonl") for e in os.scandir(os.path.join(data_dir, "accounts"))
+                        if e.is_dir(follow_symlinks=False) and ACCOUNT_ID.fullmatch(e.name))
+    with contextlib.suppress(OSError):
+        paths += sorted(e.path for e in os.scandir(os.path.join(data_dir, KEPT_HISTORY))
+                        if e.is_file(follow_symlinks=False) and e.name.endswith(".jsonl"))
+    return paths
 
 
 def kept_rows(data_dir: str) -> dict[str, dict[str, Any]]:
     """Сохранённые трейдеры по сделкам всех счетов (свой — live/trades.jsonl,
-    друзей — accounts/<id>/live/trades.jsonl): {кошелёк: {trades, wins,
+    друзей — accounts/<id>/live/trades.jsonl, удалённых друзей —
+    kept_history/*.jsonl): {кошелёк: {trades, wins,
     pnl $, accounts, since мс}} — у кого на каком-то счёте не меньше
     KEPT_MIN_WINS сделок в плюс. Владелец удалил трейдера
     (kept_removed.json: {кошелёк: когда мс}, пишет API) — считаются только
@@ -685,10 +711,7 @@ def kept_rows(data_dir: str) -> dict[str, dict[str, Any]]:
         with open(os.path.join(data_dir, "kept_removed.json"), encoding="utf-8") as f:
             got = json.load(f)
         removed = {str(w): num(t) for w, t in got.items()} if isinstance(got, dict) else {}
-    paths = [os.path.join(data_dir, "live", "trades.jsonl")]
-    with contextlib.suppress(OSError):
-        paths += [os.path.join(e.path, "live", "trades.jsonl") for e in os.scandir(os.path.join(data_dir, "accounts"))
-                  if e.is_dir(follow_symlinks=False) and ACCOUNT_ID.fullmatch(e.name)]
+    paths = trade_files(data_dir)
     total: dict[str, dict[str, Any]] = {}
     best: dict[str, int] = {}
     for path in paths:
@@ -736,11 +759,7 @@ class Kept:
             except OSError:
                 return None
             return (p, st.st_mtime_ns, st.st_size)
-        paths = [os.path.join(self.dir, "live", "trades.jsonl"), os.path.join(self.dir, "kept_removed.json")]
-        with contextlib.suppress(OSError):
-            paths += sorted(os.path.join(e.path, "live", "trades.jsonl") for e in os.scandir(os.path.join(self.dir, "accounts"))
-                            if e.is_dir(follow_symlinks=False))
-        return tuple(stamp(p) for p in paths)
+        return tuple(stamp(p) for p in [os.path.join(self.dir, "kept_removed.json"), *trade_files(self.dir)])
 
     def get(self) -> dict[str, dict[str, Any]]:
         """Сохранённые трейдеры сейчас (только для чтения)."""
@@ -1739,9 +1758,9 @@ class Trader:
 
     def scan(self) -> list[dict[str, Any]]:
         """Отобранные трейдеры — прямо с Hyperliquid по кругу: один кошелёк
-        раз в SCAN_SEC, по порядку (круг — столько минут, сколько трейдеров, без
-        ускорения; правило владельца 29.11.2026); по часам: в минуту m —
-        отобранный номер m mod N (перезапуск не сдвигает круг). Это единственный источник
+        раз в SCAN_SEC (два в минуту — правило владельца 03.12.2026), по
+        порядку (круг — N × SCAN_SEC секунд, без ускорения); по часам: в
+        полуминуту m — отобранный номер m mod N (перезапуск не сдвигает круг). Это единственный источник
         входов: база бота — только для отбора и бэктеста. Кошелёк — основная
         площадка и HIP-3 (SCAN_DEXES: акции, золото… — xyz:…). Позиция, которой
         с его прошлого опроса не было (или она развернулась), — сигнал: точка
@@ -2625,7 +2644,8 @@ class Accounts:
         менялся (ключи — затереть); каталоги счетов из списка — обрывки
         записи (*.tmp, в т. ч. входящего ключа). Список не прочитать — ничего
         не стираем (порча файла не должна стереть всех друзей); у
-        «удалённого» счёта есть позиции бота — не стираем, а пишем в журнал."""
+        «удалённого» счёта есть позиции бота — не стираем, а пишем в журнал;
+        его сделки — в KEPT_HISTORY (сохранённые трейдеры — навсегда)."""
         try:
             with open(os.path.join(self.dir, "accounts.json"), encoding="utf-8") as f:
                 got = json.load(f)
@@ -2657,6 +2677,7 @@ class Accounts:
             if isinstance(st, dict) and (st.get("opens") or st.get("entering")):
                 self._log(f"[AUTO-LIVE] счёт {acc}: нет в списке, но у бота на нём позиции — каталог не стёрт")
                 continue
+            archive_trades(self.dir, e.path, acc, now)   # сохранённые по его сделкам трейдеры — остаются
             for k in KEY_FILES:
                 shred(os.path.join(e.path, k))
             shutil.rmtree(e.path, ignore_errors=True)
