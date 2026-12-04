@@ -169,6 +169,82 @@ class Funding:
         return rows[i:j]
 
 
+class Volumes:
+    """Оборот монеты на OKX за сутки UTC в $ — дневные свечи
+    (/market/history-candles, 1Dutc; volCcyQuote — в USDT), только
+    закрытые сутки; кеш на диске, без сети — только кеш. Неликвидная
+    крипта (core.MIN_VOLUME_USD) — не входим, как бот: бот смотрит оборот за
+    последние 24 часа, бэктест — за прошлые сутки UTC. Кеш дописывается
+    только целым проходом."""
+
+    def __init__(self, cache: str, fetch: Fetch, limiter: Limiter, offline: bool, since: int) -> None:
+        self.cache, self.fetch, self.limiter, self.offline, self.since = cache, fetch, limiter, offline, since
+        self.days: dict[str, dict[int, float]] = {}
+        os.makedirs(cache, exist_ok=True)
+        self.requests = 0
+        self.errors = 0
+
+    def _file(self, inst: str) -> str:
+        return os.path.join(self.cache, f"replay_volume_{core.safe_name(inst)}.json")
+
+    def of(self, inst: str) -> dict[int, float]:
+        """Обороты бумаги {начало суток UTC, мс: $}."""
+        if inst in self.days:
+            return self.days[inst]
+        have: dict[int, float] = {}
+        try:
+            with open(self._file(inst), encoding="utf-8") as f:
+                raw = json.load(f)
+            for r in raw if isinstance(raw, list) else []:
+                if isinstance(r, list) and len(r) == 2 and all(isinstance(x, (int, float)) and not isinstance(x, bool)
+                                                              and math.isfinite(x) for x in r):
+                    have[int(r[0])] = float(r[1])
+        except (OSError, ValueError):
+            pass
+        if not self.offline:
+            newest, after, whole = max(have, default=0), 0, False
+            for _ in range(10):   # по 100 суток: 30 дней — один запрос
+                self.limiter.wait()
+                self.requests += 1
+                try:
+                    rows = self.fetch({"okx": "/api/v5/market/history-candles",
+                                       "params": {"instId": inst, "bar": "1Dutc", "limit": 100,
+                                                  **({"after": after} if after else {})}})
+                except Exception:  # noqa: BLE001 — сеть: без новых оборотов, кеш — как был
+                    rows = None
+                if not isinstance(rows, list):
+                    self.errors += 1
+                    break
+                got = [x for x in (volume_row(r) for r in rows) if x is not None]
+                have.update(got)
+                if len(rows) < 100 or not got or min(t for t, _ in got) <= max(newest, self.since - core.DAY_MS):
+                    whole = True
+                    break
+                after = min(t for t, _ in got)
+            if whole:
+                with open(self._file(inst) + ".tmp", "w", encoding="utf-8") as f:
+                    json.dump(sorted([t, x] for t, x in have.items()), f)
+                os.replace(self._file(inst) + ".tmp", self._file(inst))
+        self.days[inst] = have
+        return have
+
+    def day_before(self, inst: str, ts: int) -> float:
+        """Оборот прошлых суток UTC до момента ts ($); нет данных — 0."""
+        return self.of(inst).get(ts // core.DAY_MS * core.DAY_MS - core.DAY_MS, 0.0)
+
+
+def volume_row(r: object) -> tuple[int, float] | None:
+    """Дневная свеча OKX [ts, o, h, l, c, vol, volCcy, volCcyQuote, confirm]:
+    (начало суток, оборот $); незакрытая, мусор, отрицательное — None."""
+    if not isinstance(r, list) or len(r) < 9 or r[8] != "1":
+        return None
+    try:
+        t, x = int(r[0]), float(r[7])
+    except (TypeError, ValueError):
+        return None
+    return (t, x) if t > 0 and math.isfinite(x) and x >= 0 else None
+
+
 def funding_row(r: object) -> tuple[int, float] | None:
     """Ставка из ответа OKX: (fundingTime, realizedRate или fundingRate); мусор
     и абсурд (больше 10 % за раз) — None."""
@@ -226,9 +302,11 @@ class Replay:
     комиссии OKX и фандинг."""
 
     def __init__(self, a: argparse.Namespace, progress: Callable[[dict[str, Any]], None],
-                 funding: Funding | None = None, instr: dict[str, dict[str, Any]] | None = None) -> None:
+                 funding: Funding | None = None, instr: dict[str, dict[str, Any]] | None = None,
+                 volumes: Volumes | None = None) -> None:
         self.a, self.progress = a, progress
         self.funding = funding                       # ставки фандинга OKX
+        self.volumes = volumes                       # обороты OKX по суткам (неликвидная крипта — не входим)
         self.instr = instr or {}                     # бессрочные OKX (USDT-SWAP) — у каких есть фандинг
         self.sig = lv.Signals(a.db, keep=True)   # одно соединение с базой на проход
         self.equity = float(a.deposit)           # капитал по закрытым сделкам
@@ -312,6 +390,15 @@ class Replay:
         wallet, coin = key
         if wallet not in self.leaders:
             return
+        if self.volumes is not None and core.is_crypto(coin):
+            # Неликвидная крипта — как бот, не входим: оборот OKX за прошлые
+            # сутки меньше core.MIN_VOLUME_USD; монеты нет в каталоге OKX — у
+            # неё нет оборота на OKX (и не спрашиваем).
+            swap = f"{core.okx_candidate(coin)[0]}-USDT-SWAP"
+            vol = self.volumes.day_before(swap, ts) if not self.instr or swap in self.instr else 0.0
+            if vol < core.MIN_VOLUME_USD:
+                self.skips["illiquid"] += 1
+                return
         slot = self.slots.get(wallet)
         cap = self.equity / lv.MAX_OPEN if slot is None else slot["cap"]
         cross = self.a.margin == "cross"
@@ -416,7 +503,8 @@ class Replay:
             self.equity += pnl
 
     def requests(self) -> int:
-        return self.funding.requests if self.funding is not None else 0
+        return (self.funding.requests if self.funding is not None else 0) \
+            + (self.volumes.requests if self.volumes is not None else 0)
 
 
 # ── итоги ────────────────────────────────────────────────────────────────────
@@ -496,9 +584,10 @@ def summary(a: argparse.Namespace, rp: Replay, since: int, now: int) -> dict[str
                    "fee_taker_pct": a.fee_taker},
         # Фандинг за все сделки, $: плюс — заплатили (уже в итогах).
         "funding": round(sum(t.funding for t in trades), 2),
-        # Сигналы — его новые позиции; запросы к OKX и сбои — только ставки фандинга.
+        # Сигналы — его новые позиции; запросы к OKX и сбои — ставки фандинга и обороты.
         "data": {"signals": sum(rp.skips.values()), "requests": rp.requests(),
-                 "errors": rp.funding.errors if rp.funding is not None else 0},
+                 "errors": (rp.funding.errors if rp.funding is not None else 0)
+                 + (rp.volumes.errors if rp.volumes is not None else 0)},
         "full": st_all, "first": stats(first), "last": st_last,
         # Итог первой и второй половины периода: плюс в обеих — не случайность
         # одного удачного отрезка (комиссии — full.fees, итог до них — net + fees).
@@ -564,8 +653,9 @@ def run(a: argparse.Namespace, fetch: Fetch | None = None, now_ms: int | None = 
     fee = account_fee(a.live_dir) if a.live_dir else None
     src = "задано" if a.fee_taker is not None else "как у счёта OKX" if fee else "оценка"
     a.fee_taker = a.fee_taker if a.fee_taker is not None else fee[0] if fee else 0.05
-    rp = Replay(a, progress, funding=Funding(a.cache, f, Limiter(a.pause), a.offline, since),
-                instr=instruments(f, a.offline, a.cache))
+    limiter = Limiter(a.pause)
+    rp = Replay(a, progress, funding=Funding(a.cache, f, limiter, a.offline, since),
+                instr=instruments(f, a.offline, a.cache), volumes=Volumes(a.cache, f, limiter, a.offline, since))
     rp.run(since, now)
     s = summary(a, rp, since, now)
 
@@ -588,7 +678,8 @@ def run(a: argparse.Namespace, fetch: Fetch | None = None, now_ms: int | None = 
         f"{core.copy_add_max(a.margin == 'cross') * 100:g} % стойла) и "
         f"частичные закрытия — по его ценам, закрыл {core.COPY_CLOSE_PCT} % — закрываем всё по его цене; "
         f"выходим только с ним",
-        f"Бумаги — все бессрочные Hyperliquid из опроса бота (основная площадка и xyz); каждая сделка — тейкер, "
+        f"Бумаги — все бессрочные Hyperliquid из опроса бота (основная площадка и xyz; крипта — только с оборотом "
+        f"OKX за прошлые сутки от {core.MIN_VOLUME_USD / 1e6:g} млн $); каждая сделка — тейкер, "
         f"комиссия OKX {a.fee_taker} % ({src}); фандинг OKX — {s['funding']:+.2f} $",
         "Весь период: " + line(s["full"]) + f"; комиссии {s['full']['fees']:.2f} $ "
         f"(до них {s['full']['net'] + s['full']['fees']:+.2f} $); половины периода: "
@@ -596,7 +687,7 @@ def run(a: argparse.Namespace, fetch: Fetch | None = None, now_ms: int | None = 
         "Первые 3/4: " + line(s["first"]),
         "Последняя 1/4: " + line(s["last"]),
         "Сигналы: " + ", ".join(f"{k} — {v}" for k, v in s["skips"].items()),
-        f"Запросов к OKX (ставки фандинга): {rp.requests()}" + (f", сбоев: {s['data']['errors']}" if s["data"]["errors"] else ""),
+        f"Запросов к OKX (ставки фандинга и обороты): {rp.requests()}" + (f", сбоев: {s['data']['errors']}" if s["data"]["errors"] else ""),
         "",
         "Сделки:",
         *(f"  {fmt(t.entry_t)} {t.coin} {'лонг' if t.side > 0 else 'шорт'} {t.entry_px:.6g} → {t.exit_px:.6g} "

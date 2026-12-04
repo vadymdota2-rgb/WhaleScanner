@@ -34,16 +34,24 @@ INSTR = [{"instId": f"{c}-USDT-SWAP", "state": "live"} for c in ("BTC", "ETH", "
 class FakeMarket:
     """OKX: каталог USDT-SWAP и ставки фандинга [(время, ставка)]."""
 
-    def __init__(self, funding=()) -> None:
+    def __init__(self, funding=(), volume=None) -> None:
         self.funding = list(funding)
+        self.volume = volume or {}   # бумага → {начало суток: оборот $}; нет — 1 млрд $ каждые сутки
         self.calls: list[dict] = []
 
     def __call__(self, body: dict):
         self.calls.append(body)
         if body["okx"] == "/api/v5/public/instruments":
             return INSTR
+        if body["okx"] == "/api/v5/market/history-candles":
+            p = body["params"]
+            first = (int(p.get("after") or NOW) - 1) // DAY * DAY
+            days = [first - i * DAY for i in range(int(p["limit"]))]
+            vol = self.volume.get(p["instId"])
+            return [[str(d), "1", "1", "1", "1", "1", "1", str(vol.get(d, 0.0) if vol is not None else 1e9), "1"]
+                    for d in days if d > NOW - 400 * DAY]
         if body["okx"] != "/api/v5/public/funding-rate-history":
-            raise AssertionError(body)   # свечи и прочее бэктесту не нужны
+            raise AssertionError(body)   # минутные свечи и прочее бэктесту не нужны
         p = body["params"]
         after = int(p.get("after") or NOW)
         rows = sorted(((t, x) for t, x in self.funding if t < after), reverse=True)[:int(p["limit"])]
@@ -94,11 +102,11 @@ class ReplayBase(unittest.TestCase):
             setattr(a, k, v)
         return a
 
-    def go(self, rows: list[tuple], funding=(), **kw) -> dict:
+    def go(self, rows: list[tuple], funding=(), volume=None, **kw) -> dict:
         if os.path.exists(self.db):
             os.remove(self.db)
         make_db(self.db, rows)
-        self.market = FakeMarket(funding)
+        self.market = FakeMarket(funding, volume)
         return rp.run(self.args(**kw), fetch=self.market, now_ms=NOW)
 
     def his(self, wallet: str, coin: str, ts: int, start: float, sz: float, side: str, px: float,
@@ -152,14 +160,37 @@ class InfraTest(ReplayBase):
         self.assertEqual(r["trades"][0].pnl, first[0].pnl)
 
     def test_coin_not_on_okx_still_copied(self) -> None:
-        """Всегда зашли: бумаги нет на OKX — копия всё равно наша (без
-        фандинга: ставок OKX нет, и их не спрашиваем)."""
-        r = self.go([*self.picked(), self.his("0xt", "NOPE", T, 0, 50_000.0, "B", 1.0),
-                     self.his("0xt", "NOPE", T + 60 * MIN, 50_000.0, 50_000.0, "A", 1.1)])
+        """Всегда зашли: бумаги HIP-3 нет на OKX — копия всё равно наша (без
+        фандинга: ставок OKX нет, и их не спрашиваем; оборот — только у
+        крипты). Крипты нет на OKX — у неё нет оборота: не входим
+        («illiquid»), и оборот не спрашиваем."""
+        r = self.go([*self.picked(), self.his("0xt", "xyz:NOPE", T, 0, 50_000.0, "B", 1.0),
+                     self.his("0xt", "xyz:NOPE", T + 60 * MIN, 50_000.0, 50_000.0, "A", 1.1),
+                     self.his("0xt", "NOPE", T + 2 * MIN, 0, 50_000.0, "B", 1.0)])
         [tr] = r["trades"]
-        self.assertEqual((tr.coin, tr.why, tr.funding), ("NOPE", "трейдер вышел", 0.0))
+        self.assertEqual((tr.coin, tr.why, tr.funding), ("xyz:NOPE", "трейдер вышел", 0.0))
         self.assertAlmostEqual(tr.pnl, 5_000 - 50_000 * TAKER - 55_000 * TAKER)
+        self.assertEqual(r["skips"], {"entered": 1, "illiquid": 1})
         self.assertEqual([c for c in self.market.calls if c["okx"] != "/api/v5/public/instruments"], [])
+
+    def test_illiquid_crypto_not_copied(self) -> None:
+        """Неликвидная крипта — не входим (правило владельца 04.12.2026):
+        оборот BTC на OKX за прошлые сутки UTC 9 999 999 $ — пропуск; в
+        следующие сутки (прошлые — 10 млн $) — входим. Свеча — одна на 100
+        суток запросом; кеш — на диске, второй проход без сети берёт его."""
+        day = T // DAY * DAY
+        vol = {"BTC-USDT-SWAP": {day - DAY: 9_999_999.0, day: 10_000_000.0}}
+        rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 0.5, "B", 100_000.0),
+                self.his("0xt", "BTC", T + 30 * MIN, 0.5, 0.5, "A", 100_000.0),
+                self.his("0xt", "BTC", day + DAY + MIN, 0, 0.5, "B", 100_000.0),
+                self.his("0xt", "BTC", day + DAY + 2 * MIN, 0.5, 0.5, "A", 100_000.0)]
+        r = self.go(rows, volume=vol)
+        self.assertEqual([t.entry_t for t in r["trades"]], [day + DAY + MIN])
+        self.assertEqual(r["skips"]["illiquid"], 1)
+        asked = [c for c in self.market.calls if c["okx"] == "/api/v5/market/history-candles"]
+        self.assertEqual([c["params"]["bar"] for c in asked], ["1Dutc"])
+        r = self.go(rows, volume={}, offline=True)
+        self.assertEqual([t.entry_t for t in r["trades"]], [day + DAY + MIN], "без сети — из кеша")
 
     def test_summary_for_tab_and_report(self) -> None:
         """Итог для вкладки; отчёт — правила текстом; ход — «готово»."""
@@ -175,15 +206,16 @@ class InfraTest(ReplayBase):
                                                "wallet"})
         self.assertEqual([w["key"] for w in s["by_wallet"]], ["0xt"])
         self.assertEqual(s["skips"], {"entered": 1})
-        self.assertEqual(s["data"], {"signals": 1, "requests": 1, "errors": 0}, "один запрос — ставки фандинга BTC")
+        self.assertEqual(s["data"], {"signals": 1, "requests": 2, "errors": 0}, "два запроса — ставки фандинга и обороты BTC")
         self.assertEqual((s["full"]["fees"], s["full"]["net"]), (50.25, 449.75), "комиссии входа и выхода тейкера")
         for text in ("Бэктест: сделки отобранных трейдеров, наложенные на бота", "трейдеры — как у бота сегодня, 1 (",
                      "каждая его новая позиция — наша, всегда, по его цене в момент его сделки, у каждого трейдера — своё "
                      "стойло (треть капитала), все его позиции — в нём; маржа — кросс: его капитал — половина стойла (вторая — запас) "
                      "(плечо не выше 10×); доливы (пока маржа меньше 50 % стойла)",
                      "закрыл 90 % — закрываем всё по его цене; выходим только с ним",
-                     "Бумаги — все бессрочные Hyperliquid из опроса бота (основная площадка и xyz); каждая сделка — тейкер, "
-                     "комиссия OKX 0.05 % (оценка)", "Запросов к OKX (ставки фандинга): 1"):
+                     "Бумаги — все бессрочные Hyperliquid из опроса бота (основная площадка и xyz; крипта — только с "
+                     "оборотом OKX за прошлые сутки от 10 млн $); каждая сделка — тейкер, комиссия OKX 0.05 % (оценка)",
+                     "Запросов к OKX (ставки фандинга и обороты): 2"):
             self.assertIn(text, r["text"])
         with open(os.path.join(self.out, "progress.json"), encoding="utf-8") as f:
             self.assertEqual(json.load(f)["stage"], "готово")
@@ -482,6 +514,34 @@ class CostsTest(ReplayBase):
                     {"fundingTime": "1"}, {"fundingTime": "1", "fundingRate": "nan"}):
             self.assertIsNone(rp.funding_row(bad), bad)
         self.assertEqual(rp.funding_row({"fundingTime": "5", "fundingRate": "0.001", "realizedRate": ""}), (5, 0.001))
+
+    def test_volumes_daily_candles_and_cache(self) -> None:
+        """Обороты OKX по суткам UTC: дневные свечи (1Dutc), только закрытые
+        сутки; сбой посреди прохода — не в кеш (и сбой в счёт); без сети —
+        из кеша; мусор в свече — мимо."""
+        lim = rp.Limiter(0)
+        day = T // DAY * DAY
+        good = FakeMarket(volume={"BTC-USDT-SWAP": {day - DAY: 5e6, day: 2e7}})
+        calls = {"n": 0}
+
+        def flaky(body):
+            calls["n"] += 1
+            return None if calls["n"] == 2 else good(body)
+        v = rp.Volumes(self.cache, flaky, lim, False, T - 300 * DAY)
+        v.of("BTC-USDT-SWAP")
+        self.assertEqual((v.errors, os.path.exists(v._file("BTC-USDT-SWAP"))), (1, False))
+        v = rp.Volumes(self.cache, good, lim, False, T - 30 * DAY)
+        self.assertEqual((v.day_before("BTC-USDT-SWAP", T), v.day_before("BTC-USDT-SWAP", day + DAY + MIN)), (5e6, 2e7))
+        self.assertEqual(v.day_before("BTC-USDT-SWAP", day - DAY), 0.0, "оборот прошлых суток 0")
+        self.assertEqual(v.requests, 1)
+        cached = rp.Volumes(self.cache, good, lim, True, 0)
+        self.assertEqual(cached.day_before("BTC-USDT-SWAP", T), 5e6, "из кеша")
+        self.assertEqual(rp.Volumes(self.cache, good, lim, True, 0).day_before("ETH-USDT-SWAP", T), 0.0, "кеша нет — нет оборота")
+        for bad in (["1", "1", "1", "1", "1", "1", "1", "5", "0"], ["x", "1", "1", "1", "1", "1", "1", "5", "1"],
+                    ["1", "1", "1", "1", "1", "1", "1", "-5", "1"], ["1", "1", "1", "1", "1", "1", "1", "nan", "1"],
+                    ["1", "1", "1", "1", "1", "1", "1", "5"], {"ts": "1"}, ["0", "1", "1", "1", "1", "1", "1", "5", "1"]):
+            self.assertIsNone(rp.volume_row(bad), bad)
+        self.assertEqual(rp.volume_row(["86400000", "1", "1", "1", "1", "1", "1", "0", "1"]), (86_400_000, 0.0))
 
     def test_catalog_from_cache_without_network(self) -> None:
         """Каталог OKX — из кеша, если сети нет; кеша нет — пустой (без фандинга)."""

@@ -49,6 +49,19 @@ def is_perp(coin: str) -> bool:
     return bool(coin) and not coin.startswith("@") and "/" not in coin
 
 
+# Неликвидные монеты (правило владельца 04.12.2026: «запрет торговать
+# неликвидные монеты на крипте»): крипта — основная площадка Hyperliquid (не
+# HIP-3: акции, золото — xyz:…); новую позицию открываем, только если оборот
+# монеты на OKX ({монета}-USDT-SWAP) за 24 часа — от MIN_VOLUME_USD.
+# Бэктест — оборот прошлых суток UTC по дневным свечам OKX.
+MIN_VOLUME_USD = 10_000_000
+
+
+def is_crypto(coin: str) -> bool:
+    """Крипта: основная площадка Hyperliquid (BTC, kPEPE…), не HIP-3 (xyz:TSLA)."""
+    return ":" not in coin
+
+
 def okx_candidate(coin: str) -> tuple[str, float]:
     """Имя бумаги на OKX по имени на Hyperliquid и масштаб цены (сколько
     единиц OKX в одной единице Hyperliquid): kPEPE — 1000 PEPE."""

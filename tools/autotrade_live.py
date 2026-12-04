@@ -37,6 +37,9 @@
   шорт — не ниже × 0,992); цена хуже — ждём до 10 минут с тех пор, как
   увидели его позицию (COPY_WAIT_MS, 03.12), за всеми отобранными сразу;
   трейдер вышел (или закрыл 90 %), пока ждали, — его сигнал снят;
+- неликвидную крипту не берём (04.12): оборот монеты на OKX за 24 часа
+  меньше core.MIN_VOLUME_USD (10 млн $) — пропуск «illiquid»; акции, золото
+  и прочее HIP-3 (xyz:…) — без этого правила;
 - маржа — как у него (core.copy_size): у него изолированная — и у нас: та
   же доля стойла, какую он вложил в позицию от своего капитала, но не
   больше половины стойла (core.ISO_MAX_SHARE), плечо — его, но не выше 5×
@@ -484,8 +487,15 @@ class Okx:
         return max(0.0, num(r.get("bidPx"))), max(0.0, num(r.get("askPx")))
 
     def ticker(self, inst: str) -> float:
+        return self.quote(inst)[0]
+
+    def quote(self, inst: str) -> tuple[float, float]:
+        """Цена и оборот за 24 часа в $ (volCcy24h — в монетах базы × цена);
+        нет или мусор — 0."""
         d = self.call("GET", "/api/v5/market/ticker", {"instId": inst}, private=False)
-        return max(0.0, num(d[0].get("last"))) if d and isinstance(d[0], dict) else 0.0
+        r = d[0] if d and isinstance(d[0], dict) else {}
+        last = max(0.0, num(r.get("last")))
+        return last, max(0.0, num(r.get("volCcy24h")) * last)
 
     def config(self) -> dict[str, Any]:
         d = self.call("GET", "/api/v5/account/config")
@@ -980,9 +990,9 @@ RUN_MAX_SEC = 86_400               # недописанный пересчёт (
 # Файлы прежних версий модуля — их больше никто не пишет и не читает
 # (decisions.jsonl рос без предела; catalog.json — до 01.12.2026).
 DEAD_FILES = ("decisions.jsonl", "catalog.json")
-# Кеш бэктеста сейчас — только каталог и ставки фандинга OKX; остальное
+# Кеш бэктеста сейчас — только каталог, ставки фандинга и обороты OKX; остальное
 # (свечи прежних версий бэктеста) — мёртвое.
-CACHE_KEEP = re.compile(r"replay_instruments\.json|replay_funding_[A-Za-z0-9_-]+\.json")
+CACHE_KEEP = re.compile(r"replay_instruments\.json|replay_(funding|volume)_[A-Za-z0-9_-]+\.json")
 # Файлы с ключом OKX (открытым или зашифрованным): перед удалением — затереть.
 KEY_FILES = ("key.inbox", "key.inbox.tmp", "key.next", "key.next.tmp", "key.vault", "key.vault.tmp")
 CACHE_MAX_DAYS = 30                # кеш бэктеста (каталог и ставки OKX) — не старше
@@ -2074,11 +2084,23 @@ class Trader:
         if not ins:
             return self._skip("no_inst", f"{inst} нет на OKX")
         cp: dict[str, Any] = s["copy"]
-        last = self.okx.ticker(inst)
+        last, vol = self.okx.quote(inst)
         if last <= 0:
             return self._skip("no_price", "нет цены OKX")
         if abs(last * scale / s["ref_px"] - 1) > MATCH_TOL:
             return self._skip("other_asset", f"{inst} — другой актив (цена {last} против {s['ref_px'] / scale:.6g})")
+        # Неликвидная крипта — не входим (правило владельца 04.12.2026): оборот
+        # монеты на OKX за 24 часа меньше core.MIN_VOLUME_USD. Европейский
+        # контракт (XPERP) — по обороту монеты на основном USDT-SWAP, если он
+        # больше: ликвидность — свойство монеты.
+        if core.is_crypto(s["coin"]):
+            swap = f"{base}-USDT-SWAP"
+            if inst != swap:
+                with contextlib.suppress(OkxError):
+                    vol = max(vol, self.okx.quote(swap)[1])
+            if vol < core.MIN_VOLUME_USD:
+                return self._skip("illiquid", f"{inst}: неликвидная монета — оборот OKX за 24 часа {vol / 1e6:.1f} млн $ "
+                                              f"(нужно от {core.MIN_VOLUME_USD / 1e6:g} млн $)")
         # Не хуже COPY_CHASE от его входа (лонг — не выше, шорт — не ниже);
         # хуже — сигнал ждёт цену до COPY_WAIT_MS.
         ref = s["ref_px"] / scale

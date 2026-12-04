@@ -26,6 +26,10 @@ ENV = {**os.environ, "AUTOTRADE_PROPS": "400", "AUTOTRADE_FUZZ": "400", "AUTOTRA
 EQUIV: set[str] = {"повтор: свеча — по началу"}
 
 MUTS = [
+    ('            if vol < core.MIN_VOLUME_USD:\n                return self._skip("illiquid"', '            if False:\n                return self._skip("illiquid"', "неликвидная крипта — не входим"),
+    ('                    vol = max(vol, self.okx.quote(swap)[1])', '                    pass', "неликвидная: европейский контракт — по обороту монеты на USDT-SWAP"),
+    ('        return last, max(0.0, num(r.get("volCcy24h")) * last)', '        return last, max(0.0, num(r.get("volCcy24h")))', "оборот OKX — в $ (монеты × цена)"),
+    ('replay_(funding|volume)_', 'replay_funding_', "кеш бэктеста: обороты — свои, не стираем"),
     ('        if repeated(self.st.get("events"), text):\n            return', '        if False:\n            return', "журнал: повтор строки — одной"),
     ('    return 0 <= time.time() - at < EVENT_REPEAT_SEC', '    return True', "журнал: повтор — снова через 10 минут"),
     ('    if not repeated(ev, msg):', '    if True:', "ключ не принят снова — строка не множится"),
@@ -304,6 +308,12 @@ MUTS = [
 ]
 
 RP_MUTS = [
+    ('                self.skips["illiquid"] += 1\n                return', '                self.skips["illiquid"] += 1', "повтор: неликвидная крипта — не входим"),
+    ('if not self.instr or swap in self.instr else 0.0', 'if True else 0.0', "повтор: крипты нет на OKX — оборота нет"),
+    ('        return self.of(inst).get(ts // core.DAY_MS * core.DAY_MS - core.DAY_MS, 0.0)', '        return self.of(inst).get(ts // core.DAY_MS * core.DAY_MS, 0.0)', "повтор: оборот — прошлых суток (без будущего)"),
+    ('    if not isinstance(r, list) or len(r) < 9 or r[8] != "1":', '    if not isinstance(r, list) or len(r) < 9:', "повтор: оборот — только закрытые сутки"),
+    ('    return (t, x) if t > 0 and math.isfinite(x) and x >= 0 else None', '    return (t, x) if t > 0 and math.isfinite(x) else None', "повтор: отрицательный оборот — мусор"),
+    ('"bar": "1Dutc"', '"bar": "1D"', "повтор: сутки — UTC"),
     ('    if a.nice > 0:\n        os.nice(a.nice)', '    if False:\n        os.nice(a.nice)', "повтор: низкий приоритет — сам (--nice)"),
     ('        "halves": halves(trades, since, now),', '', 'повтор: итог по половинам — в итоге'),
     ('"fees": round(sum(t.fees for t in trades), 2),', '"fees": round(sum(t.pnl for t in trades), 2),', 'повтор: комиссии — в итогах'),
@@ -312,8 +322,10 @@ RP_MUTS = [
     ('    mid = since + (now - since) // 2', '    mid = since + (now - since) // 3', 'повтор: половины — пополам'),
     ('start - core.LEADER_DAYS * core.DAY_MS, start), start)', '0, start), start)', 'повтор: трейдеры — за 30 дней'),
     ('        pnl = cur["realized"] + cur["coins"] * side * (px - cur["avg"]) - cur["fees"] - cur["funding"]', '        pnl = cur["realized"] + cur["coins"] * side * (px - cur["avg"]) - cur["fees"]', 'повтор: фандинг — в итоге сделки'),
-    ('            if whole:\n', '            if True:\n', 'повтор: ставки — в кеш только целым проходом'),
-    ('if len(rows) < 100 or not got', 'if not got', 'повтор: неполная страница ставок — последняя'),
+    ('            if whole:\n                with open(self._file(inst) + ".tmp", "w", encoding="utf-8") as f:\n                    json.dump(sorted([t, x] for t, x in have.items()), f)\n                os.replace(self._file(inst) + ".tmp", self._file(inst))\n        self.rates[inst]', '            if True:\n                with open(self._file(inst) + ".tmp", "w", encoding="utf-8") as f:\n                    json.dump(sorted([t, x] for t, x in have.items()), f)\n                os.replace(self._file(inst) + ".tmp", self._file(inst))\n        self.rates[inst]', 'повтор: ставки — в кеш только целым проходом'),
+    ('if len(rows) < 100 or not got or min(t for t, _ in got) <= max(newest, self.since):', 'if not got or min(t for t, _ in got) <= max(newest, self.since):', 'повтор: неполная страница ставок — последняя'),
+    ('            if whole:\n                with open(self._file(inst) + ".tmp", "w", encoding="utf-8") as f:\n                    json.dump(sorted([t, x] for t, x in have.items()), f)\n                os.replace(self._file(inst) + ".tmp", self._file(inst))\n        self.days[inst]', '            if True:\n                with open(self._file(inst) + ".tmp", "w", encoding="utf-8") as f:\n                    json.dump(sorted([t, x] for t, x in have.items()), f)\n                os.replace(self._file(inst) + ".tmp", self._file(inst))\n        self.days[inst]', 'повтор: обороты — в кеш только целым проходом'),
+    ('if len(rows) < 100 or not got or min(t for t, _ in got) <= max(newest, self.since - core.DAY_MS):', 'if len(rows) < 100 or not got:', 'повтор: обороты — до начала периода, не дальше'),
     (' and abs(x) < 0.1 else None', ' else None', 'повтор: абсурдная ставка — не ставка'),
     ('        "by_wallet": group(lambda t: t.wallet)[:50],', '        "by_wallet": group(lambda t: "")[:50],', 'повтор: итог по трейдерам'),
     ('        cur["his_max"] = max(cur["his_max"], abs(after))\n', '', 'повтор копии: 90 % от самой большой его позиции'),
@@ -364,6 +376,8 @@ RP_MUTS = [
 ]
 
 CORE_MUTS = [
+    ('MIN_VOLUME_USD = 10_000_000', 'MIN_VOLUME_USD = 1_000_000', "неликвидная — оборот от 10 млн $"),
+    ('    return ":" not in coin', '    return True', "неликвидная — правило только для крипты (не HIP-3)"),
     ("    if not os.path.isfile(path):\n        raise OSError", "    if False:\n        raise OSError", "нет базы — ошибка шага, не выход"),
     ("    return bool(coin) and not coin.startswith(\"@\") and \"/\" not in coin", "    return bool(coin)", "спот — не сигнал"),
     ("    con.execute(\"PRAGMA query_only=1\")\n", "", "база бота — только чтение"),

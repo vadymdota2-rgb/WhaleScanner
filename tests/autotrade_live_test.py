@@ -74,6 +74,7 @@ class FakeOkx:
         self.lever: dict[str, int] = {}    # бумага → плечо (set-leverage) — маржа изолированной позиции
         self.bid: dict[str, float] = {}    # стакан: лучшие цены покупателя и продавца (нет — цена сделки)
         self.ask: dict[str, float] = {}
+        self.vol: dict[str, float] = {}    # оборот за 24 ч, $ (нет — 1 млрд: ликвидная)
         self.rest = False                  # лимиты мейкера висят (не исполняются сразу)
         self.perm = "read_only,trade"      # права ключа (account/config)
         self.uid: str | None = None        # uid счёта OKX (account/config)
@@ -92,7 +93,8 @@ class FakeOkx:
         if p == "/api/v5/market/ticker":
             last = self.last[q["instId"]]
             return ok([{"instId": q["instId"], "last": str(last), "bidPx": str(self.bid.get(q["instId"], last)),
-                        "askPx": str(self.ask.get(q["instId"], last))}])
+                        "askPx": str(self.ask.get(q["instId"], last)),
+                        "volCcy24h": str(self.vol.get(q["instId"], 1e9) / last) if isinstance(last, float) and last else "0"}])
         if p == "/api/v5/account/config":
             return ok([{"posMode": self.pos_mode, "acctLv": "2", "perm": self.perm,
                         **{k: v for k, v in (("uid", self.uid), ("ip", self.ip)) if v is not None}}])
@@ -919,6 +921,38 @@ class EeaTest(Base):
             self.assertFalse(any(c[2].get("instId") == "BTC-USDT-SWAP" for c in self.ex.calls if c[1] == "/api/v5/trade/order"))
             self.assertFalse(os.path.exists(os.path.join(tr.dir, "catalog.json")), "бэктест его не читает — не пишем")
 
+    def test_xperp_liquidity_by_coin_usdt_swap(self) -> None:
+        """Неликвидная монета — по обороту монеты: у европейского контракта
+        оборот мал (1 000 $), а у BTC-USDT-SWAP — 1 млрд $ — входим; у обоих
+        мало — пропуск «illiquid»; USDT-SWAP не ответил — по обороту XPERP."""
+        self.xperp()
+        self.ex.vol[self.X] = 1_000.0
+        tr = self.go()
+        self.opened(tr)
+        self.assertEqual([m["instId"] for m in self.market_orders()], [self.X])
+        for swap in (2_000.0, None):
+            self.reset()
+            self.xperp()
+            self.ex.vol[self.X] = 1_000.0
+            tr = self.go()
+            if swap is not None:
+                self.ex.vol["BTC-USDT-SWAP"] = swap
+                self.opened(tr)
+            else:
+                real = tr.okx.quote
+
+                def quote(inst: str, real=real) -> tuple[float, float]:
+                    if inst == "BTC-USDT-SWAP":
+                        raise lv.OkxError("50001", "сбой")
+                    return real(inst)
+                with mock.patch.object(tr.okx, "quote", side_effect=quote):
+                    self.opened(tr)
+            self.assertEqual(self.market_orders(), [], swap)
+            skip = self.state()["last_skip"]
+            self.assertEqual(skip["code"], "illiquid")
+            self.assertIn(f"{self.X}: неликвидная монета — оборот OKX за 24 часа "
+                          f"{0.002 if swap else 0.001:.1f} млн $ (нужно от 10 млн $)", skip["why"])
+
     def test_xperp_close_recorded_from_futures_history(self) -> None:
         self.xperp()
         tr = self.go()
@@ -1390,13 +1424,15 @@ class JanitorTest(Base):
         os.makedirs(cache)
         now = self.now / 1000
         for name, age in (("replay_funding_OLD.json", 31), ("replay_instruments.json", 29), ("replay_funding_NEW.json", 0),
-                          ("replay_BTC-USDT-SWAP_5m.json", 0), ("replay_ETH_1m_mark.json", 1)):
+                          ("replay_BTC-USDT-SWAP_5m.json", 0), ("replay_ETH_1m_mark.json", 1),
+                          ("replay_volume_BTC-USDT-SWAP.json", 2)):
             path = os.path.join(cache, name)
             with open(path, "w") as f:
                 f.write("{}")
             os.utime(path, (now - age * 86400, now - age * 86400))
         self.assertEqual(lv.Janitor.clean_cache(cache, now), 6, "три файла по 2 байта")
-        self.assertEqual(sorted(os.listdir(cache)), ["replay_funding_NEW.json", "replay_instruments.json"],
+        self.assertEqual(sorted(os.listdir(cache)), ["replay_funding_NEW.json", "replay_instruments.json",
+                                                     "replay_volume_BTC-USDT-SWAP.json"],
                          "старше 30 дней и не свои (свечи прежних версий бэктеста) — убраны")
 
     def test_old_data_of_the_module_pruned(self) -> None:
@@ -2102,6 +2138,7 @@ class CopyTest(Base):
         self.ex.instr["XYZ100-USDT-SWAP"] = {"instId": "XYZ100-USDT-SWAP", "state": "live", "ctVal": "1", "ctMult": "1",
                                              "lotSz": "1", "minSz": "1", "tickSz": "0.1"}
         self.ex.last["XYZ100-USDT-SWAP"] = 20_000.0
+        self.ex.vol["XYZ100-USDT-SWAP"] = 0.0   # HIP-3 (индекс) — правило оборота только для крипты
         with mock.patch.dict(lv.core.OKX_ALIASES, {"XYZ100": "XYZ100"}):
             self.his("0xt", "xyz:XYZ100", 0, 2.0, "A", 20_000.0, ago=MIN, lev=10, acct=20_000.0)
             tr.step()
@@ -2157,6 +2194,25 @@ class CopyTest(Base):
         self.assertEqual((self.market_orders()[-1]["sz"], self.trades()[0]["why"]), ("50", "трейдер вышел"))
         self.assertTrue(lv.core.copy_closed(10**8, 10**9) and not lv.core.copy_closed(10**8 + 1, 10**9))
         self.assertTrue(lv.core.copy_closed(-10**8, -10**9), "шорт — по модулю")
+
+    def test_illiquid_crypto_not_entered(self) -> None:
+        """Правило владельца 04.12.2026: неликвидная крипта — не входим:
+        оборот монеты на OKX за 24 часа (volCcy24h × цена) меньше 10 млн $ —
+        пропуск «illiquid» (сигнал ждёт, как с ценой); ровно 10 млн $ —
+        входим. Акции и прочее HIP-3 — без этого правила
+        (test_short_flip_on_dex_coin)."""
+        tr = self.go()
+        self.ex.vol["BTC-USDT-SWAP"] = 9_000_000.0
+        self.his("0xt", "BTC", 0, 0.5, "B", 100_000.0, ago=MIN)
+        tr.step()
+        self.assertEqual((self.market_orders(), self.state()["last_skip"]["code"]), ([], "illiquid"))
+        self.assertEqual(self.state()["last_skip"]["why"],
+                         "BTC-USDT-SWAP: неликвидная монета — оборот OKX за 24 часа 9.0 млн $ (нужно от 10 млн $)")
+        self.ex.vol["BTC-USDT-SWAP"] = 10_000_000.0
+        self.step(tr)
+        [m] = self.market_orders()
+        self.assertEqual(m["instId"], "BTC-USDT-SWAP")
+        self.assertEqual(lv.core.MIN_VOLUME_USD, 10_000_000)
 
     def test_entry_not_worse_than_his_by_0_8_pct(self) -> None:
         """Правило владельца 03.12.2026: цена хуже его входа больше чем на
