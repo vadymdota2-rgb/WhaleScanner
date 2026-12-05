@@ -472,6 +472,8 @@ class OwnerAndMainTest(base.Base):
                 mock.patch.object(lv.Okx, "positions", return_value=[]):
             tr = lv.owner_trader(self.dir, lv.Signals(self.db), sh)
         self.assertEqual(tr.st["uid"] if tr is not None else None, "7")
+        self.assertIs(getattr(tr, "hot", None), sh.hot, "трейдеры с копиями — общие со счетами друзей")
+        self.assertEqual(getattr(tr, "hl_fresh", None), sh.hl_fresh)
 
     def test_main_loop_survives_every_failure(self) -> None:
         """Главный цикл: своего трейдера нет — повтор через минуту (строки — в
@@ -937,6 +939,120 @@ class ResilienceTest(base.Base):
             tr.find_own()
         self.assertIn("BTC-USDT-SWAP", tr.unverified, "своя, не принята — новых входов нет")
         self.assertTrue(any("своя позиция не принята — OKX net" in e for e in tr.st["events"]))
+
+
+class HotPollTest(base.Base):
+    """Правило владельца 05.12.2026: трейдер с открытой копией (на любом
+    счёте) — не в круге, а каждые COPY_POLL_SEC сразу на обеих площадках;
+    тот же ответ — и сигналы, и сопровождение копий."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.tr = self.go()
+        self.tr.leaders = {"0xt": [10.0, 10.0, 0.0], "0xu": [10.0, 10.0, 0.0]}
+        self.tr.scan_pos = {"0xt": {}, "0xu": {}}
+        self.book = {"0xt": {"ETH": [1.0, 3000.0, 10]}}
+        self.book_acct = {"0xt": 20_000.0}
+
+    def users(self) -> list[str]:
+        got = [c["user"] for c in self.hl_calls]
+        self.hl_calls.clear()
+        return got
+
+    def test_registry_union_and_expiry(self) -> None:
+        h = lv.Hot()
+        h.put("a", ["0x1"], 1000)
+        h.put("b", {"0x2", "0x1"}, 2000)
+        self.assertEqual(h.all(2000), {"0x1", "0x2"})
+        h.put("a", [], 3000)
+        self.assertEqual(h.all(3000), {"0x1", "0x2"}, "у b — ещё есть")
+        self.assertEqual(h.all(2000 + lv.HOT_TTL_MS), frozenset(), "список старше 10 минут — счёта нет")
+
+    def test_hot_trader_out_of_round_every_30_seconds(self) -> None:
+        tr = self.tr
+        tr.st["opens"] = [{"inst": "ETH-USDT-SWAP", "copy": {"wallet": "0xt"}}]
+        got = lv.Trader.scan(tr)
+        self.assertEqual(self.users(), ["0xt", "0xt", "0xu", "0xu"], "с копией — сразу, круг — по остальным")
+        self.assertEqual([(s["wallet"], s["coin"]) for s in got], [("0xt", "ETH")], "его новая позиция — сигнал")
+        self.assertEqual(tr.st["scan"], {"at": self.now, "wallet": "0xu", "wallets": 1, "hot": 1, "ok": True})
+        self.assertEqual(tr.hl_seen["0xt"][0], self.now)
+        self.now += lv.COPY_POLL_SEC * 1000 - 1
+        lv.Trader.scan(tr)
+        self.assertEqual(self.users(), ["0xu", "0xu"], "меньше 30 с — его не спрашиваем")
+        self.now += 1
+        lv.Trader.scan(tr)
+        self.assertEqual(self.users(), ["0xt", "0xt", "0xu", "0xu"], "через 30 с — снова")
+        # Копия у друга: тот же трейдер — общий список; все отобранные с копиями — круга нет.
+        tr.hot.put("friend", ["0xu"], self.now)
+        self.now += lv.COPY_POLL_SEC * 1000
+        lv.Trader.scan(tr)
+        self.assertEqual(sorted(self.users()), ["0xt", "0xt", "0xu", "0xu"])
+        self.assertEqual(tr.st["scan"], {"at": self.now, "wallet": "", "wallets": 0, "hot": 2, "ok": True})
+        # Копии закрыты везде — снова в круге; ответы для сопровождения — только по трейдерам с копиями.
+        tr.st["opens"] = []
+        self.now += lv.HOT_TTL_MS
+        lv.Trader.scan(tr)
+        self.assertEqual(len(self.users()), 2, "круг — один кошелёк за раз")
+        self.assertEqual((tr.st["scan"]["wallets"], tr.st["scan"]["hot"], tr.hot_at), (2, 0, {}))
+        self.assertEqual(set(tr.hl_seen), {tr.st["scan"]["wallet"]}, "старые ответы трейдеров без копий — вон")
+        self.hl_orders = lv.OkxError("net", "сеть")
+        lv.Trader.scan(tr)
+        self.assertFalse(tr.st["scan"]["ok"], "круг: не ответил — ok false")
+
+    def test_copy_follow_uses_poll_answer(self) -> None:
+        """Сопровождение копии берёт ответ опроса трейдеров с копиями (свежее
+        30 с): своего запроса нет, один ответ — один раз; ответа нет или он
+        старый — свой запрос, как раньше."""
+        self.reset()
+        tr = self.go()
+        self.opened(tr)
+        op = tr.st["opens"][0]
+        cp = op["copy"]
+        cp["hl_at"] = 0
+        tr.hl_seen["0xt"] = (self.now, {"BTC": (Decimal("1.0"), 100_000.0, 10.0, 10_000.0, False, 20_000.0)})
+        self.hl_calls.clear()
+        self.assertEqual(tr._copy_hl(op), "")
+        self.assertEqual((self.hl_calls, cp["hl_at"], cp["his_now"]), ([], self.now, 10**9), "долил вдвое — из ответа опроса")
+        cp["his_now"] = 1
+        self.assertEqual(tr._copy_hl(op), "")
+        self.assertEqual(cp["his_now"], 1, "тот же ответ — второй раз не разбираем")
+        tr.hl_seen["0xt"] = (self.now - lv.COPY_POLL_SEC * 1000, tr.hl_seen["0xt"][1])
+        cp["hl_at"] = 0
+        tr._copy_hl(op)
+        self.assertEqual([c["user"] for c in self.hl_calls], ["0xt"], "ответ старше 30 с — свой запрос")
+        # Позиции нет в ответе опроса — подтверждение мимо общей памяти (hl_fresh).
+        self.hl_calls.clear()
+        tr.hl_seen["0xt"] = (self.now + 1, {})
+        self.now += 1
+        fresh = mock.Mock(return_value=self.state_hl())
+        tr.hl_fresh = fresh
+        why = tr._copy_hl(op)
+        self.assertIn("закрыл BTC (по Hyperliquid) — выходим", why)
+        self.assertEqual((self.hl_calls, fresh.call_count), ([], 1), "подтверждение — только мимо памяти")
+
+    def test_shared_fresh_bypasses_cache(self) -> None:
+        n = [0]
+
+        def hl(_p: dict) -> dict:
+            n[0] += 1
+            return {"n": n[0]}
+        sh = lv.Shared(hl=hl)
+        p = {"type": "clearinghouseState", "user": "0xt"}
+        self.assertEqual((sh.hl(p), sh.hl(p)), ({"n": 1}, {"n": 1}), "из памяти 10 с")
+        self.assertEqual(sh.hl_fresh(p), {"n": 2}, "подтверждение — новый запрос")
+        self.assertEqual(sh.hl(p), {"n": 2}, "и свежий ответ — в память другим счетам")
+
+    def test_scan_confirmation_goes_fresh(self) -> None:
+        """Пропавшая позиция в опросе — повторный запрос мимо общей памяти."""
+        tr = self.tr
+        tr.scan_pos = {"0xt": {"ETH": Decimal(1)}, "0xu": {}}
+        tr.leaders = {"0xt": [10.0, 10.0, 0.0]}
+        self.book = {}
+        fresh = mock.Mock(side_effect=lambda p: self.state_hl(("ETH", "1"), px="3000") if not p.get("dex") else self.state_hl())
+        tr.hl_fresh = fresh
+        lv.Trader.scan(tr)
+        self.assertEqual(fresh.call_count, 2, "обе площадки — мимо памяти")
+        self.assertEqual(tr.scan_pos["0xt"], {"ETH": Decimal(1)}, "второй ответ — позиция есть")
 
 
 class OkxBudgetTest(unittest.TestCase):

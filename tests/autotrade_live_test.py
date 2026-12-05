@@ -1939,7 +1939,7 @@ class CopyTest(Base):
             for _ in range(9):
                 self.step(tr, 20_000)
             self.assertEqual([c["user"] for c in self.hl_calls][::2], ["0xt", "0xu", "0xv", "0xt", "0xu"], "по кругу, по порядку")
-            self.assertEqual(self.state()["scan"], {"at": self.now // MIN * MIN, "wallet": "0xu", "wallets": 3, "ok": True},
+            self.assertEqual(self.state()["scan"], {"at": self.now // MIN * MIN, "wallet": "0xu", "wallets": 3, "hot": 0, "ok": True},
                              "по часам: в минуту m — номер m mod 3")
             self.assertEqual((self.market_orders(), tr.watch), ([], {}), "позиции первого опроса — не сигнал")
             book["0xu"] = [("BTC", "0.5", "0", "10", "5000")]   # открыл BTC: 25 % капитала при 10×
@@ -2484,6 +2484,7 @@ class CopyTest(Base):
                          ("post_only", "sell", "100010", "50", True))
         self.his("0xt", "BTC", 0.5, 0.5, "A", 100_000.0)
         tr.st["opens"][0]["copy"]["hl_at"] = 0   # опрос его позиции — сразу: лимит висит 5 с, а не 20
+        tr.hl_seen.clear()                          # (и не из ответа опроса трейдеров с копиями)
         self.step(tr, 5_000)
         self.assertEqual(cut["state"], "canceled", "выход — сначала снять лимит подстройки (не ждать 20 с)")
         last = self.market_orders()[-1]
@@ -2972,6 +2973,8 @@ class AccountsTest(Base):
         acc.wait()
         self.assertEqual(sorted(acc.traders), ids)
         self.assertTrue(all(t.okx.shared is shared for t in acc.traders.values()))
+        self.assertTrue(all(t.hot is shared.hot and t.hl_fresh == shared.hl_fresh for t in acc.traders.values()),
+                        "трейдеры с копиями и подтверждения — общие на все счета")
         hl_before = len(self.hl_calls)
         seen: set[str] = set()
 

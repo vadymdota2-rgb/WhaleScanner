@@ -122,7 +122,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
 from decimal import ROUND_DOWN, Decimal
@@ -196,6 +196,7 @@ HL_DOWN_ALERT_MS = 3 * 60_000   # Hyperliquid молчит дольше — ст
 # (опрос по кругу у всех счетов в одну минуту — один запрос), каталог OKX —
 # 10 минут, цена OKX — 1 с.
 SHARED_HL_SEC = 10.0
+HOT_TTL_MS = 10 * 60_000   # список трейдеров с копиями от счёта старше — счёта нет (Hot)
 SHARED_PATHS = {"/api/v5/public/instruments": 600.0, "/api/v5/market/ticker": 1.0}
 SHARED_MAX = 5000
 SHARED_ERR_SEC = 5.0       # отказ общего запроса помнится (ждавшие не повторяют его по очереди)
@@ -417,6 +418,27 @@ def hl_info(payload: dict[str, Any]) -> Any:
         return _read_json(r, MAX_REPLY)
 
 
+class Hot:
+    """Трейдеры с открытыми копиями — по всем счетам службы (свой и друзья):
+    их опрашивают каждые COPY_POLL_SEC сразу на обеих площадках (этот же
+    ответ — и сигналы, и сопровождение копий), а круг идёт по остальным.
+    Каждый счёт кладёт свой список на каждом шаге; список счёта старше
+    HOT_TTL_MS (счёт удалён, служба друга стоит) — не в счёт. Потокобезопасно."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._by: dict[str, tuple[int, frozenset[str]]] = {}
+
+    def put(self, key: str, wallets: Iterable[str], now: int) -> None:
+        with self._lock:
+            self._by[key] = (now, frozenset(wallets))
+
+    def all(self, now: int) -> frozenset[str]:
+        with self._lock:
+            self._by = {k: v for k, v in self._by.items() if now - v[0] < HOT_TTL_MS}
+            return frozenset().union(*(v[1] for v in self._by.values()))
+
+
 class Shared:
     """Общие для всех счетов (свой и до ACCOUNTS_MAX друзей) ответы публичных
     API: Hyperliquid (позиции трейдеров — у всех счетов одни и те же) и
@@ -439,6 +461,7 @@ class Shared:
         self._bad: dict[str, tuple[float, Exception]] = {}
         self._keys: dict[str, threading.Lock] = {}
         self._next = 0.0
+        self.hot = Hot()   # трейдеры с открытыми копиями — по всем счетам
 
     def _ttl(self, key: str) -> float:
         """Срок ответа: Hyperliquid — hl_ttl; OKX — по пути запроса (paths), прочее — не помним."""
@@ -484,6 +507,15 @@ class Shared:
 
     def hl(self, payload: dict[str, Any]) -> Any:
         return self.get("hl " + json.dumps(payload, sort_keys=True), lambda: self._hl(payload))
+
+    def hl_fresh(self, payload: dict[str, Any]) -> Any:
+        """Мимо памяти — повторный запрос для подтверждения («трейдер закрыл»,
+        «позиция пропала»): из памяти пришёл бы тот же ответ, который и
+        проверяем. Свежий ответ — в память (другим счетам)."""
+        got = self._hl(payload)
+        with self._lock:
+            self._got["hl " + json.dumps(payload, sort_keys=True)] = (self.clock(), got)
+        return got
 
     def pace(self) -> None:
         """Публичный OKX — не чаще раза в PUBLIC_GAP_SEC на все потоки."""
@@ -1395,6 +1427,14 @@ class Trader:
     def __init__(self, okx: Okx, signals: Signals, data_dir: str, clock: Callable[[], int] = now_ms,
                  log: Callable[[str], None] | None = None, hl: Callable[[dict[str, Any]], Any] = hl_info) -> None:
         self.okx, self.sig, self.clock, self.hl = okx, signals, clock, hl
+        # Подтверждение «закрыл» / «пропала» — мимо общей памяти ответов (Shared.hl_fresh).
+        self.hl_fresh: Callable[[dict[str, Any]], Any] = hl
+        # Трейдеры с открытыми копиями — по всем счетам (Shared.hot); свой счёт без общих — свой список.
+        self.hot = Hot()
+        self.hot_at: dict[str, int] = {}     # трейдер с копиями → когда опрошен (мс)
+        # Последний ответ опроса по трейдеру (мс, позиции обеих площадок): сопровождение
+        # копий берёт его, а не спрашивает само.
+        self.hl_seen: dict[str, tuple[int, dict[str, tuple[Decimal, float, float, float, bool, float]]]] = {}
         self.dir = os.path.join(data_dir, "live")
         self.switch = os.path.join(data_dir, "switch.json")
         os.makedirs(self.dir, exist_ok=True)
@@ -1878,11 +1918,22 @@ class Trader:
         сейчас (наш объём подстроит _copy_resize). Не ответил или ответ не
         похож на состояние счёта — как было (позицию не закрываем по сбою)."""
         cp, now = op["copy"], self.clock()
-        if now - num(cp.get("hl_at")) < COPY_POLL_SEC * 1000:
-            return ""
-        cp["hl_at"] = now
         coin = str(op["coin"])
-        hl = self._hl_pos(str(cp["wallet"]), coin)
+        seen = self.hl_seen.get(str(cp["wallet"]))
+        if seen is not None and now - seen[0] < COPY_POLL_SEC * 1000:
+            # Трейдер с открытыми копиями — в опросе каждые COPY_POLL_SEC (scan,
+            # обе площадки): его ответ — и сюда, своего запроса нет; тот же ответ — один раз.
+            if seen[0] <= num(cp.get("hl_at")):
+                return ""
+            cp["hl_at"] = seen[0]
+            p = seen[1].get(coin)
+            hl: tuple[Decimal, float, float, float, bool, float] | None = \
+                (p[0], p[2], p[3], p[5], p[4], p[1]) if p is not None else (Decimal(0), 0.0, 0.0, 0.0, False, 0.0)
+        else:
+            if now - num(cp.get("hl_at")) < COPY_POLL_SEC * 1000:
+                return ""
+            cp["hl_at"] = now
+            hl = self._hl_pos(str(cp["wallet"]), coin)
         if hl is None:
             return ""
         szi = hl[0]
@@ -1890,7 +1941,7 @@ class Trader:
             # Один ответ «закрыл» — не повод закрывать: неполный ответ Hyperliquid
             # закрыл бы позицию зря. Повторный запрос сразу; не ответил — проверим
             # на следующем опросе; позиция есть — не выходим.
-            again = self._hl_pos(str(cp["wallet"]), coin)
+            again = self._hl_pos(str(cp["wallet"]), coin, fresh=True)
             if again is None:
                 return ""
             if again[0] != 0 and (again[0] > 0) == (op["side"] > 0):
@@ -1936,14 +1987,14 @@ class Trader:
         self.event(f"{op['inst']}: трейдер {op['copy']['wallet'][:10]}… доложил маржу в позицию — докладываем и мы "
                    f"{add:.2f} $ (его маржа — {his_ratio * 100:.1f} % позиции)")
 
-    def _hl_state(self, wallet: str, dex: str = "") -> tuple[dict[str, tuple[Decimal, float, float, float, bool]], float] | None:
+    def _hl_state(self, wallet: str, dex: str = "", fresh: bool = False) -> tuple[dict[str, tuple[Decimal, float, float, float, bool]], float] | None:
         """Позиции кошелька прямо с Hyperliquid (основная площадка или HIP-3
         dex): {бумага: (размер со знаком, его средняя цена входа, плечо, маржа
         позиции $, кросс ли)} и капитал $ (0 — чего-то нет). Не ответил, ответ не похож
         на состояние счёта или размер — мусор — None (как было: по сбою ни
         позицию не закрываем, ни входим)."""
         try:
-            got = self.hl({"type": "clearinghouseState", "user": wallet, **({"dex": dex} if dex else {})})
+            got = (self.hl_fresh if fresh else self.hl)({"type": "clearinghouseState", "user": wallet, **({"dex": dex} if dex else {})})
         except (OkxError, OSError, ValueError) as e:
             self._log_once("hl", f"[AUTO-LIVE] позиция трейдера не получена — {e}; повтор позже")
             self._hl_down()
@@ -1989,11 +2040,11 @@ class Trader:
             self.event(f"Hyperliquid не отвечает {HL_DOWN_ALERT_MS // 60_000} мин — новых сигналов нет, выходы вслед за "
                        "трейдерами ждут его ответа; позиции держим (по сбою не закрываем)")
 
-    def _hl_pos(self, wallet: str, coin: str) -> tuple[Decimal, float, float, float, bool, float] | None:
+    def _hl_pos(self, wallet: str, coin: str, fresh: bool = False) -> tuple[Decimal, float, float, float, bool, float] | None:
         """Позиция кошелька по бумаге прямо с Hyperliquid: (размер со знаком,
         плечо, маржа позиции $, капитал $ — 0, если чего-то нет, кросс ли,
         его средняя цена входа); сбой — None."""
-        got = self._hl_state(wallet, coin.split(":", 1)[0] if ":" in coin else "")
+        got = self._hl_state(wallet, coin.split(":", 1)[0] if ":" in coin else "", fresh)
         if got is None:
             return None
         p = got[0].get(coin)
@@ -2009,26 +2060,51 @@ class Trader:
         с его прошлого опроса не было (или она развернулась), — сигнал: точка
         входа — его средняя цена на Hyperliquid. Первый опрос кошелька — только
         запомнить позиции (когда открыты — неизвестно). Сбой ответа — круг
-        дальше, позиции кошелька — как были."""
+        дальше, позиции кошелька — как были. Трейдеры с открытыми копиями (на
+        любом счёте службы) — не в круге, а каждые COPY_POLL_SEC (05.12.2026)."""
         now = self.clock()
-        wallets = sorted(self.leaders)
-        m = now // (SCAN_SEC * 1000) if SCAN_SEC > 0 else self.scan_m + 1   # 0 — на каждом вызове (сценарии тестов)
-        if not wallets or m == self.scan_m:
-            return []
-        self.scan_m = m
-        w = wallets[m % len(wallets)]
         for k in [k for k in self.scan_pos if k not in self.leaders]:
             del self.scan_pos[k]   # не отобран больше — его позиции не нужны
+        # Трейдеры с открытыми копиями (у этого счёта или любого другого) — каждые
+        # COPY_POLL_SEC, мимо круга (правило владельца 05.12.2026): их новые
+        # позиции видны за полминуты, а круг по остальным — короче.
+        self.hot.put(self.dir, {str(o["copy"]["wallet"]) for o in self.st["opens"]
+                                if isinstance(o.get("copy"), dict) and o["copy"].get("wallet")}, now)
+        hot = self.hot.all(now) & set(self.leaders)
+        self.hot_at = {w: t for w, t in self.hot_at.items() if w in hot}
+        self.hl_seen = {w: v for w, v in self.hl_seen.items() if w in hot}
+        out: list[dict[str, Any]] = []
+        for w in sorted(hot):
+            if now - self.hot_at.get(w, -COPY_POLL_SEC * 1000) >= COPY_POLL_SEC * 1000:
+                self.hot_at[w] = now
+                out += self._scan_wallet(w, now) or []
+        wallets = sorted(set(self.leaders) - hot)
+        m = now // (SCAN_SEC * 1000) if SCAN_SEC > 0 else self.scan_m + 1   # 0 — на каждом вызове (сценарии тестов)
+        if m == self.scan_m:
+            return out
+        self.scan_m = m
+        if not wallets:   # все отобранные — с открытыми копиями: круга нет
+            self.st["scan"] = {"at": now, "wallet": "", "wallets": 0, "hot": len(hot), "ok": True}
+            return out
+        w = wallets[m % len(wallets)]
+        got = self._scan_wallet(w, now)
+        self.st["scan"] = {"at": now, "wallet": w, "wallets": len(wallets), "hot": len(hot), "ok": got is not None}
+        return out + (got or [])
+
+    def _scan_wallet(self, w: str, now: int) -> list[dict[str, Any]] | None:
+        """Опрос кошелька (обе площадки): новые с прошлого опроса позиции —
+        сигналы; ждущие его сигналы, которых больше нет, — снять (scan_out).
+        Позиция пропала — повторный запрос мимо общей памяти. Не ответил — None
+        (позиции — как были)."""
         prev = self.scan_pos.get(w)
         pos = self._scan_fetch(w)
         if pos is not None and prev and any(v != 0 and (c not in pos or pos[c][0] == 0) for c, v in prev.items()):
             # Позиция пропала — повторный запрос: неполный ответ Hyperliquid иначе
             # стёр бы её, а следующий опрос выдал бы старую позицию за новый сигнал.
-            pos = self._scan_fetch(w)
+            pos = self._scan_fetch(w, fresh=True)
         if pos is None:
-            self.st["scan"] = {"at": now, "wallet": w, "wallets": len(wallets), "ok": False}
-            return []
-        self.st["scan"] = {"at": now, "wallet": w, "wallets": len(wallets), "ok": True}
+            return None
+        self.hl_seen[w] = (now, pos)
         # Ждущие сигналы этого трейдера: позиции уже нет, развернул или закрыл
         # COPY_CLOSE_PCT % — сигнал снять (step), а не ждать цену впустую.
         for wk, sg in self.watch.items():
@@ -2049,13 +2125,13 @@ class Trader:
                                  "acct": int(acct * NANOS), "px": px, "cross": cross}})
         return out
 
-    def _scan_fetch(self, w: str) -> dict[str, tuple[Decimal, float, float, float, bool, float]] | None:
+    def _scan_fetch(self, w: str, fresh: bool = False) -> dict[str, tuple[Decimal, float, float, float, bool, float]] | None:
         """Позиции кошелька на всех площадках опроса (SCAN_DEXES): {бумага:
         (размер, вход, плечо, маржа, кросс ли, капитал площадки)}; какая-то не
         ответила — None."""
         pos: dict[str, tuple[Decimal, float, float, float, bool, float]] = {}
         for dex in SCAN_DEXES:
-            got = self._hl_state(w, dex)
+            got = self._hl_state(w, dex, fresh)
             if got is None:
                 return None
             for coin, p in got[0].items():
@@ -2800,6 +2876,8 @@ class Accounts:
         # Строки журнала службы — с номером счёта: иначе входы и сбои 500 друзей
         # и свои смешались бы без подписи.
         tr = Trader(okx, self.sig, self.home(acc), self.clock, functools.partial(self._log_acc, acc), self.hl)
+        if self.shared is not None:   # трейдеры с копиями и подтверждения — общие на все счета
+            tr.hot, tr.hl_fresh = self.shared.hot, self.shared.hl_fresh
         tr.kept = self.kept
         try:
             base = okx.detect(str(tr.st.get("base") or ""))
@@ -3045,6 +3123,7 @@ def owner_trader(data_dir: str, sig: Signals, shared: Shared, friends: Accounts 
     okx = Okx(key, secret, pw, os.environ.get("OKX_SIMULATED") == "1", shared=shared)
     del key, secret, pw
     tr = Trader(okx, sig, data_dir, hl=shared.hl)
+    tr.hot, tr.hl_fresh = shared.hot, shared.hl_fresh   # трейдеры с копиями — общие со счетами друзей
     try:
         base = okx.detect(os.environ.get("OKX_API_BASE", "") or str(tr.st.get("base") or ""))
         tr.st["base"] = base
