@@ -26,6 +26,15 @@ ENV = {**os.environ, "AUTOTRADE_PROPS": "400", "AUTOTRADE_FUZZ": "400", "AUTOTRA
 EQUIV: set[str] = {"повтор: свеча — по началу"}
 
 MUTS = [
+    ("            self._shrink(op, size_of(live[0].get(\"pos\")))\n", "", "объём бота — не больше позиции на бирже"),
+    ("        if now - num(op.setdefault(\"short_at\", now), now) < SHORT_CONFIRM_MS:", "        if False:",
+     "объём бота: меньше на бирже — только через минуту"),
+    ("        if not (0 < pos < cur) or op.get(\"exit\") or isinstance(cp.get(\"pending\"), dict):",
+     "        if not (0 < pos < cur):", "объём бота: идёт подстройка или выход — не трогаем"),
+    ("            cp[\"our_prev\"] = float(pos)   # дальше", "            pass   # дальше", "объём бота: дальше — от нового объёма"),
+    ("* self.share(op, live[0]) if live", "if live", "стойло: ручная докупка — не маржа бота"),
+    ("            after = str(got[-1].get(\"ordId\") or \"\") if len(got) == 100 else \"\"", "            after = \"\"",
+     "история ордеров — дальше первой сотни"),
     ("        hot = self.hot.all(now) & set(self.leaders)", "        hot = frozenset[str]()", "с копиями: мимо круга — каждые 30 с"),
     ("            if now - self.hot_at.get(w, -COPY_POLL_SEC * 1000) >= COPY_POLL_SEC * 1000:", "            if True:",
      "с копиями: не чаще раза в 30 с"),

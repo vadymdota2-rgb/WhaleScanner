@@ -178,6 +178,7 @@ SCAN_SEC = 12    # отобранные трейдеры — с Hyperliquid по
 SCAN_DEXES = ("", "xyz")   # площадки кошелька за один опрос: основная и HIP-3 xyz (акции, золото…)
 OPENS_KEEP = 12  # записей своих позиций при загрузке — не больше (порча файла — не больше)
 FEE_TTL = 86_400             # комиссии счёта OKX — раз в сутки
+SHORT_CONFIRM_MS = 60_000  # позиция на бирже меньше записи бота дольше — объём бота = позиции (_shrink)
 FILL_TOL = 0.05            # цена исполнения входа — не дальше 5 % от цены на решении
 ADOPT_TOL = 0.5            # подхват позиции: средняя цена — не дальше 50 % от рынка
 MISS_WAIT_MS = 60_000      # ордер входа не исполнился — этот сигнал снова не раньше чем через минуту
@@ -713,9 +714,20 @@ class Okx:
     def cancel(self, inst: str, ord_id: str) -> None:
         self.call("POST", "/api/v5/trade/cancel-order", body={"instId": inst, "ordId": ord_id})
 
-    def history(self, inst: str) -> list[dict[str, Any]]:
-        """Последние ордера по бумаге (за 7 дней) — чтобы узнать свои по метке clOrdId."""
-        return self.call("GET", "/api/v5/trade/orders-history", {"instType": inst_type(inst), "instId": inst, "limit": "50"})
+    def history(self, inst: str, pages: int = 4) -> list[dict[str, Any]]:
+        """Последние ордера по бумаге (за 7 дней) — чтобы узнать свои по метке
+        clOrdId: до pages страниц по 100 (лимиты подстройки переставляются
+        каждые 20 с — ордер входа за неделю мог уйти дальше первой сотни)."""
+        out: list[dict[str, Any]] = []
+        after = ""
+        for _ in range(pages):
+            got = self.call("GET", "/api/v5/trade/orders-history",
+                            {"instType": inst_type(inst), "instId": inst, "limit": "100", **({"after": after} if after else {})})
+            out += got
+            after = str(got[-1].get("ordId") or "") if len(got) == 100 else ""
+            if not after:
+                break
+        return out
 
     def trade_fee(self, inst_type: str) -> tuple[float, float] | None:
         """Комиссии счёта (тейкер, мейкер), % от объёма: плюс — платим,
@@ -1676,7 +1688,8 @@ class Trader:
         """Маржа нашей позиции сейчас: с биржи (изолированная — margin, кросс —
         imr); позиции на бирже ещё нет — объём / плечо."""
         live = [p for p in self.positions if p.get("instId") == op["inst"] and self._side_of(p) == op["side"]]
-        return max(0.0, num(live[0].get("margin")) or num(live[0].get("imr"))) if live \
+        # Владелец мог доложить руками в ту же позицию — его маржа не занимает стойло бота.
+        return max(0.0, num(live[0].get("margin")) or num(live[0].get("imr"))) * self.share(op, live[0]) if live \
             else num(op.get("notional")) / max(1.0, num(op.get("lev"), LEVERAGE))
 
     def slot_used(self, slot: object) -> float:
@@ -1716,6 +1729,7 @@ class Trader:
                 op["liq"] = liq
             else:
                 op.pop("liq", None)
+            self._shrink(op, size_of(live[0].get("pos")))
             return
         if self.clock() - num(op.get("opened")) < 60_000:
             return  # биржа ещё не показала только что открытую позицию
@@ -1729,6 +1743,30 @@ class Trader:
         # Истории нет и через 5 минут: были наши ордера выхода — итог по ним.
         calc = self._exit_fills(op) if isinstance(op.get("exit"), dict) and op["exit"].get("ids") else None
         self._record_close(op, calc[1] if calc is not None else {})
+
+    def _shrink(self, op: dict[str, Any], pos: Decimal) -> None:
+        """Позиция на бирже меньше записи бота дольше SHORT_CONFIRM_MS (частичная
+        ликвидация, ADL, часть закрыта руками; не задержка биржи после нашего
+        ордера) — объём бота = позиции: иначе убавка вслед за трейдером просила
+        бы закрыть больше, чем есть (отказ биржи раз за разом), а итог считался
+        бы от несуществующего объёма. Идёт подстройка или выход — не трогаем
+        (их исполнение учитывается само)."""
+        cur = size_of(op.get("size"))
+        cp = op["copy"] if isinstance(op.get("copy"), dict) else {}
+        if not (0 < pos < cur) or op.get("exit") or isinstance(cp.get("pending"), dict):
+            op.pop("short_at", None)
+            return
+        now = self.clock()
+        if now - num(op.setdefault("short_at", now), now) < SHORT_CONFIRM_MS:
+            return
+        op.pop("short_at")
+        self.event(f"{op['inst']}: на бирже позиция меньше записи бота ({fmt_dec(pos)} < {fmt_dec(cur)}) — частичная "
+                   f"ликвидация, ADL или часть закрыта руками; объём бота теперь {fmt_dec(pos)}")
+        op["notional"] = round(num(op["notional"]) * float(pos / cur), 2)
+        op["size"] = float(pos)
+        if cp:
+            cp["our_prev"] = float(pos)   # дальше — в пропорции к трейдеру от нового объёма
+        self.save()
 
     def _history(self, op: dict[str, Any]) -> list[dict[str, Any]]:
         """История позиции OKX после нашего входа — сначала полные закрытия

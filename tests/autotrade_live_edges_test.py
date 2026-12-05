@@ -1055,6 +1055,64 @@ class HotPollTest(base.Base):
         self.assertEqual(tr.scan_pos["0xt"], {"ETH": Decimal(1)}, "второй ответ — позиция есть")
 
 
+class LineRevisionTest(base.Base):
+    """Построчная ревизия 05.12.2026: объём бота — не больше позиции на
+    бирже (частичная ликвидация, ADL); ручная докупка — не в стойло бота;
+    история ордеров — дальше первой сотни."""
+
+    def test_shrink_to_exchange_position_after_a_minute(self) -> None:
+        tr = self.go()
+        self.opened(tr)
+        op = self.open()
+        self.assertEqual((op["size"], op["notional"]), (50.0, 50_000.0))
+        self.ex.pos[0]["pos"] = "30"          # частичная ликвидация: 20 из 50
+        self.step(tr, 30_000)
+        self.step(tr, 59_999)
+        self.assertEqual(self.open()["size"], 50.0, "меньше минуты — задержка биржи, ждём")
+        self.step(tr, 1)
+        op = self.open()
+        self.assertEqual((op["size"], op["notional"], op["copy"]["our_prev"], "short_at" in op), (30.0, 30_000.0, 30.0, False))
+        self.assertTrue(any("на бирже позиция меньше записи бота (30 < 50)" in e for e in self.state()["events"]))
+        # Вернулась (позиция снова не меньше) — отметка снята; идёт подстройка или выход — не трогаем.
+        tr.st["opens"][0]["short_at"] = self.now
+        self.ex.pos[0]["pos"] = "30"
+        self.step(tr, 1_000)
+        self.assertNotIn("short_at", self.open())
+        for extra in ({"exit": {"at": 1, "tried": self.now, "why": "x"}}, {"copy": {**op["copy"], "pending": {"cl": "x"}}}):
+            o = {**tr.st["opens"][0], **extra, "short_at": self.now - 10 * base.MIN}
+            tr._shrink(o, Decimal(10))
+            self.assertEqual((o["size"], "short_at" in o), (30.0, False), extra)
+        # Подхваченная без трейдера (копии нет) — тоже по бирже.
+        o = {k: v for k, v in tr.st["opens"][0].items() if k != "copy"}
+        o["short_at"] = self.now - base.MIN
+        tr._shrink(o, Decimal(10))
+        self.assertEqual((o["size"], o["notional"], "copy" in o), (10.0, 10_000.0, False))
+
+    def test_op_margin_counts_only_bot_share(self) -> None:
+        tr = self.go()
+        self.opened(tr)
+        tr.sync()
+        op = tr.st["opens"][0]
+        full = tr.op_margin(op)
+        p = tr.positions[0]
+        p["pos"] = str(2 * float(p["pos"]))
+        p["margin"] = str(2 * float(p["margin"]))
+        self.assertAlmostEqual(tr.op_margin(op), full, msg="ручная половина — не маржа стойла бота")
+
+    def test_order_history_pages(self) -> None:
+        okx = lv.Okx("K", "S", "P", False, self.ex)
+        page = lambda n, start: [{"ordId": str(start + i)} for i in range(n)]  # noqa: E731
+        with mock.patch.object(okx, "call", side_effect=[page(100, 0), page(100, 100), page(7, 200)]) as call:
+            self.assertEqual(len(okx.history("BTC-USDT-SWAP")), 207)
+        self.assertEqual([c.args[2].get("after") for c in call.call_args_list], [None, "99", "199"])
+        self.assertEqual(call.call_args_list[0].args[2]["limit"], "100")
+        with mock.patch.object(okx, "call", side_effect=[page(100, 0)] * 9) as call:
+            self.assertEqual(len(okx.history("BTC-USDT-SWAP")), 400, "не больше 4 страниц")
+        with mock.patch.object(okx, "call", side_effect=[[{"x": 1}] * 100]) as call:
+            okx.history("BTC-USDT-SWAP")
+        self.assertEqual(call.call_count, 1, "без номера ордера — дальше не листаем")
+
+
 class OkxBudgetTest(unittest.TestCase):
     """Публичные запросы OKX с адреса сервера (правило владельца 05.12.2026:
     «в приоритете запросы на OKX для автоторговли»): служба не ждёт и только
