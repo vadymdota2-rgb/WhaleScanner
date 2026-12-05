@@ -179,6 +179,8 @@ SCAN_DEXES = ("", "xyz")   # площадки кошелька за один о�
 OPENS_KEEP = 12  # записей своих позиций при загрузке — не больше (порча файла — не больше)
 FEE_TTL = 86_400             # комиссии счёта OKX — раз в сутки
 SHORT_CONFIRM_MS = 60_000  # позиция на бирже меньше записи бота дольше — объём бота = позиции (_shrink)
+CONTRACT_KEYS = ("ctVal", "ctMult", "ctValCcy")   # размер контракта бумаги — не меняется (instruments)
+CONTRACT_USD_MIN, CONTRACT_USD_MAX = Decimal("0.0001"), Decimal(1_000_000)   # $ за контракт — правдоподобно
 FILL_TOL = 0.05            # цена исполнения входа — не дальше 5 % от цены на решении
 ADOPT_TOL = 0.5            # подхват позиции: средняя цена — не дальше 50 % от рынка
 MISS_WAIT_MS = 60_000      # ордер входа не исполнился — этот сигнал снова не раньше чем через минуту
@@ -264,8 +266,9 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         raise OkxError(str(code), f"перенаправление на {urllib.parse.urlsplit(newurl).netloc} — отказ")
 
 
-# Без прокси из окружения (ключ — только напрямую на OKX) и без перенаправлений.
-_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+# Без прокси из окружения (ключ — только напрямую на OKX), без перенаправлений,
+# TLS не старше 1.2 с проверкой сертификата и имени (core.direct_opener).
+_OPENER = core.direct_opener(_NoRedirect())
 
 
 def _read_json(r: Any, limit: int) -> Any:
@@ -274,7 +277,9 @@ def _read_json(r: Any, limit: int) -> Any:
         raise OkxError("size", f"ответ больше {limit >> 20} МБ — не ответ")
     try:
         return json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):
+        # RecursionError — сверхглубокая вложенность ([[[[…): иначе она прошла бы
+        # мимо всех проверок ответа и уронила шаг (и выходы по всем позициям).
         raise OkxError("json", "ответ не JSON") from None
 
 
@@ -757,18 +762,33 @@ def inst_type(inst: str) -> str:
 
 # ── округление под правила бумаги ────────────────────────────────────────────
 
+def contract_usd(ins: dict[str, Any], px: float) -> Decimal | None:
+    """Стоимость одного контракта, $: размер контракта (в монете или уже в
+    долларах — ctValCcy) × цена. Параметры — мусор или стоимость
+    неправдоподобна (вне CONTRACT_USD_MIN…CONTRACT_USD_MAX: испорченный
+    каталог — «ctVal 1e-30» дал бы ордер на 10^30 контрактов) — None."""
+    ct_val, ct_mult = dec(ins.get("ctVal")), dec(ins.get("ctMult") or "1")
+    if ct_val is None or ct_mult is None or not (math.isfinite(px) and px > 0):
+        return None
+    in_usd = str(ins.get("ctValCcy", "")).upper() in ("USD", "USDC", "USDT")
+    one = ct_val * ct_mult * (1 if in_usd else Decimal(repr(px)))
+    return one if CONTRACT_USD_MIN <= one <= CONTRACT_USD_MAX else None
+
+
 def contract_size(ins: dict[str, Any], notional: float, px: float) -> Decimal:
     """Объём в контрактах на notional $ по цене px — как ордер: десятичными
     (10 000 / (10 000 000 × 0,00001) — ровно 100, а не 99,999…), вниз по шагу
-    бумаги; размер контракта — в монете или уже в долларах (ctValCcy).
-    Параметры бумаги — мусор, или меньше минимального ордера — 0."""
-    ct_val, ct_mult = dec(ins.get("ctVal")), dec(ins.get("ctMult") or "1")
+    бумаги, не больше предела рыночного ордера бумаги (maxMktSz, если есть).
+    Параметры бумаги — мусор, стоимость контракта неправдоподобна, или меньше
+    минимального ордера — 0."""
+    one = contract_usd(ins, px)
     step, min_sz = dec(ins.get("lotSz")), dec(ins.get("minSz"))
-    if ct_val is None or ct_mult is None or step is None or min_sz is None or not notional > 0 or not px > 0:
+    if one is None or step is None or min_sz is None or not (math.isfinite(notional) and notional > 0):
         return Decimal(0)
-    ct_d = ct_val * ct_mult
-    in_usd = str(ins.get("ctValCcy", "")).upper() in ("USD", "USDC", "USDT")
-    qty = Decimal(repr(round(notional, 6))) / (ct_d if in_usd else ct_d * Decimal(repr(px)))
+    qty = Decimal(repr(round(notional, 6))) / one
+    cap = dec(ins.get("maxMktSz"))
+    if cap is not None:
+        qty = min(qty, cap)
     sz = (qty / step).to_integral_value(rounding=ROUND_DOWN) * step
     return sz if sz >= min_sz else Decimal(0)
 
@@ -1620,6 +1640,15 @@ class Trader:
                 if r.get("state") == "live" and "_XPERP" in str(r.get("instId", "")):
                     got[r["instId"]] = r
             if got:
+                # Стоимость контракта бумаги на OKX не меняется: обновлённый каталог
+                # с другим размером контракта — порча ответа, а не новость (иначе
+                # объём ордера разошёлся бы с деньгами в разы) — прежний.
+                for i, r in got.items():
+                    old = self.instr.get(i)
+                    if old is not None and any(r.get(k) != old.get(k) for k in CONTRACT_KEYS):
+                        got[i] = {**r, **{k: old.get(k) for k in CONTRACT_KEYS}}
+                        self.event(f"{i}: каталог OKX прислал другой размер контракта ({r.get('ctVal')} × {r.get('ctMult')} "
+                                   f"{r.get('ctValCcy', '')}) — оставлен прежний ({old.get('ctVal')})")
                 self.instr, self.instr_at = got, time.time()
                 xperp: dict[str, str] = {}
                 for i in sorted(got, key=lambda x: ("_UM_XPERP" not in x, x)):  # USD-маржинальные — первыми
@@ -1754,6 +1783,9 @@ class Trader:
         (их исполнение учитывается само)."""
         cur = size_of(op.get("size"))
         cp = op["copy"] if isinstance(op.get("copy"), dict) else {}
+        lot = dec(self.instruments().get(op["inst"], {}).get("lotSz"))
+        if lot is not None:
+            pos = round_step(pos, lot, ROUND_DOWN)   # объём записи — по шагу бумаги
         if not (0 < pos < cur) or op.get("exit") or isinstance(cp.get("pending"), dict):
             op.pop("short_at", None)
             return
@@ -1877,6 +1909,7 @@ class Trader:
             # Метка ордера — в запись ДО отправки: ответ не дошёл — ордер всё
             # равно найдётся по метке, и повтор не закроет лишнего.
             op["exit"].setdefault("ids", []).append(cl)
+            op["exit"].setdefault("sz", {})[cl] = fmt_dec(sz)   # заказано — исполнение не больше
             self.save()
             self.okx.order(body)
             for _ in range(10):
@@ -2212,7 +2245,9 @@ class Trader:
         cur = size_of(op.get("size"))
         if lot is None or min_sz is None or cur <= 0:
             return "wait"
-        diff = round_step(target, lot, ROUND_DOWN) - cur
+        # И цель, и нынешний объём — по шагу бумаги: ордер — всегда кратный шагу (запись
+        # могла сойти с шага — объём, взятый с биржи, мусор в ответе).
+        diff = round_step(target, lot, ROUND_DOWN) - round_step(cur, lot, ROUND_DOWN)
         if abs(diff) < max(lot, min_sz) or abs(diff) < cur * Decimal(repr(COPY_MIN_STEP)):
             return "small"
         if now - num(cp.get("tried")) < MAKER_WAIT_MS:
@@ -2239,7 +2274,7 @@ class Trader:
                                 **self._ps(op["side"])}
         if not add and self.pos_mode != "long_short_mode":
             body["reduceOnly"] = True
-        cp["pending"] = {"cl": cl, "add": add, "at": now}
+        cp["pending"] = {"cl": cl, "add": add, "at": now, "sz": fmt_dec(abs(diff))}
         self.save()
         try:
             try:
@@ -2256,7 +2291,7 @@ class Trader:
         if o.get("state") != "filled":
             return "wait"   # висит — итог узнает следующая подстройка (copy.pending)
         cp.pop("pending", None)
-        return "done" if self._resize_fill(op, o, add) else "wait"
+        return "done" if self._resize_fill(op, o, add, abs(diff)) else "wait"
 
     def _resize_pending(self, op: dict[str, Any], force: bool = False) -> bool:
         """Ордер подстройки (лимит мейкера) ещё не учтён: висит дольше
@@ -2286,17 +2321,22 @@ class Trader:
         elif not o.get("state") and self.clock() - num(p.get("at")) < 600_000:
             return False
         cp.pop("pending", None)
-        self._resize_fill(op, o, bool(p.get("add")))
+        self._resize_fill(op, o, bool(p.get("add")), size_of(p.get("sz")))
         self.save()
         return True
 
-    def _resize_fill(self, op: dict[str, Any], o: dict[str, Any], add: bool) -> bool:
+    def _resize_fill(self, op: dict[str, Any], o: dict[str, Any], add: bool, ordered: Decimal) -> bool:
         """Исполнение ордера подстройки — в нашу позицию: объём, средняя цена
         (долив), итог и комиссии части (убавка). Ничего не исполнено — False."""
         cp = op["copy"]
         cur = size_of(op.get("size"))
-        q = size_of(o.get("accFillSz"))
-        if q <= 0 or cur <= 0 or (not add and q > cur):
+        # Исполнено — не больше заказанного (ответ мог быть испорчен: «1e20»
+        # раздул бы запись позиции); заказ неизвестен (запись прежней версии) — как есть.
+        q = min(size_of(o.get("accFillSz")), ordered) if ordered > 0 else size_of(o.get("accFillSz"))
+        if q <= 0 or cur <= 0 or (not add and q >= cur):
+            # Убавка на весь объём (или больше — порча ответа): позиция закрыта —
+            # запись с объёмом 0 загрузка отбросила бы как порчу; закрытие и итог
+            # запишет сверка по бирже (_track_one: позиции нет — история OKX).
             return False
         px = num(o.get("avgPx")) or num(op.get("px"))
         size = float(cur + q if add else cur - q)
@@ -2327,6 +2367,8 @@ class Trader:
             if o.get("state") in ("live", "partially_filled"):
                 return None
             q = size_of(o.get("accFillSz"))
+            asked = size_of((op["exit"].get("sz") or {}).get(cl)) if isinstance(op["exit"].get("sz"), dict) else Decimal(0)
+            q = min(q, asked) if asked > 0 else q   # не больше заказанного (порча ответа)
             done += q
             val += float(q) * num(o.get("avgPx"))
             pnl += num(o.get("pnl"))
@@ -2526,8 +2568,7 @@ class Trader:
         notional = margin * lev
         # Параметры бумаги из каталога — только конечные положительные: мусор
         # в каталоге не должен дать ордер неверного размера.
-        if dec(ins.get("ctVal")) is None or dec(ins.get("ctMult") or "1") is None or dec(ins.get("lotSz")) is None \
-                or dec(ins.get("minSz")) is None:
+        if contract_usd(ins, last) is None or dec(ins.get("lotSz")) is None or dec(ins.get("minSz")) is None:
             return self._skip("bad_params", f"{inst}: неверные параметры бумаги в каталоге OKX")
         sz = contract_size(ins, notional, last)
         if sz <= 0:
@@ -2660,14 +2701,15 @@ class Trader:
         ins = self.instruments().get(inst, {})
         px = num(p.get("avgPx")) or num(order.get("avgPx"))
         mark = num(p.get("markPx")) or self.okx.ticker(inst)
-        if not (px > 0 and mark > 0 and abs(px / mark - 1) <= ADOPT_TOL):
-            self.event(f"{inst}: своя позиция без записи, но цена входа {px} не сходится с рынком {mark} — "
-                       "не принимаю, проверьте позицию в OKX")
+        size = float(size_of(p.get("pos")))
+        if not (px > 0 and mark > 0 and abs(px / mark - 1) <= ADOPT_TOL and size > 0):
+            # Объём — мусор (запись с объёмом 0 загрузка отбросила бы) — тоже не принимаем.
+            self.event(f"{inst}: своя позиция без записи, но цена входа {px} не сходится с рынком {mark} "
+                       f"или объём {p.get('pos')!s:.30} — не принимаю, проверьте позицию в OKX")
             # Своя, но не принята: пока она есть — новых входов нет (иначе у бота
             # было бы две позиции, а эту он считал бы ручной).
             self.st.setdefault("own_unknown", {})[inst] = self.clock()
             return False
-        size = float(size_of(p.get("pos")))
         in_usd = str(ins.get("ctValCcy", "")).upper() in ("USD", "USDC", "USDT")
         ct = num(ins.get("ctVal")) * num(ins.get("ctMult"), 1.0)
         opened = int(num(order.get("fillTime")) or num(order.get("cTime")) or self.clock())

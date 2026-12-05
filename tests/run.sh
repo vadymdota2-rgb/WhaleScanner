@@ -61,6 +61,8 @@ python3 tests/autotrade_live_test.py
 python3 tests/autotrade_live_security_test.py
 python3 tests/autotrade_live_props_test.py
 python3 tests/autotrade_live_edges_test.py
+python3 tests/autotrade_policy_test.py
+python3 tests/autotrade_fuzz_test.py
 
 [ -n "${FULL:-}" ] || exit 0
 

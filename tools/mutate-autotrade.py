@@ -17,7 +17,7 @@ PATH = os.path.join(ROOT, "tools", "autotrade_live.py")
 CORE_PATH = os.path.join(ROOT, "tools", "autotrade_core.py")  # отбор трейдеров, размер по ликвидации, база — общие с бэктестом
 RP_PATH = os.path.join(ROOT, "tools", "autotrade_replay.py")    # бэктест-повтор по правилам живого бота
 TESTS = ["tests/autotrade_live_test.py", "tests/autotrade_live_security_test.py", "tests/autotrade_live_props_test.py",
-         "tests/autotrade_replay_test.py", "tests/autotrade_core_test.py", "tests/autotrade_live_edges_test.py"]
+         "tests/autotrade_replay_test.py", "tests/autotrade_core_test.py", "tests/autotrade_live_edges_test.py", "tests/autotrade_policy_test.py"]
 ENV = {**os.environ, "AUTOTRADE_PROPS": "400", "AUTOTRADE_FUZZ": "400", "AUTOTRADE_SCALE_ROWS": "20000",
        "PYTHONDONTWRITEBYTECODE": "1"}
 # Свеча «по началу» в повторе: все запросы свечи — ровно на её начале
@@ -26,6 +26,24 @@ ENV = {**os.environ, "AUTOTRADE_PROPS": "400", "AUTOTRADE_FUZZ": "400", "AUTOTRA
 EQUIV: set[str] = {"повтор: свеча — по началу"}
 
 MUTS = [
+    ("    except (ValueError, RecursionError):\n        # RecursionError", "    except ValueError:\n        # RecursionError",
+     "фаззинг: сверхглубокий JSON — ошибка ответа, не падение"),
+    ("    return one if CONTRACT_USD_MIN <= one <= CONTRACT_USD_MAX else None", "    return one",
+     "фаззинг: стоимость контракта — правдоподобная"),
+    ("        qty = min(qty, cap)", "        pass", "фаззинг: не больше предела рыночного ордера"),
+    ("                    if old is not None and any(r.get(k) != old.get(k) for k in CONTRACT_KEYS):", "                    if False:",
+     "фаззинг: размер контракта в каталоге не меняется"),
+    ('        q = min(size_of(o.get("accFillSz")), ordered) if ordered > 0 else size_of(o.get("accFillSz"))',
+     '        q = size_of(o.get("accFillSz"))', "фаззинг: исполнение подстройки — не больше заказанного"),
+    ("        if q <= 0 or cur <= 0 or (not add and q >= cur):", "        if q <= 0 or cur <= 0 or (not add and q > cur):",
+     "фаззинг: убавка на весь объём — не запись с нулём"),
+    ("            q = min(q, asked) if asked > 0 else q", "            pass", "фаззинг: исполнение выхода — не больше заказанного"),
+    ("        if not (px > 0 and mark > 0 and abs(px / mark - 1) <= ADOPT_TOL and size > 0):",
+     "        if not (px > 0 and mark > 0 and abs(px / mark - 1) <= ADOPT_TOL):", "фаззинг: подхват — объём не мусор"),
+    ("            pos = round_step(pos, lot, ROUND_DOWN)   # объём записи", "            pass   # объём записи",
+     "фаззинг: объём с биржи — по шагу бумаги"),
+    ("        diff = round_step(target, lot, ROUND_DOWN) - round_step(cur, lot, ROUND_DOWN)",
+     "        diff = round_step(target, lot, ROUND_DOWN) - cur", "фаззинг: подстройка — кратна шагу"),
     ("            self._shrink(op, size_of(live[0].get(\"pos\")))\n", "", "объём бота — не больше позиции на бирже"),
     ("        if now - num(op.setdefault(\"short_at\", now), now) < SHORT_CONFIRM_MS:", "        if False:",
      "объём бота: меньше на бирже — только через минуту"),
@@ -201,8 +219,8 @@ MUTS = [
     ("\n    sz = (qty / step).to_integral_value(rounding=ROUND_DOWN) * step",
      "\n    sz = (qty / step).to_integral_value(rounding=ROUND_CEILING) * step", "размер — вниз по шагу бумаги"),
     ("    return sz if sz >= min_sz else Decimal(0)", "    return sz", "размер — не меньше минимального ордера"),
-    ("in_usd = str(ins.get(\"ctValCcy\", \"\")).upper() in (\"USD\", \"USDC\", \"USDT\")\n    qty",
-     "in_usd = False\n    qty", "контракт в долларах"),
+    ("in_usd = str(ins.get(\"ctValCcy\", \"\")).upper() in (\"USD\", \"USDC\", \"USDT\")\n    one",
+     "in_usd = False\n    one", "контракт в долларах"),
     # Ревизия: ни второго рыночного ордера, ни чужой позиции за свою
     ("        if self.st.get(\"entering\"):\n            return self._skip(\"entering\"", "        if False:\n            return self._skip(\"entering\"",
      "вход не подтверждён — новых нет"),
@@ -237,7 +255,8 @@ MUTS = [
     ('        if s["side"] * (last * scale / s["ref_px"] - 1) > COPY_CHASE + PX_EPS:', '        if s["side"] * (last * scale / s["ref_px"] - 1) > COPY_CHASE:', "копия: ровно 0,5 % — можно"),
     ('        if s["side"] * (last * scale / s["ref_px"] - 1) > COPY_CHASE + PX_EPS:', '        if (last * scale / s["ref_px"] - 1) > COPY_CHASE + PX_EPS:', "копия: шорт — цена не ниже его входа × 0,995"),
     ('        if inst in {str(p.get("instId")) for p in self.positions}:', '        if False:', "ручная позиция на бумаге — не входим"),
-    ('                or dec(ins.get("minSz")) is None:', '                or False:', "мусор в каталоге — не входим"),
+    ('        if contract_usd(ins, last) is None or dec(ins.get("lotSz")) is None or dec(ins.get("minSz")) is None:',
+     '        if False:', "мусор в каталоге — не входим"),
     ('"why": "ликвидация" if str(h.get("type")) in ("3", "4")\n                 else "трейдер вышел" if isinstance(op.get("exit"), dict) else "закрыта",', '"why": "ликвидация" if str(h.get("type")) in ("3", "4")\n                 else "закрыта",', "выход вслед за трейдером — «трейдер вышел»"),
     ('"ликвидация" if str(h.get("type")) in ("3", "4")', '"ликвидация" if False', "ликвидация OKX — «ликвидация» в сделке"),
     ('        if self.clock() - num(op.get("opened")) < 60_000:\n            return  # биржа', '        if False:\n            return  # биржа', "только что открытая — биржа ещё не показала"),
@@ -284,10 +303,11 @@ MUTS = [
     ('        return out, max(0.0, num(got["marginSummary"].get("accountValue")))', '        return out, 0.0', "его капитал — с Hyperliquid"),
     ('max(0.0, num(lv_.get("value"))) if isinstance(lv_, dict) else 0.0,', '0.0,', "его плечо — с Hyperliquid"),
     ('"td": "isolated" if p.get("mgnMode") == "isolated" else "cross",', '"td": "cross",', "подхват — режим маржи позиции"),
-    ('        diff = round_step(target, lot, ROUND_DOWN) - cur', '        diff = round_step(target, lot, ROUND_CEILING) - cur', "копия — объём вниз по шагу"),
+    ('        diff = round_step(target, lot, ROUND_DOWN) - round_step(cur, lot, ROUND_DOWN)',
+     '        diff = round_step(target, lot, ROUND_CEILING) - round_step(cur, lot, ROUND_DOWN)', "копия — объём вниз по шагу"),
     ('or abs(diff) < cur * Decimal(repr(COPY_MIN_STEP)):', ':', "копия — мелочь (меньше 5 %) не гоняем"),
     ('        if now - num(cp.get("tried")) < MAKER_WAIT_MS:\n            return "wait"', '        if False:\n            return "wait"', "копия — подстройка не чаще раза в 20 с"),
-    ('        cp["pending"] = {"cl": cl, "add": add, "at": now}\n', '', "подстройка: метка ордера — в запись до отправки"),
+    ('        cp["pending"] = {"cl": cl, "add": add, "at": now, "sz": fmt_dec(abs(diff))}\n', '', "подстройка: метка ордера — в запись до отправки"),
     ('                if okx_answered(e):\n                    cp.pop("pending", None)', '                if False:\n                    cp.pop("pending", None)', "подстройка: отказ биржи — ордера нет"),
     ('        if isinstance(cp.get("pending"), dict) and not self._resize_pending(op):', '        if False:', "подстройка: сначала — итог прошлого ордера"),
     ('        elif not o.get("state") and self.clock() - num(p.get("at")) < 600_000:\n            return False', '        elif False:\n            return False', "подстройка: ордер не найден — ждём 10 минут"),
@@ -458,6 +478,12 @@ RP_MUTS = [
 ]
 
 CORE_MUTS = [
+    ("    ctx.minimum_version = max(ctx.minimum_version, ssl.TLSVersion.TLSv1_2)", "    pass", "транспорт: TLS не старше 1.2"),
+    ("    ctx.verify_mode = ssl.CERT_REQUIRED", "    ctx.verify_mode = ssl.CERT_OPTIONAL", "транспорт: сертификат обязателен"),
+    ("    return urllib.request.build_opener(urllib.request.ProxyHandler({}), no_redirect,",
+     "    return urllib.request.build_opener(no_redirect,", "транспорт: прокси из окружения не берётся"),
+    ("        except (ValueError, RecursionError):   # не JSON", "        except ValueError:   # не JSON",
+     "бэктест: сверхглубокий JSON — как ошибка OKX"),
     ("    room = limit - (limit // 2 if alive and ep in OKX_TRADE_PATHS and not trade else 0)", "    room = limit",
      "учёт OKX: половина пути торговли — ей"),
     ("    ok = bool(OKX_PATH.fullmatch(ep)) and (trade or used + 1 <= room)", "    ok = bool(OKX_PATH.fullmatch(ep)) and used + 1 <= room",

@@ -53,7 +53,7 @@ class NetTest(unittest.TestCase):
             def urlopen(req: Any, timeout: float, answer: object = answer) -> Reply:
                 seen.append((req.full_url, req.get_header("User-agent"), timeout))
                 return Reply(json.dumps(answer).encode())
-            with mock.patch.object(core.urllib.request, "urlopen", urlopen):
+            with mock.patch.object(core.OPENER, "open", urlopen):
                 self.assertEqual(core.okx_public("/api/v5/x", {"a": 1}), want)
         self.assertEqual(seen[0], ("https://www.okx.com/api/v5/x?a=1", "Mozilla/5.0 (compatible; backtest)", 20))
         with mock.patch.object(rp.core, "okx_public", return_value=[7]) as pub:
@@ -1158,6 +1158,87 @@ class DroppedTraderTest(base.Base):
         self.assertTrue(tr.cl_id("in", self.now).endswith("000"), "номер — по кругу, три цифры")
 
 
+class FuzzFindingsTest(base.Base):
+    """Находки фаззинга (autotrade_fuzz_test.py, 05.12.2026) — каждая точным случаем."""
+
+    def test_deep_json_is_not_a_crash(self) -> None:
+        deep = b"[" * 100_000 + b"]" * 100_000
+        with self.assertRaises(lv.OkxError) as e:
+            lv._read_json(Reply(deep), lv.MAX_REPLY)
+        self.assertEqual(e.exception.code, "json")
+        with mock.patch.object(core.OPENER, "open", return_value=Reply(deep)), mock.patch.object(core, "okx_budget_path", None):
+            self.assertIsNone(core.okx_public("/api/v5/public/instruments", {}))
+
+    def test_contract_value_must_be_plausible(self) -> None:
+        ins = {"ctVal": "10", "ctMult": "1", "lotSz": "1", "minSz": "1"}
+        self.assertEqual(lv.contract_usd(ins, 0.5), Decimal("5.0"))
+        self.assertEqual(lv.contract_size(ins, 5000.0, 0.5), Decimal(1000))
+        for bad in ({**ins, "ctVal": "1e-30"}, {**ins, "ctVal": "1e15"}, {**ins, "ctMult": "x"}):
+            self.assertIsNone(lv.contract_usd(bad, 0.5), bad)
+            self.assertEqual(lv.contract_size(bad, 5000.0, 0.5), 0, "испорченный каталог — ордера нет")
+        self.assertIsNone(lv.contract_usd(ins, float("nan")))
+        self.assertEqual(lv.contract_usd({**ins, "ctValCcy": "USD", "ctVal": "100"}, 99.0), Decimal(100), "контракт в долларах")
+        self.assertEqual(lv.contract_size({**ins, "maxMktSz": "300"}, 5000.0, 0.5), Decimal(300), "не больше предела рыночного")
+        self.assertEqual(lv.contract_size(ins, float("inf"), 0.5), 0)
+
+    def test_bad_contract_skips_entry(self) -> None:
+        tr = self.go()
+        self.ex.instr["BTC-USDT-SWAP"]["ctVal"] = "1e-30"
+        self.opened(tr)
+        self.assertEqual((self.market_orders(), self.state()["last_skip"]["code"]), ([], "bad_params"))
+
+    def test_catalog_contract_size_does_not_change(self) -> None:
+        tr = self.go()
+        self.assertEqual(tr.instruments()["BTC-USDT-SWAP"]["ctVal"], "0.01")
+        self.ex.instr["BTC-USDT-SWAP"] = {**self.ex.instr["BTC-USDT-SWAP"], "ctVal": "0.00001", "minSz": "0.1"}
+        tr.instr_at = 0
+        got = tr.instruments()["BTC-USDT-SWAP"]
+        self.assertEqual((got["ctVal"], got["minSz"]), ("0.01", "0.1"), "размер контракта — прежний, остальное — новое")
+        self.assertTrue(any("другой размер контракта" in e for e in tr.st["events"]))
+
+    def test_fill_never_more_than_ordered(self) -> None:
+        tr = self.go()
+        self.opened(tr)
+        op = tr.st["opens"][0]
+        self.assertTrue(tr._resize_fill(op, {"accFillSz": "1e12", "avgPx": "100000"}, True, Decimal(10)))
+        self.assertEqual(op["size"], 60.0, "долив — не больше заказанного")
+        self.assertFalse(tr._resize_fill(op, {"accFillSz": "60", "avgPx": "100000"}, False, Decimal(0)),
+                         "убавка на весь объём — закрытие запишет сверка, не запись с нулём")
+        self.assertTrue(tr._resize_fill(op, {"accFillSz": "1e12", "avgPx": "100000"}, False, Decimal(20)))
+        self.assertEqual(op["size"], 40.0, "убавка — не больше заказанного")
+        op["exit"] = {"at": self.now, "tried": 0, "why": "x", "ids": ["wtex1"], "sz": {"wtex1": "40"}}
+        with mock.patch.object(tr.okx, "get_order", return_value={"state": "filled", "accFillSz": "1e12", "avgPx": "1"}):
+            got = tr._exit_fills(op)
+        self.assertEqual(got[0] if got else None, Decimal(40), "выход — не больше заказанного")
+        op["exit"]["sz"] = "порча"
+        with mock.patch.object(tr.okx, "get_order", return_value={"state": "filled", "accFillSz": "7", "avgPx": "1"}):
+            got = tr._exit_fills(op)
+        self.assertEqual(got[0] if got else None, Decimal(7), "заказ неизвестен — как есть")
+
+    def test_adopt_refuses_garbage_size(self) -> None:
+        tr = self.go()
+        p = {"instId": "BTC-USDT-SWAP", "pos": 10**20, "posSide": "net", "avgPx": "100000", "markPx": "100000"}
+        self.assertFalse(tr.adopt(p, {"ordId": "1"}))
+        self.assertIn("BTC-USDT-SWAP", tr.st["own_unknown"])
+        self.assertTrue(any("или объём" in e for e in tr.st["events"]))
+
+    def test_sizes_stay_on_the_lot(self) -> None:
+        tr = self.go()
+        self.opened(tr)
+        op = tr.st["opens"][0]
+        op["short_at"] = self.now - base.MIN
+        tr._shrink(op, Decimal("30.005"))
+        self.assertEqual(op["size"], 30.0, "объём с биржи — по шагу бумаги (0,01 — вниз)")
+        unknown = {**op, "inst": "NOPE-USDT-SWAP", "short_at": self.now - base.MIN}
+        tr._shrink(unknown, Decimal("20.005"))
+        self.assertEqual(unknown["size"], 20.005, "бумаги нет в каталоге — шаг неизвестен, как на бирже")
+        op["size"] = 12.279999999999998   # запись сошла с шага
+        self.ex.bid["BTC-USDT-SWAP"] = self.ex.ask["BTC-USDT-SWAP"] = 100_000.0
+        self.assertEqual(tr._copy_resize(op, 36.84), "done")
+        add = self.market_orders()[-1]
+        self.assertEqual(add["sz"], "24.57", "ордер — кратный шагу: 36,84 − 12,27")
+
+
 class OkxBudgetTest(unittest.TestCase):
     """Публичные запросы OKX с адреса сервера (правило владельца 05.12.2026:
     «в приоритете запросы на OKX для автоторговли»): служба не ждёт и только
@@ -1209,7 +1290,7 @@ class OkxBudgetTest(unittest.TestCase):
         """Бэктест ждёт места по пути (окно — 2 с); не дождался — запроса нет
         (None — как ошибка OKX: бэктест берёт кеш); учёта нет — запрос идёт."""
         ep = "/api/v5/public/funding-rate-history"
-        with mock.patch.object(core.urllib.request, "urlopen", side_effect=lambda *_a, **_k: Reply(b'{"code":"0","data":[1]}')) as op:
+        with mock.patch.object(core.OPENER, "open", side_effect=lambda *_a, **_k: Reply(b'{"code":"0","data":[1]}')) as op:
             self.assertEqual(core.okx_public(ep, {"instId": "BTC-USDT-SWAP"}), [1], "учёта нет — как раньше")
             core.okx_budget_path = self.path
             with mock.patch.object(core, "okx_take", side_effect=[False, False, True]) as take, \

@@ -11,7 +11,9 @@ import math
 import os
 import re
 import sqlite3
+import ssl
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterable
@@ -483,6 +485,37 @@ def okx_wait(ep: str, tries: int = 40, pause: float = 0.25) -> bool:
     return False
 
 
+# ── транспорт: напрямую, без перенаправлений, TLS не старше 1.2 ──────────────
+
+def tls_context() -> ssl.SSLContext:
+    """TLS к биржам: сертификат и имя сервера проверяются, версия — не старше
+    1.2 независимо от системного конфига OpenSSL (на Debian 13 системный
+    минимум — MINIMUM_SUPPORTED)."""
+    ctx = ssl.create_default_context()
+    ctx.minimum_version = max(ctx.minimum_version, ssl.TLSVersion.TLSv1_2)
+    ctx.check_hostname = True
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    return ctx
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Перенаправление — отказ (взломанный или подменённый ответ не уведёт
+    запрос на чужой или внутренний адрес)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        raise urllib.error.URLError(f"перенаправление на {urllib.parse.urlsplit(newurl).netloc} — отказ")
+
+
+def direct_opener(no_redirect: urllib.request.HTTPRedirectHandler) -> urllib.request.OpenerDirector:
+    """«Открывалка» к биржам: прокси из окружения не берётся (пустой
+    ProxyHandler), перенаправления — отказ (no_redirect), TLS — tls_context."""
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), no_redirect,
+                                       urllib.request.HTTPSHandler(context=tls_context()))
+
+
+OPENER = direct_opener(NoRedirect())
+
+
 def okx_public(path: str, params: dict[str, Any]) -> object:
     """GET публичного API OKX (ключ не нужен) → data; ошибка OKX — None.
     Сначала — общий учёт OKX сервера (торговле — в первую очередь): места
@@ -492,8 +525,11 @@ def okx_public(path: str, params: dict[str, Any]) -> object:
     url = OKX_API + path + "?" + urllib.parse.urlencode(params)
     # Без своего User-Agent OKX отвечает 403 стандартному urllib.
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; backtest)"})
-    with urllib.request.urlopen(req, timeout=20) as r:
-        got = json.loads(r.read(16 << 20))
+    with OPENER.open(req, timeout=20) as r:
+        try:
+            got = json.loads(r.read(16 << 20))
+        except (ValueError, RecursionError):   # не JSON или сверхглубокая вложенность — как ошибка OKX
+            return None
     return got.get("data") if isinstance(got, dict) and str(got.get("code")) == "0" else None
 
 
