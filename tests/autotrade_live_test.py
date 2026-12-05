@@ -2403,6 +2403,8 @@ class CopyTest(Base):
         tr = self.go()
         tr.step()
         his = 5 * 10**8
+        # Позиция у него есть (Hyperliquid подтвердил бы) — не входим только потому, что он не отобран.
+        self.book["0xz"], self.book_acct["0xz"] = {"BTC": [0.5, 100_000.0, 10]}, 20_000.0
         tr.watch[("BTC", 1, "0xz")] = {"coin": "BTC", "side": 1, "ts": self.now, "wallet": "0xz", "ref_px": 100_000.0,
                                        "copy": {"wallet": "0xz", "his0": his, "his_now": his, "ts": self.now, "lev": 10,
                                                 "acct": 20_000 * lv.NANOS, "px": 100_000.0}}

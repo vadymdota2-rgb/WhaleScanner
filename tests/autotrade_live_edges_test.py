@@ -1126,6 +1126,7 @@ class DroppedTraderTest(base.Base):
         self.assertEqual(self.open()["size"], 50.0)
         tr.refresh_leaders = lambda: None   # type: ignore[method-assign]
         tr.leaders, tr.picked = {}, {}      # выпал из отбора
+        tr.scan_pos = dict(tr.scan_pos)     # память опроса — как у службы (стёртое — правда стёрто)
         self.his("0xt", "BTC", 0.5, 0.5, "B", 100_000.0)   # долил вдвое
         self.step(tr)
         self.assertEqual(self.open()["size"], 100.0, "долив — вслед за ним, хоть он и не отобран")
