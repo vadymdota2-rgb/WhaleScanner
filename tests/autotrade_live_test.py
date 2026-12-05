@@ -2368,14 +2368,17 @@ class CopyTest(Base):
         self.step(tr)
         self.assertEqual(len(self.market_orders()), 1, "изолированная — без стоп-крана")
         # У трейдера кросс и изолированная: стоп-кран закрывает только кросс.
+        # Изолированная — первой в записи: её шаг идёт раньше, когда кросс
+        # ещё открыт и сумма за пределом, — она всё равно остаётся.
         self.reset()
         self.cross.add("0xt")
         tr = self.go()
-        self.his("0xt", "BTC", 0, 1.0, "B", 100_000.0, ago=MIN, lev=20)
-        tr.step()
         self.his("0xt", "STX", 0, 10_000.0, "B", 0.5, ago=MIN, lev=20)
+        tr.step()
+        self.his("0xt", "BTC", 0, 1.0, "B", 100_000.0, ago=MIN, lev=20)
         self.step(tr)
-        next(o for o in tr.st["opens"] if o["inst"] == "STX-USDT-SWAP")["td"] = "isolated"
+        self.assertEqual([o["inst"] for o in tr.st["opens"]], ["STX-USDT-SWAP", "BTC-USDT-SWAP"])
+        tr.st["opens"][0]["td"] = "isolated"
         upl = {"BTC-USDT-SWAP": "-22000.5", "STX-USDT-SWAP": "-1000"}
         for p in self.ex.pos:
             p["upl"] = upl[p["instId"]]
