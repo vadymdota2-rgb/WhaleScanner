@@ -1154,6 +1154,23 @@ class DroppedTraderTest(base.Base):
         self.assertEqual((len(self.market_orders()), self.state()["opens"]), (n, []), "выпал и копий нет — не входим")
         self.assertNotIn("0xt", tr.scan_pos, "и не опрашиваем")
 
+    def test_no_exit_by_time_even_past_the_filter(self) -> None:
+        """«Не дольше 10 дней» — только фильтр отбора: трейдер держит дольше (и
+        из-за этого выпал из отбора) — сидим с ним до упора, выходим только с ним."""
+        tr = self.go()
+        self.opened(tr)
+        n = len(self.market_orders())
+        tr.refresh_leaders = lambda: None   # type: ignore[method-assign]
+        tr.leaders, tr.picked = {}, {}      # держит дольше 10 дней — фильтр его больше не пропускает
+        for _ in range(15):
+            self.step(tr, 86_400_000)       # 15 суток — он держит
+        self.assertEqual((len(self.market_orders()), self.open()["size"]), (n, 50.0), "выхода по времени нет")
+        self.assertGreater(lv.core.TRADER_MAX_HOLD_MS, 0)
+        self.his("0xt", "BTC", 0.5, 0.5, "A", 100_000.0)   # вышел — и мы
+        self.step(tr)
+        self.assertIsNone(self.open())
+        self.assertEqual(self.trades()[-1]["why"], "трейдер вышел")
+
     def test_order_tags_unique_within_one_millisecond(self) -> None:
         tr = self.go()
         a, b = tr.cl_id("ex", self.now), tr.cl_id("ex", self.now)
