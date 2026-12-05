@@ -26,6 +26,14 @@ ENV = {**os.environ, "AUTOTRADE_PROPS": "400", "AUTOTRADE_FUZZ": "400", "AUTOTRA
 EQUIV: set[str] = {"повтор: свеча — по началу"}
 
 MUTS = [
+    ('    if hl_budget_path is not None and hl_take(hl_budget_path, hl_weight(payload), True, now_ms()) is False:', '    if False:', "бюджет HL: выбран целиком — запроса нет"),
+    ('    reserve = min(HL_RESERVE_MAX, max(HL_RESERVE_MIN, 2 * auto_used)) if alive else 0', '    reserve = 0', "бюджет HL: резерв автоторговли"),
+    ('    return min(HL_SERVER_PER_MINUTE - reserve - (total - auto_used), HL_SERVER_PER_MINUTE - total)', '    return HL_SERVER_PER_MINUTE - reserve - (total - auto_used)', "бюджет HL: остальным — не больше остатка всего бюджета"),
+    ('total + weight <= HL_SERVER_PER_MINUTE if autotrade', 'True if autotrade', "бюджет HL: служба — не больше бюджета сервера"),
+    ('    alive = at <= now_ms and now_ms - at < HL_ALIVE_MS', '    alive = at <= now_ms', "бюджет HL: служба молчит — резерва нет"),
+    ('            hl_take(hl_budget_path, 0, True, now_ms())', '            pass', "бюджет HL: признак жизни службы"),
+    ('    return 2 if payload.get("type") in HL_LIGHT else 20', '    return 20', "бюджет HL: вес лёгких запросов"),
+    ('        if t is None or a is None or not 0 <= a <= t <= HL_CELL_MAX:', '        if t is None or a is None:', "бюджет HL: порча ячейки — вон"),
     ('    return d.copy_abs() if d.is_finite() and d.copy_abs() <= DEC_MAX else Decimal(0)', '    return abs(d) if d.is_finite() and abs(d) <= DEC_MAX else Decimal(0)', "мусорный объём (1e999999999999) — 0, а не исключение"),
     ('            if not szi.is_finite() or szi.copy_abs() > DEC_MAX:', '            if not szi.is_finite() or abs(szi) > DEC_MAX:', "позиция трейдера: абсурдный размер — мусор, а не исключение"),
     ('            if d is not None and d.is_finite() and d.copy_abs() <= DEC_MAX:', '            if d is not None and d.is_finite() and abs(d) <= DEC_MAX:', "позиции с прошлого опроса: абсурд — мимо, а не исключение"),

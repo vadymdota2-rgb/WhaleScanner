@@ -497,6 +497,8 @@ class OwnerAndMainTest(base.Base):
         self.assertIn(f"служба заняла больше {lv.RSS_MAX_MB} МБ — перезапуск", events)
         self.assertEqual(tr.st["error"], "шаг упал")
         friends.close.assert_called_once()
+        with open(os.path.join(self.dir, lv.HL_BUDGET_FILE), encoding="utf-8") as f:
+            self.assertGreater(json.load(f)["auto_at"], 0, "признак жизни службы — в общем учёте Hyperliquid")
 
     def test_main_loop_restart_without_own_trader(self) -> None:
         """Своего счёта нет (ключ не принят), друзья есть: круг без очистки —
@@ -617,6 +619,71 @@ class ReplayEdgeTest(rbase.ReplayBase):
         a = run.call_args.args[0]
         self.assertTrue(os.path.isdir(a.out), "нет --out — отчёт во временный каталог")
         os.rmdir(a.out)
+
+
+class HlBudgetTest(unittest.TestCase):
+    """Общий бюджет Hyperliquid на сервер (правило владельца 05.12.2026:
+    служба — в первую очередь, остаток — боту и API Wallet-Tracker): то же
+    правило, что в hl_budget.h и wt_hl_budget.py, — по общим случаям."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = os.path.join(self.tmp.name, lv.HL_BUDGET_FILE)
+        patch = mock.patch.object(lv, "hl_budget_path", None)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_shared_cases(self) -> None:
+        with open(os.path.join(ROOT, "tests", "hl_budget_cases.json"), encoding="utf-8") as f:
+            cases = json.load(f)["cases"]
+        self.assertGreaterEqual(len(cases), 15)
+        for c in cases:
+            out, ok, left = lv.hl_decide(c["led"], c["weight"], c["autotrade"], c["now_ms"])
+            self.assertEqual((ok, left, out), (c["ok"], c["left"], c["after"]), c["name"])
+
+    def test_weights(self) -> None:
+        self.assertEqual(lv.hl_weight({"type": "clearinghouseState", "user": "0x1"}), 2)
+        self.assertEqual(lv.hl_weight({"type": "candleSnapshot"}), 20)
+        self.assertEqual(lv.hl_weight({}), 20)
+
+    def test_ledger_file(self) -> None:
+        now = 1_800_000_000_000
+        self.assertTrue(lv.hl_take(self.path, 2, True, now))
+        self.assertTrue(lv.hl_take(self.path, 1000, False, now + 10))
+        self.assertFalse(lv.hl_take(self.path, 31, False, now + 20), "остальным — не больше бюджета минус резерв")
+        self.assertTrue(lv.hl_take(self.path, 20, True, now + 30), "службе — можно")
+        with open(self.path, encoding="utf-8") as f:
+            led = json.load(f)
+        self.assertEqual(led, {"auto_at": now + 30, "sec": {str(now // 1000): [1022, 22]}})
+        self.assertEqual(os.stat(self.path).st_mode & 0o007, 0, "чужим — ни читать, ни писать")
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write("{не json")
+        self.assertTrue(lv.hl_take(self.path, 20, False, now), "порча — учёт с нуля")
+        self.assertIsNone(lv.hl_take(os.path.join(self.tmp.name, "нет", "x.json"), 2, True, now), "нет каталога — без учёта")
+        with mock.patch.object(lv.os, "pwrite", side_effect=OSError(28, "нет места")):
+            self.assertIsNone(lv.hl_take(self.path, 2, True, now), "не записать — без учёта")
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write("x" * ((1 << 20) + 70000))
+        self.assertTrue(lv.hl_take(self.path, 2, True, now), "огромный файл — читаем не больше 1 МБ: порча, с нуля")
+
+    def test_hl_info_respects_budget(self) -> None:
+        """Бюджет сервера выбран целиком — запроса к Hyperliquid нет (как сбой);
+        учёта нет — запрос идёт; есть — вес записан."""
+        now = lv.now_ms()
+        with open(self.path, "w", encoding="utf-8") as f:
+            json.dump({"auto_at": now, "sec": {str(now // 1000): [lv.HL_SERVER_PER_MINUTE, 0]}}, f)
+        with mock.patch.object(lv, "hl_budget_path", self.path), mock.patch.object(lv._OPENER, "open") as op, \
+                self.assertRaises(lv.OkxError) as e:
+            lv.hl_info({"type": "clearinghouseState", "user": "0x1"})
+        self.assertEqual(e.exception.code, "hl_budget")
+        op.assert_not_called()
+        os.remove(self.path)
+        with mock.patch.object(lv, "hl_budget_path", self.path), \
+                mock.patch.object(lv._OPENER, "open", return_value=Reply(b"{}")):
+            self.assertEqual(lv.hl_info({"type": "clearinghouseState", "user": "0x1"}), {})
+        with open(self.path, encoding="utf-8") as f:
+            self.assertEqual(sum(v[1] for v in json.load(f)["sec"].values()), 2, "вес службы — в учёте")
 
 
 if __name__ == "__main__":

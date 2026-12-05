@@ -222,6 +222,24 @@ journalctl -u whale-autotrade --since "-6 hour" --no-pager | grep -v -iE 'key|se
 `no_price`, `bad_params`, `min_size`, `tick`, `no_equity` — бумага или счёт
 не подходят.
 
+## 4б. Бюджет Hyperliquid сервера — кто сколько тратит
+
+```bash
+python3 - <<'PY'
+import json, os, time
+d = os.environ.get("WT_AUTOTRADE_DIR") or os.path.expanduser("~/WalletTracker/autotrade_data")
+led = json.load(open(os.path.join(d, "hl_budget.json"), encoding="utf-8"))
+now = int(time.time())
+cells = [v for k, v in led.get("sec", {}).items() if now - 60 < int(k) <= now]
+total, auto = sum(v[0] for v in cells), sum(v[1] for v in cells)
+print("за минуту: всего", total, "из 1150; автоторговля", auto, "; бот и API", total - auto)
+print("служба жива:", time.time() * 1000 - led.get("auto_at", 0) < 120_000)
+PY
+```
+
+Ожидается: служба жива; всего — не больше 1150. Файла нет — бот пишет в
+журнал «общий учёт бюджета недоступен» и живёт на своём пределе 850.
+
 ## 5. Бэктест руками — не запускать
 
 Его считает служба ночью и по кнопке «Пересчитать сейчас» (шаг 6); второй

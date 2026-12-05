@@ -1,4 +1,5 @@
 #include "hyperliquid.h"
+#include "hl_budget.h"
 #include "wallets.h"
 #include "ranking.h"
 
@@ -61,7 +62,10 @@ constexpr long long HL_SILENCE_TIMEOUT_SEC = 120;
 constexpr int HL_RECONNECT_MIN_SEC = 1;
 constexpr int HL_RECONNECT_MAX_SEC = 60;
 
-constexpr int HL_BUDGET_PER_MINUTE = 1150;
+// Свой предел, только когда общий учёт сервера (hl_budget.h) недоступен: с
+// запасом для автоторговли и API Wallet-Tracker (с учётом — сколько
+// оставят они: автоторговля — в первую очередь).
+constexpr int HL_BUDGET_PER_MINUTE = 850;
 constexpr int HL_WEIGHT_USER_FILLS = 20;
 constexpr int HL_WEIGHT_META = 20;
 constexpr int HL_WEIGHT_FUNDING_HIST = 80;
@@ -314,8 +318,24 @@ std::mutex g_budgetMutex;
 long long g_budgetWindow = 0;
 int g_budgetSpent = 0;
 
+// Общий учёт сервера (правило владельца 05.12.2026: бюджет Hyperliquid — в
+// первую очередь автоторговле, остаток — остальным): -1 — недоступен.
+int sharedBudget(int weight, long long* left) {
+    static const std::string path = hlbudget::ledgerPath();
+    static std::atomic<bool> warned{false};
+    const long long nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    const int r = hlbudget::take(path, weight, false, nowMs, left);
+    if (r < 0 && !warned.exchange(true))
+        std::cout << "[HL] общий учёт бюджета недоступен (" << path << ") — свой предел " << HL_BUDGET_PER_MINUTE
+                  << " в минуту" << std::endl;
+    return r;
+}
+
 bool spendBudget(int weight, bool = false) {
     std::lock_guard<std::mutex> l(g_budgetMutex);
+    const int shared = sharedBudget(weight, nullptr);
+    if (shared >= 0) return shared == 1;
     long long minute = nowSec() / 60;
     if (minute != g_budgetWindow) { g_budgetWindow = minute; g_budgetSpent = 0; }
     if (g_budgetSpent + weight > HL_BUDGET_PER_MINUTE) return false;
@@ -325,6 +345,8 @@ bool spendBudget(int weight, bool = false) {
 
 int budgetLeft() {
     std::lock_guard<std::mutex> l(g_budgetMutex);
+    long long left = 0;
+    if (sharedBudget(0, &left) >= 0) return static_cast<int>(std::max(0LL, left));
     long long minute = nowSec() / 60;
     if (minute != g_budgetWindow) { g_budgetWindow = minute; g_budgetSpent = 0; }
     return HL_BUDGET_PER_MINUTE - g_budgetSpent;

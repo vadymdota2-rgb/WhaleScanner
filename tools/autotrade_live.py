@@ -102,6 +102,7 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import fcntl
 import functools
 import gc
 import hashlib
@@ -274,9 +275,113 @@ def http_transport(method: str, url: str, headers: dict[str, str], body: bytes |
             raise OkxError(str(e.code), "HTTP") from None
 
 
+# ── общий бюджет Hyperliquid на сервер ──────────────────────────────────────
+# Правило владельца 05.12.2026: «бюджет HL в первую очередь идёт на
+# обслуживание автотрейдинга, а остаток — на остальные нужды». Лимит
+# Hyperliquid — 1200 единиц веса в минуту на адрес; его делят бот
+# WhaleScanner, API Wallet-Tracker и эта служба. Каждый запрос каждого из
+# них — в общий файл учёта (каталог модуля, hl_budget.json, под flock) за
+# последние 60 секунд. Правило — одно на три процесса (WhaleScanner
+# hl_budget.h, Wallet-Tracker wt_hl_budget.py; общие случаи в тестах):
+# служба тратит до всего бюджета сервера; остальные вместе — до него минус
+# резерв службы (её расход за минуту × 2, от 120 до 600), пока служба жива
+# (признак жизни — моложе 2 минут); не взятое ею — остальным сразу.
+HL_SERVER_PER_MINUTE = 1150   # все процессы сервера (лимит адреса 1200, запас 50)
+HL_RESERVE_MIN, HL_RESERVE_MAX = 120, 600
+HL_ALIVE_MS = 120_000
+HL_CELL_MAX = 100_000         # вес в ячейке больше — порча записи
+# Лёгкие запросы (вес 2 по документации Hyperliquid); остальные — 20.
+HL_LIGHT = frozenset({"clearinghouseState", "allMids", "l2Book", "orderStatus", "spotClearinghouseState", "exchangeStatus"})
+HL_BUDGET_FILE = "hl_budget.json"
+hl_budget_path: str | None = None   # main: файл учёта в каталоге модуля; None — без учёта
+
+
+def hl_weight(payload: dict[str, Any]) -> int:
+    """Вес запроса Hyperliquid: лёгкие — 2, остальные — 20."""
+    return 2 if payload.get("type") in HL_LIGHT else 20
+
+
+def _hl_int(v: object) -> int | None:
+    return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+
+def hl_other_room(total: int, auto_used: int, alive: bool) -> int:
+    """Сколько ещё можно остальным (не службе) по прочищенной записи."""
+    reserve = min(HL_RESERVE_MAX, max(HL_RESERVE_MIN, 2 * auto_used)) if alive else 0
+    # И не больше остатка всего бюджета: служба могла взять больше своего резерва.
+    return min(HL_SERVER_PER_MINUTE - reserve - (total - auto_used), HL_SERVER_PER_MINUTE - total)
+
+
+def hl_decide(led: object, weight: int, autotrade: bool, now_ms: int) -> tuple[dict[str, Any], bool, int]:
+    """Правило учёта: прочистить запись (старше 60 с и порча — вон), решить,
+    можно ли потратить weight, и если можно — записать. autotrade — запрос
+    службы (заодно её признак жизни). → (запись, можно, сколько ещё можно)."""
+    led = led if isinstance(led, dict) else {}
+    now_s = now_ms // 1000
+    keep: dict[str, list[int]] = {}
+    total = auto_used = 0
+    sec = led.get("sec")
+    for k, v in sec.items() if isinstance(sec, dict) else ():
+        if not (isinstance(k, str) and 0 < len(k) <= 12 and k.isascii() and k.isdigit()):
+            continue
+        if not (now_s - 60 < int(k) <= now_s and isinstance(v, list) and len(v) == 2):
+            continue
+        t, a = _hl_int(v[0]), _hl_int(v[1])
+        if t is None or a is None or not 0 <= a <= t <= HL_CELL_MAX:
+            continue
+        total, auto_used = total + t, auto_used + a
+        keep[k] = [t, a]
+    at = _hl_int(led.get("auto_at")) or 0
+    alive = at <= now_ms and now_ms - at < HL_ALIVE_MS
+    ok = weight >= 0 and (total + weight <= HL_SERVER_PER_MINUTE if autotrade
+                          else weight <= hl_other_room(total, auto_used, alive))
+    if ok and weight > 0:
+        cell = keep.setdefault(str(now_s), [0, 0])
+        cell[0] += weight
+        cell[1] += weight if autotrade else 0
+        total, auto_used = total + weight, auto_used + (weight if autotrade else 0)
+    out: dict[str, Any] = {"auto_at": now_ms if autotrade else at, "sec": keep}
+    left = HL_SERVER_PER_MINUTE - total if autotrade else hl_other_room(total, auto_used, alive)
+    return out, ok, left
+
+
+def hl_take(path: str, weight: int, autotrade: bool, now_ms: int) -> bool | None:
+    """Потратить weight через общий учёт: True — можно (записано), False —
+    нельзя, None — учёт недоступен (живём без него)."""
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o660)
+    except OSError:
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        raw = b""
+        while len(raw) <= 1 << 20:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            raw += chunk
+        try:
+            led: object = json.loads(raw)
+        except ValueError:
+            led = {}
+        out, ok, _left = hl_decide(led, weight, autotrade, now_ms)
+        body = json.dumps(out, separators=(",", ":")).encode()
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, body, 0)
+        return ok
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
 def hl_info(payload: dict[str, Any]) -> Any:
     """Публичный запрос к Hyperliquid (без ключей): позиция трейдера.
-    Без прокси и перенаправлений, ответ — не больше MAX_REPLY."""
+    Без прокси и перенаправлений, ответ — не больше MAX_REPLY. Сначала —
+    общий учёт бюджета сервера (служба — в первую очередь); выбран весь
+    бюджет сервера — запроса нет (как сбой ответа: позиции — как были)."""
+    if hl_budget_path is not None and hl_take(hl_budget_path, hl_weight(payload), True, now_ms()) is False:
+        raise OkxError("hl_budget", "бюджет Hyperliquid сервера выбран — запрос позже")
     req = urllib.request.Request(HL_INFO, data=json.dumps(payload).encode(), method="POST",
                                  headers={"Content-Type": "application/json", "Accept-Encoding": "identity",
                                           "User-Agent": "wt-autotrade"})
@@ -2878,6 +2983,10 @@ def main(argv: list[str] | None = None) -> int:
         for e in os.scandir(live_dir):
             if e.is_file(follow_symlinks=False):
                 os.chmod(e.path, 0o600)
+    # Общий бюджет Hyperliquid на сервер: служба — в первую очередь (файл
+    # учёта — в каталоге модуля, его читают бот и API Wallet-Tracker).
+    global hl_budget_path  # noqa: PLW0603 — путь один на процесс, известен только из аргументов
+    hl_budget_path = os.path.join(a.dir, HL_BUDGET_FILE)
     shared = Shared()   # Hyperliquid и публичный OKX — один запрос на все счета
     sig = Signals(a.db)   # один на все счета: отбор на сутки — общий
     kept = Kept(a.dir)    # сохранённые трейдеры — одни на все счета
@@ -2911,6 +3020,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         while True:
             now = time.time()
+            # Признак жизни службы в общем учёте: пока он свежий, бот и API
+            # оставляют ей резерв Hyperliquid (даже когда запросов нет).
+            hl_take(hl_budget_path, 0, True, now_ms())
             if tr is None and now - owner_at >= ACCOUNT_NET_RETRY_SEC:
                 owner_at = now
                 tr = owner_trader(a.dir, sig, shared, friends)

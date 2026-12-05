@@ -32,6 +32,8 @@ run() {
 run btc_tx_test
 "$CXX" "${FLAGS[@]}" tests/markup_test.cpp -o "$out/markup_test"
 run markup_test
+"$CXX" "${FLAGS[@]}" tests/hl_budget_test.cpp -o "$out/hl_budget_test"
+run hl_budget_test
 
 g++ "${STRICT[@]}" -I. -fsyntax-only premium.cpp
 g++ "${STRICT[@]}" -I. -fsyntax-only safe_http.cpp
