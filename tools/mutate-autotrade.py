@@ -180,7 +180,7 @@ MUTS = [
      "ошибка шлюза на ордер — не отказ, а сверка"),
     ("        if state in (\"canceled\", \"mmp_canceled\") or (not state and", "        if (not state and", "лимит снят без исполнения — входа нет"),
     ("        got = min(size_of(o.get(\"accFillSz\")), ordered) if ordered > 0 else", "        got = size_of(o.get(\"accFillSz\")) if ordered > 0 else", "лимит: не больше заказанного"),
-    ('COPY_CHASE = 0.008 ', 'COPY_CHASE = 0.009 ', "копия: вход не хуже 0,8 % (в коде)"),
+    ('COPY_CHASE = 0.005 ', 'COPY_CHASE = 0.006 ', "копия: вход не хуже 0,5 % (в коде)"),
     ('        if day != self.leaders_day:\n            start = day * core.DAY_MS', '        if True:\n            start = day * core.DAY_MS', "трейдеры — раз в сутки"),
     ('            start = day * core.DAY_MS\n            try:', '            start = now\n            try:', "трейдеры — до начала суток (без будущего)"),
     ('        self.leaders = {**{w: [float(r["trades"]), float(r["wins"]), r["pnl"], 0.0] for w, r in kept.items()}, **self.picked}', '        self.leaders = dict(self.picked)', "сохранённые трейдеры — мимо фильтров"),
