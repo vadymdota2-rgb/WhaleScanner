@@ -5,11 +5,13 @@
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import math
 import os
 import re
 import sqlite3
+import time
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterable
@@ -358,8 +360,135 @@ def safe_name(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9_-]", "_", name)
 
 
+# ── публичные запросы OKX с сервера: торговле — в первую очередь ───────────
+# Правило владельца 05.12.2026: «так же в приоритете запросы на OKX для
+# автоторговли». Публичный API OKX ограничен на адрес сервера и на каждый
+# путь отдельно (за 2 секунды); его делят служба торговли, ночной бэктест и
+# API Wallet-Tracker (цены токенов, каталоги, фандинг). Приватные запросы
+# (ордера, позиции) ограничены на ключ — их делить не с кем. Учёт — общий
+# файл okx_budget.json в каталоге модуля под flock:
+#
+#     {"auto_at": мс — признак жизни службы (0 — не было),
+#      "ep": {"<путь>": {"<секунда UTC>": [запросов всех, из них торговли]}}}
+#
+# Правило (okx_decide; то же — Wallet-Tracker wt_hl_budget.okx_decide, общие
+# случаи — tests/okx_budget_cases.json): торговля не ждёт никого (её
+# запросов мало; только запись); остальные — до предела пути за
+# OKX_WINDOW_S секунды, а на путях торговли (OKX_TRADE_PATHS), пока служба
+# жива, — до половины предела: вторая половина — торговле.
+OKX_WINDOW_S = 2
+OKX_LIMITS = {"/api/v5/market/ticker": 20, "/api/v5/market/tickers": 20, "/api/v5/market/books": 40,
+              "/api/v5/market/candles": 40, "/api/v5/market/history-candles": 20, "/api/v5/market/index-tickers": 20,
+              "/api/v5/public/instruments": 20, "/api/v5/public/funding-rate": 20,
+              "/api/v5/public/funding-rate-history": 10, "/api/v5/public/open-interest": 20,
+              "/api/v5/public/underlying": 20}
+OKX_LIMIT_DEFAULT = 5          # путь не в списке (статистика rubik, объявления) — с запасом
+OKX_TRADE_PATHS = frozenset({"/api/v5/market/ticker", "/api/v5/public/instruments"})
+OKX_ALIVE_MS = 120_000
+OKX_BUDGET_FILE = "okx_budget.json"
+OKX_PATH = re.compile(r"/api/v5/[a-z0-9/-]{1,64}")
+okx_budget_path: str | None = None   # файл учёта (служба и бэктест — в каталоге модуля); None — без учёта
+
+
+def _cnt(v: object) -> int | None:
+    return v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 100_000 else None
+
+
+def okx_decide(led: object, ep: str, trade: bool, now_ms: int) -> tuple[dict[str, Any], bool, int]:
+    """Правило учёта OKX: прочистить запись (старше окна и порча — вон),
+    решить, можно ли запрос по пути ep, и если можно — записать. trade —
+    запрос службы торговли (всегда можно; заодно её признак жизни). →
+    (запись, можно, сколько ещё можно по этому пути)."""
+    led = led if isinstance(led, dict) else {}
+    now_s = now_ms // 1000
+    keep: dict[str, dict[str, list[int]]] = {}
+    raw = led.get("ep")
+    for path, cells in raw.items() if isinstance(raw, dict) else ():
+        if not (isinstance(path, str) and OKX_PATH.fullmatch(path) and isinstance(cells, dict)):
+            continue
+        for k, v in cells.items():
+            if not (isinstance(k, str) and 0 < len(k) <= 12 and k.isascii() and k.isdigit()
+                    and now_s - OKX_WINDOW_S < int(k) <= now_s and isinstance(v, list) and len(v) == 2):
+                continue
+            t, a = _cnt(v[0]), _cnt(v[1])
+            if t is not None and a is not None and a <= t:
+                keep.setdefault(path, {})[k] = [t, a]
+    at = led.get("auto_at")
+    at = at if isinstance(at, int) and not isinstance(at, bool) else 0
+    alive = at <= now_ms and now_ms - at < OKX_ALIVE_MS
+    limit = OKX_LIMITS.get(ep, OKX_LIMIT_DEFAULT)
+    room = limit - (limit // 2 if alive and ep in OKX_TRADE_PATHS and not trade else 0)
+    used = sum(v[0] for v in keep.get(ep, {}).values())
+    ok = bool(OKX_PATH.fullmatch(ep)) and (trade or used + 1 <= room)
+    if ok:
+        cell = keep.setdefault(ep, {}).setdefault(str(now_s), [0, 0])
+        cell[0] += 1
+        cell[1] += 1 if trade else 0
+        used += 1
+    return {"auto_at": now_ms if trade else at, "ep": keep}, ok, room - used
+
+
+def ledger_update(path: str, fn: Callable[[object], tuple[dict[str, Any], bool]]) -> bool | None:
+    """Общий файл учёта под flock: прочитать (порча, больше 1 МБ — с нуля),
+    решить fn, записать. → решение fn; файл недоступен — None."""
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o660)
+    except OSError:
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        raw = b""
+        while len(raw) <= 1 << 20:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            raw += chunk
+        try:
+            led: object = json.loads(raw)
+        except ValueError:
+            led = {}
+        out, ok = fn(led)
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, json.dumps(out, separators=(",", ":")).encode(), 0)
+        return ok
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def okx_take(path: str, ep: str, trade: bool, now_ms: int | None = None) -> bool | None:
+    """Запрос OKX по пути ep через общий учёт: True — можно (записан), False —
+    нельзя, None — учёт недоступен."""
+    now = now_ms if now_ms is not None else int(time.time() * 1000)
+
+    def fn(led: object) -> tuple[dict[str, Any], bool]:
+        out, ok, _left = okx_decide(led, ep, trade, now)
+        return out, ok
+    return ledger_update(path, fn)
+
+
+def okx_wait(ep: str, tries: int = 40, pause: float = 0.25) -> bool:
+    """Бэктест (не торговля): ждать места по пути ep в общем учёте — до
+    tries × pause секунд (окно — 2 с, место освобождается быстро). → можно
+    ли запрос; учёта нет — можно (как до общего учёта); не дождался —
+    нельзя: запроса нет, бэктест берёт кеш (как при сбое сети), а
+    торговле её место остаётся."""
+    if okx_budget_path is None:
+        return True
+    for _ in range(tries):
+        if okx_take(okx_budget_path, ep, False) is not False:
+            return True
+        time.sleep(pause)
+    return False
+
+
 def okx_public(path: str, params: dict[str, Any]) -> object:
-    """GET публичного API OKX (ключ не нужен) → data; ошибка OKX — None."""
+    """GET публичного API OKX (ключ не нужен) → data; ошибка OKX — None.
+    Сначала — общий учёт OKX сервера (торговле — в первую очередь): места
+    не дождались — тоже None, без запроса."""
+    if not okx_wait(path):
+        return None
     url = OKX_API + path + "?" + urllib.parse.urlencode(params)
     # Без своего User-Agent OKX отвечает 403 стандартному urllib.
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; backtest)"})

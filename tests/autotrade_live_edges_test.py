@@ -499,6 +499,10 @@ class OwnerAndMainTest(base.Base):
         friends.close.assert_called_once()
         with open(os.path.join(self.dir, lv.HL_BUDGET_FILE), encoding="utf-8") as f:
             self.assertGreater(json.load(f)["auto_at"], 0, "признак жизни службы — в общем учёте Hyperliquid")
+        with open(os.path.join(self.dir, core.OKX_BUDGET_FILE), encoding="utf-8") as f:
+            self.assertEqual(json.load(f), {"auto_at": mock.ANY, "ep": {}}, "и в учёте OKX — без записи запроса")
+        self.assertEqual(core.okx_budget_path, os.path.join(self.dir, core.OKX_BUDGET_FILE))
+        core.okx_budget_path = None
 
     def test_main_loop_restart_without_own_trader(self) -> None:
         """Своего счёта нет (ключ не принят), друзья есть: круг без очистки —
@@ -612,11 +616,15 @@ class ReplayEdgeTest(rbase.ReplayBase):
     def test_main_prints_report(self) -> None:
         out = io.StringIO()
         with mock.patch.object(rp, "run", return_value={"text": "отчёт"}) as run, mock.patch.object(rp.os, "nice") as nice, \
-                mock.patch.object(rp.core, "limit_memory"), mock.patch("sys.stdout", out):
+                mock.patch.object(rp.core, "limit_memory"), mock.patch("sys.stdout", out), \
+                mock.patch.object(rp.core, "okx_budget_path", "было"):
             self.assertEqual(rp.main(["--db", self.db, "--nice", "5", "--max-mem-mb", "0"]), 0)
+            self.assertIsNone(rp.core.okx_budget_path, "без --okx-budget — без учёта")
+            rp.main(["--db", self.db, "--max-mem-mb", "0", "--okx-budget", "/x/okx_budget.json"])
+            self.assertEqual(rp.core.okx_budget_path, "/x/okx_budget.json", "служба дала учёт — бэктест в нём")
         nice.assert_called_once_with(5)
-        self.assertEqual(out.getvalue(), "отчёт")
-        a = run.call_args.args[0]
+        self.assertEqual(out.getvalue(), "отчётотчёт")
+        a = run.call_args_list[0].args[0]
         self.assertTrue(os.path.isdir(a.out), "нет --out — отчёт во временный каталог")
         os.rmdir(a.out)
 
@@ -692,6 +700,97 @@ class HlBudgetTest(unittest.TestCase):
             lv.hl_info({"type": "allMids"})
         self.assertEqual(out.getvalue().count("общий учёт бюджета Hyperliquid недоступен"), 1, "учёта нет — запрос идёт, строка одна")
 
+
+class OkxBudgetTest(unittest.TestCase):
+    """Публичные запросы OKX с адреса сервера (правило владельца 05.12.2026:
+    «в приоритете запросы на OKX для автоторговли»): служба не ждёт и только
+    записывает, бэктест и API Wallet-Tracker — в остаток предела пути. Правило
+    то же, что wt_okx_budget.decide, — по общим случаям."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = os.path.join(self.tmp.name, core.OKX_BUDGET_FILE)
+        patch = mock.patch.object(core, "okx_budget_path", None)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def read(self) -> Any:
+        with open(self.path, encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_shared_cases(self) -> None:
+        with open(os.path.join(ROOT, "tests", "okx_budget_cases.json"), encoding="utf-8") as f:
+            cases = json.load(f)["cases"]
+        self.assertGreaterEqual(len(cases), 20)
+        for c in cases:
+            out, ok, left = core.okx_decide(c["led"], c["ep"], c["trade"], c["now_ms"])
+            self.assertEqual((ok, left, out), (c["ok"], c["left"], c["after"]), c["name"])
+
+    def test_ledger_file(self) -> None:
+        now, ep = 1_800_000_000_000, "/api/v5/market/ticker"
+        self.assertTrue(core.okx_take(self.path, ep, True, now))
+        for i in range(9):
+            self.assertTrue(core.okx_take(self.path, ep, False, now + i), f"остальным — до половины: {i}")
+        self.assertFalse(core.okx_take(self.path, ep, False, now + 10), "половина предела — торговле")
+        self.assertTrue(core.okx_take(self.path, ep, True, now + 20), "а торговле можно")
+        self.assertEqual(self.read(), {"auto_at": now + 20, "ep": {ep: {str(now // 1000): [11, 2]}}})
+        self.assertEqual(os.stat(self.path).st_mode & 0o007, 0, "чужим — ни читать, ни писать")
+        self.assertTrue(core.okx_take(self.path, ep, False, now + 2000), "через 2 с окно чистое")
+        self.assertIsInstance(core.okx_take(self.path, ep, False), bool, "без момента — сейчас")
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write("{не json")
+        self.assertTrue(core.okx_take(self.path, ep, False, now), "порча — учёт с нуля")
+        self.assertIsNone(core.okx_take(os.path.join(self.tmp.name, "нет", "x.json"), ep, True, now), "нет каталога — без учёта")
+        with mock.patch.object(core.os, "pwrite", side_effect=OSError(28, "нет места")):
+            self.assertIsNone(core.okx_take(self.path, ep, True, now), "не записать — без учёта")
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write("x" * ((1 << 20) + 70000))
+        self.assertTrue(core.okx_take(self.path, ep, False, now), "огромный файл — читаем не больше 1 МБ: порча, с нуля")
+
+    def test_backtest_waits_and_yields(self) -> None:
+        """Бэктест ждёт места по пути (окно — 2 с); не дождался — запроса нет
+        (None — как ошибка OKX: бэктест берёт кеш); учёта нет — запрос идёт."""
+        ep = "/api/v5/public/funding-rate-history"
+        with mock.patch.object(core.urllib.request, "urlopen", side_effect=lambda *_a, **_k: Reply(b'{"code":"0","data":[1]}')) as op:
+            self.assertEqual(core.okx_public(ep, {"instId": "BTC-USDT-SWAP"}), [1], "учёта нет — как раньше")
+            core.okx_budget_path = self.path
+            with mock.patch.object(core, "okx_take", side_effect=[False, False, True]) as take, \
+                    mock.patch.object(core.time, "sleep") as sleep:
+                self.assertEqual(core.okx_public(ep, {}), [1])
+            self.assertEqual(take.call_args_list, [mock.call(self.path, ep, False)] * 3, "запрос бэктеста — не торговли")
+            self.assertEqual(sleep.call_args_list, [mock.call(0.25)] * 2)
+            self.assertEqual(op.call_count, 2)
+            with mock.patch.object(core, "okx_take", return_value=False), mock.patch.object(core.time, "sleep") as sleep:
+                self.assertIsNone(core.okx_public(ep, {}), "места нет — запроса нет")
+            self.assertEqual(sleep.call_count, 40, "ждёт не дольше 10 с")
+            self.assertEqual(op.call_count, 2)
+            with mock.patch.object(core, "okx_take", return_value=None):
+                self.assertEqual(core.okx_public(ep, {}), [1], "учёт недоступен — запрос идёт")
+
+    def test_service_records_public_requests_only(self) -> None:
+        """Служба пишет свои публичные запросы (без ожидания: торговле — в
+        первую очередь); подписанные — не пишет: их предел — на ключ."""
+        now = 1_800_000_000_000
+        ep = "/api/v5/market/ticker"
+        with open(self.path, "w", encoding="utf-8") as f:   # предел пути выбран — торговле всё равно можно
+            json.dump({"auto_at": 0, "ep": {ep: {str(now // 1000): [50, 0]}}}, f)
+        sent: list[str] = []
+
+        def t(method: str, url: str, headers: dict[str, str], body: bytes | None) -> Any:
+            sent.append(url)
+            return {"code": "0", "data": [{"last": "2", "volCcy24h": "3", "totalEq": "1"}]}
+        okx = lv.Okx("K", "S", "P", False, t)
+        okx.quote("BTC-USDT-SWAP")
+        self.assertEqual(self.read()["auto_at"], 0, "учёта не дали — не пишет")
+        core.okx_budget_path = self.path
+        with mock.patch.object(core.time, "time", return_value=now / 1000):
+            okx.equity()
+            self.assertEqual(self.read(), {"auto_at": 0, "ep": {ep: {str(now // 1000): [50, 0]}}}, "подписанный — не в учёте")
+            self.assertEqual(okx.quote("BTC-USDT-SWAP"), (2.0, 6.0))
+        self.assertEqual(len(sent), 3, "торговля не ждёт")
+        self.assertEqual(self.read(), {"auto_at": now, "ep": {ep: {str(now // 1000): [51, 1]}}},
+                         "запрос торговли — в учёте (путь без параметров) и признак жизни")
 
 if __name__ == "__main__":
     unittest.main()

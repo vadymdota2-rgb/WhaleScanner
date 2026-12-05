@@ -26,6 +26,10 @@ ENV = {**os.environ, "AUTOTRADE_PROPS": "400", "AUTOTRADE_FUZZ": "400", "AUTOTRA
 EQUIV: set[str] = {"повтор: свеча — по началу"}
 
 MUTS = [
+    ('            core.okx_take(core.okx_budget_path, path.split("?", 1)[0], True)', '            pass', "учёт OKX: запросы торговли — в учёт"),
+    ('        if not private and core.okx_budget_path is not None:', '        if core.okx_budget_path is not None:', "учёт OKX: подписанные — не в учёт"),
+    ('            core.okx_take(okx_budget, "", True)', '            pass', "учёт OKX: признак жизни службы"),
+    ('"--okx-budget", os.path.join(self.dir, core.OKX_BUDGET_FILE)]', '"--okx-budget", ""]', "учёт OKX: бэктест — в учёте службы"),
     ('        if got is False:\n            raise OkxError("hl_budget"', '        if False:\n            raise OkxError("hl_budget"', "бюджет HL: выбран целиком — запроса нет"),
     ('        if got is None and hl_budget_path not in _hl_warned:', '        if got is None:', "бюджет HL: учёт недоступен — одна строка в журнал"),
     ('    reserve = min(HL_RESERVE_MAX, max(HL_RESERVE_MIN, 2 * auto_used)) if alive else 0', '    reserve = 0', "бюджет HL: резерв автоторговли"),
@@ -324,6 +328,7 @@ MUTS = [
 ]
 
 RP_MUTS = [
+    ("    core.okx_budget_path = a.okx_budget or None", "    pass", "учёт OKX: бэктест — в общем учёте"),
     ('                        self.copy_brake(w, t)', '                        pass', "повтор: стоп-кран"),
     ('if w == wallet and c["td"] == "cross"]', 'if w == wallet]', "повтор: стоп-кран — только кросс"),
     ('        if loss > core.brake_limit(cross[0]["slot_cap"]):', '        if loss > 2 * core.brake_limit(cross[0]["slot_cap"]):', "повтор: стоп-кран — предел"),
@@ -395,6 +400,17 @@ RP_MUTS = [
 ]
 
 CORE_MUTS = [
+    ("    room = limit - (limit // 2 if alive and ep in OKX_TRADE_PATHS and not trade else 0)", "    room = limit",
+     "учёт OKX: половина пути торговли — ей"),
+    ("    ok = bool(OKX_PATH.fullmatch(ep)) and (trade or used + 1 <= room)", "    ok = bool(OKX_PATH.fullmatch(ep)) and used + 1 <= room",
+     "учёт OKX: торговля не ждёт"),
+    ("    alive = at <= now_ms and now_ms - at < OKX_ALIVE_MS", "    alive = at <= now_ms", "учёт OKX: служба молчит — места ей нет"),
+    ("and now_s - OKX_WINDOW_S < int(k) <= now_s and", "and int(k) <= now_s and", "учёт OKX: окно — 2 секунды"),
+    ("            if t is not None and a is not None and a <= t:", "            if t is not None and a is not None:", "учёт OKX: порча ячейки — вон"),
+    ("        cell[1] += 1 if trade else 0", "        cell[1] += 1", "учёт OKX: запрос остальных — не торговли"),
+    ("        if okx_take(okx_budget_path, ep, False) is not False:\n            return True",
+     "        if True:\n            return True", "учёт OKX: бэктест ждёт места"),
+    ("    if not okx_wait(path):\n        return None", "    okx_wait(path)", "учёт OKX: не дождался — запроса нет"),
     ('BRAKE_TOL = 0.10', 'BRAKE_TOL = 0.0', "стоп-кран — допуск 10 %"),
     ('    return COPY_CROSS_SHARE * slot_cap * (1 + BRAKE_TOL)', '    return slot_cap * (1 + BRAKE_TOL)', "стоп-кран — половина стойла"),
     ('MIN_VOLUME_USD = 10_000_000', 'MIN_VOLUME_USD = 1_000_000', "неликвидная — оборот от 10 млн $"),

@@ -240,6 +240,24 @@ PY
 Ожидается: служба жива; всего — не больше 1150. Файла нет — бот пишет в
 журнал «общий учёт бюджета недоступен» и живёт на своём пределе 850.
 
+## 4в. Запросы OKX с адреса сервера — торговле в первую очередь
+
+```bash
+python3 - <<'PY'
+import json, os, time
+d = os.environ.get("WT_AUTOTRADE_DIR") or os.path.expanduser("~/WalletTracker/autotrade_data")
+led = json.load(open(os.path.join(d, "okx_budget.json"), encoding="utf-8"))
+now = int(time.time())
+print("служба жива:", time.time() * 1000 - led.get("auto_at", 0) < 120_000)
+for ep, cells in sorted(led.get("ep", {}).items()):
+    c = [v for k, v in cells.items() if now - 2 < int(k) <= now]
+    print(f"{ep}: за 2 с всего {sum(v[0] for v in c)}, торговли {sum(v[1] for v in c)}")
+PY
+```
+
+Ожидается: служба жива. Путей может не быть (окно — 2 секунды, запросы
+редкие) — это норма. Файла нет — служба не запущена или каталог без прав.
+
 ## 5. Бэктест руками — не запускать
 
 Его считает служба ночью и по кнопке «Пересчитать сейчас» (шаг 6); второй

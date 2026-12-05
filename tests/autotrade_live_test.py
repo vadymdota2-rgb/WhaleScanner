@@ -3522,6 +3522,8 @@ class BacktestServiceTest(unittest.TestCase):
         self.assertNotIn("preexec_fn", kw)
         self.assertEqual(args[0][args[0].index("--nice") + 1], "19")
         self.assertEqual(args[0][args[0].index("--live-dir") + 1], os.path.join(self.dir, "live"), "комиссии — как у счёта")
+        self.assertEqual(args[0][args[0].index("--okx-budget") + 1], os.path.join(self.dir, "okx_budget.json"),
+                         "запросы OKX бэктеста — в общем учёте (торговле — в первую очередь)")
         if b.log is not None:
             b.log.close()
         import autotrade_replay as rp

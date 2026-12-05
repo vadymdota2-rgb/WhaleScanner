@@ -583,6 +583,11 @@ class Okx:
                             "OK-ACCESS-TIMESTAMP": ts, "OK-ACCESS-PASSPHRASE": self._pass})
         if self.simulated:
             headers["x-simulated-trading"] = "1"
+        if not private and core.okx_budget_path is not None:
+            # Публичный запрос — с адреса сервера (его делят бэктест и API
+            # Wallet-Tracker): в общий учёт OKX. Торговля не ждёт — только запись,
+            # по ней остальные оставляют ей место.
+            core.okx_take(core.okx_budget_path, path.split("?", 1)[0], True)
         got = self._t(method, self.base + path, headers, raw.encode() if body is not None else None)
         if not isinstance(got, dict):
             raise OkxError("?", "ответ не JSON-объект")
@@ -1014,7 +1019,7 @@ class Backtests:
             [sys.executable, "-I", self.script, "--db", self.db, "--out", out, "--cache",
              os.path.join(self.dir, "cache"), "--pause", str(BT_PAUSE_SEC), "--max-mem-mb", str(BT_MEM_MB),
              "--since-days", str(BT_DAYS), "--deposit", str(self.deposit()), "--live-dir", os.path.join(self.dir, "live"),
-             "--nice", "19"],
+             "--nice", "19", "--okx-budget", os.path.join(self.dir, core.OKX_BUDGET_FILE)],
             # Низкий приоритет — сам бэктест (--nice), а не preexec_fn: служба
             # многопоточная (счета друзей), а preexec_fn при потоках небезопасен
             # (дочерний процесс может зависнуть на замке, взятом другим потоком).
@@ -2994,6 +2999,8 @@ def main(argv: list[str] | None = None) -> int:
     # учёта — в каталоге модуля, его читают бот и API Wallet-Tracker).
     global hl_budget_path  # noqa: PLW0603 — путь один на процесс, известен только из аргументов
     hl_budget_path = os.path.join(a.dir, HL_BUDGET_FILE)
+    # И публичных запросов OKX с адреса сервера: торговля — в первую очередь.
+    okx_budget = core.okx_budget_path = os.path.join(a.dir, core.OKX_BUDGET_FILE)
     shared = Shared()   # Hyperliquid и публичный OKX — один запрос на все счета
     sig = Signals(a.db)   # один на все счета: отбор на сутки — общий
     kept = Kept(a.dir)    # сохранённые трейдеры — одни на все счета
@@ -3030,6 +3037,7 @@ def main(argv: list[str] | None = None) -> int:
             # Признак жизни службы в общем учёте: пока он свежий, бот и API
             # оставляют ей резерв Hyperliquid (даже когда запросов нет).
             hl_take(hl_budget_path, 0, True, now_ms())
+            core.okx_take(okx_budget, "", True)   # и в учёте OKX (пустой путь — без записи запроса)
             if tr is None and now - owner_at >= ACCOUNT_NET_RETRY_SEC:
                 owner_at = now
                 tr = owner_trader(a.dir, sig, shared, friends)

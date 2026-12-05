@@ -1,0 +1,770 @@
+{
+ "_": "Общие случаи правила учёта публичных запросов OKX сервера (WhaleScanner autotrade_core.okx_decide, Wallet-Tracker wt_okx_budget.decide) — один файл на оба репозитория; правка правила — здесь и в обоих.",
+ "cases": [
+  {
+   "name": "пусто: торговля — запись и признак жизни",
+   "led": {},
+   "ep": "/api/v5/market/ticker",
+   "trade": true,
+   "now_ms": 1800000000000,
+   "ok": true,
+   "left": 19,
+   "after": {
+    "auto_at": 1800000000000,
+    "ep": {
+     "/api/v5/market/ticker": {
+      "1800000000": [
+       1,
+       1
+      ]
+     }
+    }
+   }
+  },
+  {
+   "name": "пусто: остальные, службы нет — весь предел",
+   "led": {},
+   "ep": "/api/v5/market/ticker",
+   "trade": false,
+   "now_ms": 1800000000000,
+   "ok": true,
+   "left": 19,
+   "after": {
+    "auto_at": 0,
+    "ep": {
+     "/api/v5/market/ticker": {
+      "1800000000": [
+       1,
+       0
+      ]
+     }
+    }
+   }
+  },
+  {
+   "name": "служба жива: остальным на пути торговли — половина (9 → можно)",
+   "led": {
+    "auto_at": 1799999999000,
+    "ep": {
+     "/api/v5/market/ticker": {
+      "1800000000": [
+       9,
+       0
+      ]
+     }
+    }
+   },
+   "ep": "/api/v5/market/ticker",
+   "trade": false,
+   "now_ms": 1800000000000,
+   "ok": true,
+   "left": 0,
+   "after": {
+    "auto_at": 1799999999000,
+    "ep": {
+     "/api/v5/market/ticker": {
+      "1800000000": [
+       10,
+       0
+      ]
+     }
+    }
+   }
+  },
+  {
+   "name": "служба жива: половина выбрана (10) → нельзя",
+   "led": {
+    "auto_at": 1799999999000,
+    "ep": {
+     "/api/v5/market/ticker": {
+      "1800000000": [
+       10,
+       0
+      ]
+     }
+    }
+   },
+   "ep": "/api/v5/market/ticker",
+   "trade": false,
+   "now_ms": 1800000000000,
+   "ok": false,
+   "left": 0,
+   "after": {
+    "auto_at": 1799999999000,
+    "ep": {
+     "/api/v5/market/ticker": {
+      "1800000000": [
+       10,
+       0
+      ]
+     }
+    }
+   }
+  },
+  {
+   "name": "служба жива, путь не торговли: весь предел (9 из 10 → можно)",
+   "led": {
+    "auto_at": 1799999999000,
+    "ep": {
+     "/api/v5/public/funding-rate-history": {
+      "1800000000": [
+       9,
+       0
+      ]
+     }
+    }
+   },
+   "ep": "/api/v5/public/funding-rate-history",
+   "trade": false,
+   "now_ms": 1800000000000,
+   "ok": true,
+   "left": 0,
+   "after": {
+    "auto_at": 1799999999000,
+    "ep": {
+     "/api/v5/public/funding-rate-history": {
+      "1800000000": [
+       10,
+       0
+      ]
+     }
+    }
+   }
+  },
+  {
+   "name": "путь не торговли: предел выбран → нельзя",
+   "led": {
+    "auto_at": 1799999999000,
+    "ep": {
+     "/api/v5/public/funding-rate-history": {
+      "1800000000": [
+       10,
+       0
+      ]
+     }
+    }
+   },
+   "ep": "/api/v5/public/funding-rate-history",
+   "trade": false,
+   "now_ms": 1800000000000,
+   "ok": false,
+   "left": 0,
+   "after": {
+    "auto_at": 1799999999000,
+    "ep": {
+     "/api/v5/public/funding-rate-history": {
+      "1800000000": [
+       10,
+       0
+      ]
+     }
+    }
+   }
+  },
+  {
+   "name": "служба молчит дольше 2 минут: резерва нет (15 → можно)",
+   "led": {
+    "auto_at": 1799999880000,
+    "ep": {
+     "/api/v5/market/ticker": {
+      "1800000000": [
+       15,
+       0
+      ]
+     }
+    }
+   },
+   "ep": "/api/v5/market/ticker",
+   "trade": false,
+   "now_ms": 1800000000000,
+   "ok": true,
+   "left": 4,
+   "after": {
+    "auto_at": 1799999880000,
+    "ep": {
+     "/api/v5/market/ticker": {
+      "1800000000": [
+       16,
+       0
+      ]
+     }
+    }
+   }
+  },
+  {
+   "name": "служба жива 119.999 с: резерв есть",
+   "led": {
+    "auto_at": 1799999880001,
+    "ep": {
+     "/api/v5/market/ticker": {
+      "1800000000": [
+       15,
+       0
+      ]
+     }
+    }
+   },
+   "ep": "/api/v5/market/ticker",
+   "trade": false,
+   "now_ms": 1800000000000,
+   "ok": false,
+   "left": -5,
+   "after": {
+    "auto_at": 1799999880001,
+    "ep": {
+     "/api/v5/market/ticker": {
+      "1800000000": [
+       15,
+       0
+      ]
+     }
+    }
+   }
+  },
+  {
+   "name": "признак жизни из будущего — службы нет",
+   "led": {
+    "auto_at": 1800000000001,
+    "ep": {
+     "/api/v5/market/ticker": {
+      "1800000000": [
+       15,
+       0
+      ]
+     }
+    }
+   },
+   "ep": "/api/v5/market/ticker",
+   "trade": false,
+   "now_ms": 1800000000000,
+   "ok": true,
+   "left": 4,
+   "after": {
+    "auto_at": 1800000000001,
+    "ep": {
+     "/api/v5/market/ticker": {
+      "1800000000": [
+       16,
+       0
+      ]
+     }
+    }
+   }
+  },
+  {
+   "name": "торговля не ждёт: сверх предела — всё равно можно",
+   "led": {
+    "auto_at": 1799999999000,
+    "ep": {
+     "/api/v5/market/ticker": {
+      "1800000000": [
+       30,
+       5
+      ]
+     }
+    }
+   },
+   "ep": "/api/v5/market/ticker",
+   "trade": true,
+   "now_ms": 1800000000000,
+   "ok": true,
+   "left": -11,
+   "after": {
+    "auto_at": 1800000000000,
+    "ep": {
+     "/api/v5/market/ticker": {
+      "1800000000": [
+       31,
+       6
+      ]
+     }
+    }
+   }
+  },
+  {
+   "name": "окно 2 с: ячейка секунды −2 — вон, −1 — в счёт",
+   "led": {
+    "auto_at": 1799999999000,
+    "ep": {
+     "/api/v5/market/ticker": {
+      "1799999998": [
+       10,
+       0
+      ],
+      "1799999999": [
+       9,
+       0
+      ]
+     }
+    }
+   },
+   "ep": "/api/v5/market/ticker",
+   "trade": false,
+   "now_ms": 1800000000000,
+   "ok": true,
+   "left": 0,
+   "after": {
+    "auto_at": 1799999999000,
+    "ep": {
+     "/api/v5/market/ticker": {
+      "1799999999": [
+       9,
+       0
+      ],
+      "1800000000": [
+       1,
+       0
+      ]
+     }
+    }
+   }
+  },
+  {
+   "name": "ячейка из будущего — вон",
+   "led": {
+    "auto_at": 1799999999000,
+    "ep": {
+     "/api/v5/market/ticker": {
+      "1800000001": [
+       10,
+       0
+      ]
+     }
+    }
+   },
+   "ep": "/api/v5/market/ticker",
+   "trade": false,
+   "now_ms": 1800000000000,
+   "ok": true,
+   "left": 9,
+   "after": {
+    "auto_at": 1799999999000,
+    "ep": {
+     "/api/v5/market/ticker": {
+      "1800000000": [
+       1,
+       0
+      ]
+     }
+    }
+   }
+  },
+  {
+   "name": "пути считаются отдельно",
+   "led": {
+    "auto_at": 1799999999000,
+    "ep": {
+     "/api/v5/public/instruments": {
+      "1800000000": [
+       10,
+       0
+      ]
+     }
+    }
+   },
+   "ep": "/api/v5/market/ticker",
+   "trade": false,
+   "now_ms": 1800000000000,
+   "ok": true,
+   "left": 9,
+   "after": {
+    "auto_at": 1799999999000,
+    "ep": {
+     "/api/v5/public/instruments": {
+      "1800000000": [
+       10,
+       0
+      ]
+     },
+     "/api/v5/market/ticker": {
+      "1800000000": [
+       1,
+       0
+      ]
+     }
+    }
+   }
+  },
+  {
+   "name": "путь не из списка: предел 5",
+   "led": {
+    "auto_at": 0,
+    "ep": {
+     "/api/v5/rubik/stat/taker-volume": {
+      "1800000000": [
+       4,
+       0
+      ]
+     }
+    }
+   },
+   "ep": "/api/v5/rubik/stat/taker-volume",
+   "trade": false,
+   "now_ms": 1800000000000,
+   "ok": true,
+   "left": 0,
+   "after": {
+    "auto_at": 0,
+    "ep": {
+     "/api/v5/rubik/stat/taker-volume": {
+      "1800000000": [
+       5,
+       0
+      ]
+     }
+    }
+   }
+  },
+  {
+   "name": "путь не из списка: 5 выбрано → нельзя",
+   "led": {
+    "auto_at": 0,
+    "ep": {
+     "/api/v5/rubik/stat/taker-volume": {
+      "1800000000": [
+       5,
+       0
+      ]
+     }
+    }
+   },
+   "ep": "/api/v5/rubik/stat/taker-volume",
+   "trade": false,
+   "now_ms": 1800000000000,
+   "ok": false,
+   "left": 0,
+   "after": {
+    "auto_at": 0,
+    "ep": {
+     "/api/v5/rubik/stat/taker-volume": {
+      "1800000000": [
+       5,
+       0
+      ]
+     }
+    }
+   }
+  },
+  {
+   "name": "стакан: предел 40",
+   "led": {
+    "auto_at": 0,
+    "ep": {
+     "/api/v5/market/books": {
+      "1800000000": [
+       39,
+       0
+      ]
+     }
+    }
+   },
+   "ep": "/api/v5/market/books",
+   "trade": false,
+   "now_ms": 1800000000000,
+   "ok": true,
+   "left": 0,
+   "after": {
+    "auto_at": 0,
+    "ep": {
+     "/api/v5/market/books": {
+      "1800000000": [
+       40,
+       0
+      ]
+     }
+    }
+   }
+  },
+  {
+   "name": "пустой путь от службы — только признак жизни",
+   "led": {
+    "auto_at": 0,
+    "ep": {
+     "/api/v5/market/ticker": {
+      "1800000000": [
+       3,
+       1
+      ]
+     }
+    }
+   },
+   "ep": "",
+   "trade": true,
+   "now_ms": 1800000000000,
+   "ok": false,
+   "left": 5,
+   "after": {
+    "auto_at": 1800000000000,
+    "ep": {
+     "/api/v5/market/ticker": {
+      "1800000000": [
+       3,
+       1
+      ]
+     }
+    }
+   }
+  },
+  {
+   "name": "кривой путь от остальных — нельзя",
+   "led": {},
+   "ep": "/api/v5/../x?y",
+   "trade": false,
+   "now_ms": 1800000000000,
+   "ok": false,
+   "left": 5,
+   "after": {
+    "auto_at": 0,
+    "ep": {}
+   }
+  },
+  {
+   "name": "порча: запись не объект",
+   "led": [
+    1,
+    2
+   ],
+   "ep": "/api/v5/market/ticker",
+   "trade": false,
+   "now_ms": 1800000000000,
+   "ok": true,
+   "left": 19,
+   "after": {
+    "auto_at": 0,
+    "ep": {
+     "/api/v5/market/ticker": {
+      "1800000000": [
+       1,
+       0
+      ]
+     }
+    }
+   }
+  },
+  {
+   "name": "порча: ep не объект, auto_at — не число",
+   "led": {
+    "auto_at": true,
+    "ep": [
+     1
+    ]
+   },
+   "ep": "/api/v5/market/ticker",
+   "trade": false,
+   "now_ms": 1800000000000,
+   "ok": true,
+   "left": 19,
+   "after": {
+    "auto_at": 0,
+    "ep": {
+     "/api/v5/market/ticker": {
+      "1800000000": [
+       1,
+       0
+      ]
+     }
+    }
+   }
+  },
+  {
+   "name": "порча ячеек: торговли больше, чем всех, — вон",
+   "led": {
+    "auto_at": 1799999999000,
+    "ep": {
+     "/api/v5/market/ticker": {
+      "1800000000": [
+       3,
+       4
+      ],
+      "1799999999": [
+       2,
+       1
+      ]
+     }
+    }
+   },
+   "ep": "/api/v5/market/ticker",
+   "trade": false,
+   "now_ms": 1800000000000,
+   "ok": true,
+   "left": 7,
+   "after": {
+    "auto_at": 1799999999000,
+    "ep": {
+     "/api/v5/market/ticker": {
+      "1799999999": [
+       2,
+       1
+      ],
+      "1800000000": [
+       1,
+       0
+      ]
+     }
+    }
+   }
+  },
+  {
+   "name": "порча ячеек: ключ не секунда, отрицательное — вон",
+   "led": {
+    "auto_at": 1799999999000,
+    "ep": {
+     "/api/v5/market/ticker": {
+      "x1": [
+       1,
+       0
+      ],
+      "1799999999": [
+       -1,
+       0
+      ],
+      "0000000000000": [
+       1,
+       0
+      ],
+      "": [
+       1,
+       0
+      ],
+      "١٢": [
+       1,
+       0
+      ],
+      "1800000000": [
+       2,
+       1
+      ]
+     }
+    }
+   },
+   "ep": "/api/v5/market/ticker",
+   "trade": false,
+   "now_ms": 1800000000000,
+   "ok": true,
+   "left": 7,
+   "after": {
+    "auto_at": 1799999999000,
+    "ep": {
+     "/api/v5/market/ticker": {
+      "1800000000": [
+       3,
+       1
+      ]
+     }
+    }
+   }
+  },
+  {
+   "name": "порча ячеек: не число, логическое, больше 100000, не пара",
+   "led": {
+    "auto_at": 1799999999000,
+    "ep": {
+     "/api/v5/market/ticker": {
+      "1800000000": [
+       true,
+       0
+      ],
+      "1799999999": [
+       100001,
+       0
+      ]
+     },
+     "/api/v5/public/instruments": {
+      "1800000000": [
+       1.5,
+       0
+      ],
+      "1799999999": [
+       1
+      ]
+     },
+     "/bad path": {
+      "1800000000": [
+       1,
+       0
+      ]
+     },
+     "/api/v5/market/books": [
+      1
+     ]
+    }
+   },
+   "ep": "/api/v5/public/instruments",
+   "trade": false,
+   "now_ms": 1800000000000,
+   "ok": true,
+   "left": 9,
+   "after": {
+    "auto_at": 1799999999000,
+    "ep": {
+     "/api/v5/public/instruments": {
+      "1800000000": [
+       1,
+       0
+      ]
+     }
+    }
+   }
+  },
+  {
+   "name": "порча: путь записи не по образцу — вон",
+   "led": {
+    "auto_at": 1799999999000,
+    "ep": {
+     "/api/v5/A": {
+      "1800000000": [
+       1,
+       0
+      ]
+     }
+    }
+   },
+   "ep": "/api/v5/market/ticker",
+   "trade": false,
+   "now_ms": 1800000000000,
+   "ok": true,
+   "left": 9,
+   "after": {
+    "auto_at": 1799999999000,
+    "ep": {
+     "/api/v5/market/ticker": {
+      "1800000000": [
+       1,
+       0
+      ]
+     }
+    }
+   }
+  },
+  {
+   "name": "торговля на пути торговли: в ячейку — и всех, и её",
+   "led": {
+    "auto_at": 1799999999000,
+    "ep": {
+     "/api/v5/market/ticker": {
+      "1800000000": [
+       4,
+       2
+      ]
+     }
+    }
+   },
+   "ep": "/api/v5/market/ticker",
+   "trade": true,
+   "now_ms": 1800000000000,
+   "ok": true,
+   "left": 15,
+   "after": {
+    "auto_at": 1800000000000,
+    "ep": {
+     "/api/v5/market/ticker": {
+      "1800000000": [
+       5,
+       3
+      ]
+     }
+    }
+   }
+  }
+ ]
+}

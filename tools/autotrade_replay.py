@@ -640,6 +640,7 @@ def parser() -> argparse.ArgumentParser:
                     help="режим маржи трейдеров (в базе его нет): cross — по умолчанию у Hyperliquid, его капитал — "
                          "половина стойла; isolated — его доля капитала и плечо")
     ap.add_argument("--now", type=int, default=None, help="повтор на этот момент, мс UTC (нет — сейчас): воспроизводимый прогон")
+    ap.add_argument("--okx-budget", default="", help="общий учёт запросов OKX сервера (служба: торговле — в первую очередь)")
     ap.add_argument("--nice", type=int, default=0, help="понизить приоритет процесса на столько (служба — 19)")
     ap.add_argument("--fee-taker", type=float, default=None,
                     help="комиссия тейкера OKX (каждая наша сделка), %% (нет — как у счёта живого бота, иначе 0,05)")
@@ -727,6 +728,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if a.nice > 0:
         os.nice(a.nice)   # бэктест не отнимает процессор у торговли и бота
     core.limit_memory(a.max_mem_mb)
+    core.okx_budget_path = a.okx_budget or None
     try:
         r = run(a, now_ms=a.now)
     except (MemoryError, SystemError, sqlite3.Error) as e:
