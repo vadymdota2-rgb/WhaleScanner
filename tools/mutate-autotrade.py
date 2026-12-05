@@ -26,6 +26,8 @@ ENV = {**os.environ, "AUTOTRADE_PROPS": "400", "AUTOTRADE_FUZZ": "400", "AUTOTRA
 EQUIV: set[str] = {"повтор: свеча — по началу"}
 
 MUTS = [
+    ("            if liq > 0:\n                op[\"liq\"] = liq", "            if True:\n                op[\"liq\"] = liq", "ликвидация: нет оценки OKX — нет цены"),
+    ("                op[\"liq\"] = liq\n", "                pass\n", "ликвидация: цена — во вкладку"),
     ('            core.okx_take(core.okx_budget_path, path.split("?", 1)[0], True)', '            pass', "учёт OKX: запросы торговли — в учёт"),
     ('        if not private and core.okx_budget_path is not None:', '        if core.okx_budget_path is not None:', "учёт OKX: подписанные — не в учёт"),
     ('            core.okx_take(okx_budget, "", True)', '            pass', "учёт OKX: признак жизни службы"),

@@ -2334,6 +2334,18 @@ class CopyTest(Base):
         self.step(tr)
         self.assertEqual(self.market_orders()[-1]["tdMode"], "cross", "выход — в режиме позиции")
 
+    def test_liquidation_price_kept_for_tab(self) -> None:
+        """Цена ликвидации позиции (liqPx OKX) — в записи позиции для вкладки
+        (разворот друга: где ликвидация); OKX её не дал — не пишем."""
+        tr = self.go()
+        self.opened(tr)
+        self.ex.pos[0]["liqPx"] = "51234.5"
+        self.step(tr)
+        self.assertEqual(self.state()["opens"][0]["liq"], 51234.5)
+        self.ex.pos[0]["liqPx"] = ""
+        self.step(tr)
+        self.assertNotIn("liq", self.state()["opens"][0], "нет оценки — нет и цены")
+
     def test_brake_cross_loss_beyond_his_full_liquidation(self) -> None:
         """Стоп-кран (правило владельца 05.12.2026): убыток всех наших
         кросс-копий трейдера больше его полной ликвидации — половины стойла

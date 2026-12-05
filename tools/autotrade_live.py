@@ -1633,6 +1633,13 @@ class Trader:
         live = [p for p in self.positions if p.get("instId") == op["inst"] and self._side_of(p) == op["side"]]
         if live:
             op.update(mark=num(live[0].get("markPx")), upl=num(live[0].get("upl")))
+            # Цена ликвидации по оценке OKX (во вкладку: где ликвидация позиции).
+            # Нет (пусто: риска ликвидации нет или кросс без оценки) — не пишем.
+            liq = num(live[0].get("liqPx"))
+            if liq > 0:
+                op["liq"] = liq
+            else:
+                op.pop("liq", None)
             return
         if self.clock() - num(op.get("opened")) < 60_000:
             return  # биржа ещё не показала только что открытую позицию
