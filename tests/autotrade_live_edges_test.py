@@ -8,6 +8,7 @@
 
     python3 tests/autotrade_live_edges_test.py
 """
+import http.client
 import io
 import json
 import os
@@ -81,6 +82,14 @@ class NetTest(unittest.TestCase):
         with self.assertRaises(lv.OkxError) as e:
             lv.http_transport("GET", "https://evil.example/api", {}, None)
         self.assertEqual(e.exception.code, "host")
+        # Сеть (обрыв, тайм-аут, оборванный ответ) — одна ошибка «net»: её ловят
+        # все места, что ловят отказы OKX; ордер с ней — «ответа нет», а не отказ.
+        for err in (urllib.error.URLError("dns"), TimeoutError("timed out"), ConnectionResetError(104, "reset"),
+                    http.client.RemoteDisconnected("closed"), http.client.IncompleteRead(b"x")):
+            with mock.patch.object(lv._OPENER, "open", side_effect=err), self.assertRaises(lv.OkxError) as e:
+                lv.http_transport("POST", url, {}, b"{}")
+            self.assertEqual(e.exception.code, "net", err)
+            self.assertFalse(lv.okx_answered(e.exception))
         with mock.patch.object(lv._OPENER, "open", return_value=Reply(b'{"assetPositions":[]}')) as op:
             self.assertEqual(lv.hl_info({"type": "clearinghouseState"}), {"assetPositions": []})
         req = op.call_args.args[0]
@@ -699,6 +708,235 @@ class HlBudgetTest(unittest.TestCase):
             lv.hl_info({"type": "allMids"})
             lv.hl_info({"type": "allMids"})
         self.assertEqual(out.getvalue().count("общий учёт бюджета Hyperliquid недоступен"), 1, "учёта нет — запрос идёт, строка одна")
+
+
+class ResilienceTest(base.Base):
+    """Жёсткая ревизия 05.12.2026 — отказоустойчивость: сбой по одной позиции
+    не держит остальные; сеть и перегрузка OKX — не отказ по бумаге; неясный
+    ответ на ордер — сверка по метке; один ответ Hyperliquid «закрыл» — не
+    повод закрывать; ручная докупка — не в стоп-кран; Hyperliquid молчит —
+    строка во вкладку."""
+
+    def test_answered_codes(self) -> None:
+        self.assertTrue(lv.okx_answered(lv.OkxError("51008", "маржа")))
+        self.assertTrue(lv.okx_answered(lv.OkxError("50011", "частота")), "частота — ответ: ордера нет")
+        for code in ("50004", "50026", "net", "502", "json", "?"):
+            self.assertFalse(lv.okx_answered(lv.OkxError(code, "")), code)
+
+    def test_entry_transient_and_network_not_a_block(self) -> None:
+        """Частота или занятость OKX на ордере, сеть на плече — бумага не
+        исключается, записи «входим» нет, сигнал ждёт: следующий шаг входит."""
+        for how in ("50011", "50013", "leverage"):
+            self.reset()
+            tr = self.go()
+            if how == "leverage":
+                real = tr.okx.set_leverage
+                tr.okx.set_leverage = mock.Mock(side_effect=lv.OkxError("net", "сеть"))  # type: ignore[method-assign]
+            else:
+                self.ex.reject["BTC-USDT-SWAP"] = how
+            self.opened(tr)
+            st = self.state()
+            self.assertEqual((st["last_skip"]["code"], st.get("blocked", {}), "entering" in st), ("net", {}, False), how)
+            self.assertTrue(any("OKX не ответил" in e and "сигнал ждёт" in e for e in st["events"]), how)
+            self.ex.reject.clear()
+            if how == "leverage":
+                tr.okx.set_leverage = real  # type: ignore[method-assign]
+            self.step(tr)
+            self.assertEqual(len(self.entries()), 1, how)
+            self.assertIsNotNone(self.open(), f"{how}: сигнал дождался — вошли")
+
+    def test_entry_ambiguous_answer_is_unconfirmed(self) -> None:
+        """50004 (тайм-аут шлюза: ордер мог пройти) — как ответа нет: запись
+        «входим» остаётся, сверка по метке; бумага не исключается."""
+        tr = self.go()
+        self.ex.reject["BTC-USDT-SWAP"] = "50004"
+        self.opened(tr)
+        st = self.state()
+        self.assertEqual((st["last_skip"]["code"], st.get("blocked", {})), ("unconfirmed", {}))
+        self.assertEqual(st["entering"]["inst"], "BTC-USDT-SWAP")
+
+    def test_resize_ambiguous_answer_keeps_pending(self) -> None:
+        """Долив с неясным ответом (50004) — метка ордера остаётся (итог
+        узнаем по ней); ясный отказ — метки нет."""
+        for code, kept in (("50004", True), ("51008", False)):
+            self.reset()
+            tr = self.go()
+            self.opened(tr)
+            self.ex.reject["BTC-USDT-SWAP"] = code
+            self.now += 1_000
+            self.his("0xt", "BTC", 0.5, 0.5, "B", 100_000.0)
+            self.step(tr)
+            self.assertEqual("pending" in self.open()["copy"], kept, code)
+
+    def test_instruments_kept_when_catalog_fails(self) -> None:
+        tr = self.go()
+        self.assertIn("BTC-USDT-SWAP", tr.instruments())
+        tr.instr_at = 0
+        with mock.patch.object(tr.okx, "instruments", side_effect=lv.OkxError("net", "сеть")):
+            self.assertIn("BTC-USDT-SWAP", tr.instruments(), "прежний каталог")
+            self.assertAlmostEqual(tr.instr_at, time.time() - lv.INSTR_TTL + 60, delta=5)
+            tr.instr = {}
+            with self.assertRaises(lv.OkxError):
+                tr.instruments()
+
+    def test_one_position_failure_does_not_hold_others(self) -> None:
+        """Сверка и сопровождение — по каждой позиции отдельно: сбой OKX по
+        одной — строка в журнал, остальные идут (их выходы — вовремя)."""
+        tr = self.go()
+        self.his("0xt", "BTC", 0, 0.5, "B", 100_000.0, ago=MIN)
+        tr.step()
+        self.his("0xt", "STX", 0, 10_000.0, "B", 0.5, ago=MIN)
+        self.step(tr)
+        self.assertEqual(len(self.state()["opens"]), 2)
+        real_track, real_follow = tr._track_one, tr._follow_one
+        seen: list[str] = []
+
+        def track(op: dict) -> None:
+            seen.append(op["inst"])
+            if op["inst"] == "BTC-USDT-SWAP":
+                raise lv.OkxError("net", "сеть")
+            real_track(op)
+
+        def follow(op: dict) -> None:
+            if op["inst"] == "BTC-USDT-SWAP":
+                raise lv.OkxError("51001", "бумаги нет")
+            real_follow(op)
+        self.his("0xt", "STX", 10_000.0, 10_000.0, "A", 0.5)   # он закрыл STX — выход по ней не ждёт BTC
+        with mock.patch.object(tr, "_track_one", side_effect=track), mock.patch.object(tr, "_follow_one", side_effect=follow):
+            self.step(tr)
+        self.assertEqual(seen, ["BTC-USDT-SWAP", "STX-USDT-SWAP"])
+        self.assertEqual([(m["instId"], m["side"]) for m in self.market_orders()][-1], ("STX-USDT-SWAP", "sell"))
+        ev = self.state()["events"]
+        self.assertTrue(any("BTC-USDT-SWAP: позиция не сверена — OKX net" in e for e in ev))
+        self.assertTrue(any("BTC-USDT-SWAP: сопровождение не удалось — OKX 51001" in e for e in ev))
+
+    def test_entry_network_error_does_not_fail_step(self) -> None:
+        """OKX не дал цену на входе — сигнал ждёт, шаг не падает (пауза шага
+        задержала бы и выходы)."""
+        tr = self.go()
+        with mock.patch.object(tr.okx, "quote", side_effect=lv.OkxError("net", "сеть")):
+            self.opened(tr)
+        st = self.state()
+        self.assertEqual(st["last_skip"]["code"], "net")
+        self.assertIn("OKX не ответил", st["last_skip"]["why"])
+        self.step(tr)
+        self.assertIsNotNone(self.open(), "сигнал дождался")
+
+    def test_brake_counts_only_bot_share_of_position(self) -> None:
+        """Владелец доложил руками в ту же позицию (net): её убыток — не убыток
+        копии; стоп-кран — по доле бота, и закрывает только объём бота."""
+        tr = self.go()
+        self.cross.add("0xt")
+        self.his("0xt", "BTC", 0, 1.0, "B", 100_000.0, ago=MIN, lev=20)   # у нас 100 контрактов, кросс
+        tr.step()
+        size = self.open()["size"]
+        p = self.ex.pos[0]
+        p["pos"] = str(2 * float(p["pos"]))   # владелец удвоил позицию руками
+        p["upl"] = "-40000"                    # доля бота — −20 000: меньше 22 000
+        self.step(tr)
+        self.assertEqual(len(self.market_orders()), 1, "ручная половина убытка — не в стоп-кран")
+        p["upl"] = "-44002"                    # доля бота — −22 001
+        self.step(tr)
+        out = self.market_orders()[1:]
+        self.assertEqual([(m["side"], float(m["sz"])) for m in out], [("sell", size)], "закрыт только объём бота")
+        self.assertEqual(lv.Trader.share({"size": 5}, {"pos": "0"}), 1.0)
+        self.assertEqual(lv.Trader.share({"size": 50}, {"pos": "-20"}), 1.0, "не больше всей позиции")
+
+    def seq(self, *answers: object) -> None:
+        """Ответы Hyperliquid по порядку (исключение — не ответил); дальше — из сделок сценария."""
+        queue = list(answers)
+
+        def hl(payload: dict) -> object:
+            if queue:
+                a = queue.pop(0)
+                if isinstance(a, Exception):
+                    raise a
+                return a
+            return self.book_state(payload)
+        self.hl_orders = hl
+
+    def test_one_closed_answer_is_confirmed_before_exit(self) -> None:
+        """Hyperliquid ответил «позиции нет» — повторный запрос сразу: позиция
+        есть — не выходим (строка в журнал); не ответил — не выходим, проверим
+        на следующем опросе; подтвердил — выходим."""
+        tr = self.go()
+        self.opened(tr)
+        empty = self.state_hl()
+        self.seq(empty)
+        self.step(tr)
+        self.assertEqual(len(self.market_orders()), 1, "второй ответ — позиция есть: держим")
+        self.assertTrue(any("повторный запрос — позиция есть: не выходим" in e for e in self.state()["events"]))
+        self.seq(empty, lv.OkxError("net", "сеть"))
+        self.step(tr)
+        self.assertEqual(len(self.market_orders()), 1, "не подтвердил — держим")
+        self.seq(empty, empty)
+        self.step(tr)
+        self.assertEqual(self.market_orders()[-1]["side"], "sell", "подтвердил — выходим")
+        flipped = self.state_hl(("BTC", "-0.5"))
+        self.reset()
+        tr = self.go()
+        self.opened(tr)
+        self.seq(flipped, flipped)
+        self.step(tr)
+        self.assertTrue(any("развернул BTC (по Hyperliquid) — выходим" in e for e in self.state()["events"]))
+        self.assertEqual(self.trades()[-1]["why"], "трейдер вышел")
+
+    def test_scan_confirms_disappeared_position(self) -> None:
+        """Опрос по кругу: позиция пропала — повторный запрос; второй ответ —
+        она есть: позиции кошелька не стираются (иначе следующий опрос выдал бы
+        старую позицию за новый сигнал); подтвердил — стёрта; не ответил —
+        круг дальше, позиции — как были."""
+        tr = self.go()
+        tr.leaders = {"0xw": [10.0, 10.0, 0.0]}
+        tr.scan_pos = {"0xw": {"ETH": Decimal("1")}}
+        one = self.state_hl(("ETH", "1"), px="3000")
+        empty = self.state_hl()
+        for answers, want, calls in (((one, empty), Decimal(1), 2), ((empty, empty, one, empty), Decimal(1), 4),
+                                     ((empty, empty, lv.OkxError("net", "сеть")), Decimal(1), 3),
+                                     ((empty, empty, empty, empty), None, 4)):
+            self.hl_calls.clear()
+            self.seq(*answers)
+            self.assertEqual(lv.Trader.scan(tr), [], answers)
+            self.assertEqual(tr.scan_pos["0xw"].get("ETH"), want, answers)
+            self.assertEqual(len(self.hl_calls), calls, "повторный запрос — только когда позиция пропала")
+            self.assertEqual(tr.st["scan"]["ok"], calls != 3, answers)
+
+    def test_hyperliquid_outage_said_once_and_recovery(self) -> None:
+        tr = self.go()
+        self.hl_orders = lv.OkxError("net", "сеть")
+        tr._hl_state("0xw")
+        self.hl_orders = base.BOOK
+        tr._hl_state("0xw")
+        self.assertFalse(any("Hyperliquid" in e for e in tr.st.get("events", [])), "короткий сбой — без строк")
+        self.hl_orders = lv.OkxError("net", "сеть")
+        self.assertIsNone(tr._hl_state("0xw"))
+        self.now += lv.HL_DOWN_ALERT_MS - 1
+        tr._hl_state("0xw")
+        self.assertFalse(any("Hyperliquid не отвечает" in e for e in tr.st.get("events", [])), "меньше 3 минут — молчим")
+        self.now += 1
+        tr._hl_state("0xw")
+        self.now += 60_000
+        self.hl_orders = {"bad": 1}   # ответ не похож на состояние счёта — тоже «не ответил»
+        tr._hl_state("0xw")
+        ev = [e for e in tr.st["events"] if "Hyperliquid" in e]
+        self.assertEqual(len(ev), 1)
+        self.assertIn("Hyperliquid не отвечает 3 мин — новых сигналов нет", ev[0])
+        self.hl_orders = base.BOOK
+        self.assertIsNotNone(tr._hl_state("0xw"))
+        self.assertIn("Hyperliquid снова отвечает (не отвечал 4 мин)", tr.st["events"][-1])
+        self.assertEqual((tr.hl_down_at, tr.hl_down_said), (0, False))
+        tr._hl_state("0xw")
+        self.assertEqual(sum("снова отвечает" in e for e in tr.st["events"]), 1, "без сбоя — молчим")
+
+    def test_adopt_failure_keeps_position_unverified(self) -> None:
+        tr = self.go()
+        tr.positions = [{"instId": "BTC-USDT-SWAP", "pos": "1", "posSide": "net"}]
+        hist = [{"clOrdId": "wtin1", "state": "filled", "side": "buy", "cTime": str(self.now), "ordId": "9"}]
+        with mock.patch.object(tr.okx, "history", return_value=hist), \
+                mock.patch.object(tr, "adopt", side_effect=lv.OkxError("net", "сеть")):
+            tr.find_own()
+        self.assertIn("BTC-USDT-SWAP", tr.unverified, "своя, не принята — новых входов нет")
+        self.assertTrue(any("своя позиция не принята — OKX net" in e for e in tr.st["events"]))
 
 
 class OkxBudgetTest(unittest.TestCase):

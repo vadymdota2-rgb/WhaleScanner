@@ -107,6 +107,7 @@ import functools
 import gc
 import hashlib
 import hmac
+import http.client
 import json
 import math
 import os
@@ -189,6 +190,7 @@ ACCOUNT_FAIL_PAUSE_SEC = 60   # шаг счёта друга упал — пау
 ACCOUNT_ID = re.compile(r"[0-9a-f]{8}")
 SYNC_SEC = 15              # сверка счёта
 INSTR_TTL = 3600           # каталог OKX — раз в час
+HL_DOWN_ALERT_MS = 3 * 60_000   # Hyperliquid молчит дольше — строка во вкладку
 # Общие на все счета ответы (Shared): позиция трейдера на Hyperliquid — 10 с
 # (опрос по кругу у всех счетов в одну минуту — один запрос), каталог OKX —
 # 10 минут, цена OKX — 1 с.
@@ -208,9 +210,22 @@ BLOCK_CODES = {"51001", "51155", "51156", "51010"}
 # всего рынка (SWAP или FUTURES) на 30 минут: одна проверка ордером раз в
 # полчаса; ключ исправлен — следующий сигнал входит.
 MARKET_CODES = {"50124"}
+# Ответ OKX, который не говорит, принят ли ордер: 50004 — «тайм-аут шлюза, это
+# не значит, что запрос прошёл или нет», 50026 — «системная ошибка». Как
+# ответа нет: ордер ищем по метке, а не считаем отказом.
+AMBIGUOUS_CODES = {"50004", "50026"}
+# Ордер не принят из-за частоты или занятости OKX — бумага ни при чём: без
+# паузы по бумаге, сигнал ждёт, повтор на следующем шаге.
+TRANSIENT_CODES = {"50001", "50011", "50013", "50061"}
 MARKET_PAUSE_MS = 30 * 60_000
 BLOCK_MS = 7 * 86_400_000
 FAIL_PAUSE_MS = 15 * 60_000  # другой отказ ордера — эту бумагу не трогать 15 минут
+
+
+def okx_answered(e: OkxError) -> bool:
+    """Ответ — решение биржи по запросу (пятизначный код), а не сеть, шлюз или
+    неясный ответ: ордера с таким ответом точно нет."""
+    return e.code.isdigit() and len(e.code) == 5 and e.code not in AMBIGUOUS_CODES
 
 
 def scanned(coin: str) -> bool:
@@ -273,6 +288,11 @@ def http_transport(method: str, url: str, headers: dict[str, str], body: bytes |
             return _read_json(e, 1 << 20)
         except OkxError:
             raise OkxError(str(e.code), "HTTP") from None
+    except (OSError, http.client.HTTPException) as e:
+        # Сеть (обрыв, тайм-аут, DNS, TLS, оборванный ответ) — одна ошибка OKX
+        # «net»: её ловят все места, что ловят отказы OKX, а ордер с таким
+        # ответом — «ответа нет» (мог уйти: сверка по метке), а не «отказ».
+        raise OkxError("net", f"сеть: {type(e).__name__}: {e}"[:200]) from None
 
 
 # ── общий бюджет Hyperliquid на сервер ──────────────────────────────────────
@@ -1408,6 +1428,8 @@ class Trader:
         self.kept: Kept | None = None               # сохранённые трейдеры (общие на все счета службы)
         self._kept_keys: frozenset[str] = frozenset()
         self._logged: dict[str, float] = {}         # повторяющийся сбой → когда последний раз в журнал службы
+        self.hl_down_at = 0                         # Hyperliquid не отвечает с (мс; 0 — отвечает)
+        self.hl_down_said = False                   # и об этом уже сказано во вкладке
         self._saved: tuple[str, float] = ("", -math.inf)   # что и когда записано в state.json (без сигнала жизни)
 
     # состояние
@@ -1524,7 +1546,16 @@ class Trader:
         нельзя (50124). Где есть XPERP — берём его."""
         if not self.instr or time.time() - self.instr_at > INSTR_TTL:
             got: dict[str, dict[str, Any]] = {}
-            for r in self.okx.instruments("SWAP"):
+            try:
+                rows = self.okx.instruments("SWAP")
+            except OkxError:
+                if not self.instr:
+                    raise
+                # Каталог не обновился — прежний (бумаги меняются редко), снова
+                # через минуту: сбой каталога не должен останавливать выходы.
+                self.instr_at = time.time() - INSTR_TTL + 60
+                return self.instr
+            for r in rows:
                 if r.get("state") == "live" and str(r.get("instId", "")).endswith("-USDT-SWAP"):
                     got[r["instId"]] = r
             try:
@@ -1625,7 +1656,11 @@ class Trader:
         """Наши позиции: есть — цена и итог сейчас; нет — закрылась (руками
         или ликвидация): записать сделку по истории позиций."""
         for op in list(self.st["opens"]):
-            self._track_one(op)
+            try:
+                self._track_one(op)
+            except OkxError as e:
+                # Сбой по одной позиции не держит остальные (их выходы, сверку).
+                self.event(f"{op['inst']}: позиция не сверена — {e}; повтор на следующей сверке")
 
     def _track_one(self, op: dict[str, Any]) -> None:
         # Своя позиция — та же бумага и та же сторона (в режиме long/short на
@@ -1714,7 +1749,11 @@ class Trader:
         (_copy_follow). Не вышло (сбой, отказ) — запись «выходим» остаётся,
         попытка — раз в минуту."""
         for op in list(self.st["opens"]):
-            self._follow_one(op)
+            try:
+                self._follow_one(op)
+            except OkxError as e:
+                # Сбой по одной позиции не держит выходы остальных.
+                self.event(f"{op['inst']}: сопровождение не удалось — {e}; повтор на следующей сверке")
 
     def _follow_one(self, op: dict[str, Any]) -> None:
         now = self.clock()
@@ -1783,7 +1822,7 @@ class Trader:
         w, slot = op["copy"].get("wallet"), op.get("slot")
         his = [o for o in self.st["opens"] if td_of(o) == "cross" and isinstance(o.get("copy"), dict)
                and o["copy"].get("wallet") == w and o.get("slot") == slot]
-        loss = -sum(num(p.get("upl")) for o in his for p in self.positions
+        loss = -sum(num(p.get("upl")) * self.share(o, p) for o in his for p in self.positions
                     if p.get("instId") == o["inst"] and self._side_of(p) == o["side"])
         limit = core.brake_limit(num(op.get("slot_cap")) or self.equity / MAX_OPEN)
         if not loss > limit:
@@ -1795,6 +1834,13 @@ class Trader:
                 o["exit"] = {"at": self.clock(), "tried": 0, "why": why}
                 self.event(f"{o['inst']}: {why} — закрываю позицию бота по рынку")
         return why
+
+    @staticmethod
+    def share(op: dict[str, Any], p: dict[str, Any]) -> float:
+        """Доля позиции OKX, которая — бота: владелец мог доложить руками в ту же
+        позицию (режим net), и её итог — не итог копии."""
+        pos = abs(num(p.get("pos")))
+        return min(1.0, max(0.0, num(op.get("size"))) / pos) if pos > 0 else 1.0
 
     @staticmethod
     def wkey(s: dict[str, Any]) -> tuple[str, int, str]:
@@ -1840,8 +1886,21 @@ class Trader:
             return ""
         szi = hl[0]
         if szi == 0 or (szi > 0) != (op["side"] > 0):
-            return (f"трейдер {cp['wallet'][:10]}… {'закрыл' if szi == 0 else 'развернул'} {coin} (по Hyperliquid) — "
-                    "выходим вместе с ним")
+            # Один ответ «закрыл» — не повод закрывать: неполный ответ Hyperliquid
+            # закрыл бы позицию зря. Повторный запрос сразу; не ответил — проверим
+            # на следующем опросе; позиция есть — не выходим.
+            again = self._hl_pos(str(cp["wallet"]), coin)
+            if again is None:
+                return ""
+            if again[0] != 0 and (again[0] > 0) == (op["side"] > 0):
+                self.event(f"{op['inst']}: Hyperliquid ответил, что трейдер {'закрыл' if szi == 0 else 'развернул'} {coin}, "
+                           "а повторный запрос — позиция есть: не выходим")
+                hl = again
+            else:
+                szi = again[0]
+                return (f"трейдер {cp['wallet'][:10]}… {'закрыл' if szi == 0 else 'развернул'} {coin} (по Hyperliquid) — "
+                        "выходим вместе с ним")
+            szi = hl[0]
         cp["his_now"] = int(abs(szi) * core.NANOS)
         if td_of(op) == "isolated" and not hl[4] and hl[2] > 0 and hl[5] > 0:
             self._copy_margin(op, hl[2] / (float(abs(szi)) * hl[5]))
@@ -1886,10 +1945,16 @@ class Trader:
             got = self.hl({"type": "clearinghouseState", "user": wallet, **({"dex": dex} if dex else {})})
         except (OkxError, OSError, ValueError) as e:
             self._log_once("hl", f"[AUTO-LIVE] позиция трейдера не получена — {e}; повтор позже")
+            self._hl_down()
             return None
         if not (isinstance(got, dict) and isinstance(got.get("marginSummary"), dict)
                 and isinstance(got.get("assetPositions"), list)):
+            self._hl_down()
             return None
+        if self.hl_down_at and self.hl_down_said:
+            self.event(f"Hyperliquid снова отвечает (не отвечал {(self.clock() - self.hl_down_at) // 60_000} мин) — "
+                       "сигналы и выходы вслед за трейдерами — как обычно")
+        self.hl_down_at, self.hl_down_said = 0, False
         out: dict[str, tuple[Decimal, float, float, float, bool]] = {}
         for ap in got["assetPositions"]:
             pos = ap.get("position") if isinstance(ap, dict) else None
@@ -1911,6 +1976,17 @@ class Trader:
             out[pos["coin"]] = (szi, entry, max(0.0, num(lv_.get("value"))) if isinstance(lv_, dict) else 0.0,
                                 margin, isinstance(lv_, dict) and lv_.get("type") == "cross")
         return out, max(0.0, num(got["marginSummary"].get("accountValue")))
+
+    def _hl_down(self) -> None:
+        """Hyperliquid не ответил: молчит дольше HL_DOWN_ALERT_MS — одна строка
+        во вкладку (сигналов нет, выходы вслед за трейдерами ждут; позиции
+        держим), ответил снова — строка «снова отвечает»."""
+        now = self.clock()
+        self.hl_down_at = self.hl_down_at or now
+        if not self.hl_down_said and now - self.hl_down_at >= HL_DOWN_ALERT_MS:
+            self.hl_down_said = True
+            self.event(f"Hyperliquid не отвечает {HL_DOWN_ALERT_MS // 60_000} мин — новых сигналов нет, выходы вслед за "
+                       "трейдерами ждут его ответа; позиции держим (по сбою не закрываем)")
 
     def _hl_pos(self, wallet: str, coin: str) -> tuple[Decimal, float, float, float, bool, float] | None:
         """Позиция кошелька по бумаге прямо с Hyperliquid: (размер со знаком,
@@ -1942,14 +2018,15 @@ class Trader:
         w = wallets[m % len(wallets)]
         for k in [k for k in self.scan_pos if k not in self.leaders]:
             del self.scan_pos[k]   # не отобран больше — его позиции не нужны
-        pos: dict[str, tuple[Decimal, float, float, float, bool, float]] = {}
-        for dex in SCAN_DEXES:
-            got = self._hl_state(w, dex)
-            if got is None:
-                self.st["scan"] = {"at": now, "wallet": w, "wallets": len(wallets), "ok": False}
-                return []
-            for coin, p in got[0].items():
-                pos[coin] = (*p, got[1])   # капитал — той площадки, где позиция
+        prev = self.scan_pos.get(w)
+        pos = self._scan_fetch(w)
+        if pos is not None and prev and any(v != 0 and (c not in pos or pos[c][0] == 0) for c, v in prev.items()):
+            # Позиция пропала — повторный запрос: неполный ответ Hyperliquid иначе
+            # стёр бы её, а следующий опрос выдал бы старую позицию за новый сигнал.
+            pos = self._scan_fetch(w)
+        if pos is None:
+            self.st["scan"] = {"at": now, "wallet": w, "wallets": len(wallets), "ok": False}
+            return []
         self.st["scan"] = {"at": now, "wallet": w, "wallets": len(wallets), "ok": True}
         # Ждущие сигналы этого трейдера: позиции уже нет, развернул или закрыл
         # COPY_CLOSE_PCT % — сигнал снять (step), а не ждать цену впустую.
@@ -1959,7 +2036,6 @@ class Trader:
             if wk[2] == w and (cur == 0 or (cur > 0) != (wk[1] > 0)
                                or core.copy_closed(his, max(his, int(num(sg["copy"].get("his0")))))):
                 self.scan_out.append(wk)
-        prev = self.scan_pos.get(w)
         self.scan_pos[w] = {c: p[0] for c, p in pos.items()}
         out: list[dict[str, Any]] = []
         for coin, (szi, px, lev, _margin, cross, acct) in pos.items() if prev is not None else ():
@@ -1971,6 +2047,19 @@ class Trader:
                         "copy": {"wallet": w, "his0": his, "his_now": his, "ts": now, "lev": int(lev),
                                  "acct": int(acct * NANOS), "px": px, "cross": cross}})
         return out
+
+    def _scan_fetch(self, w: str) -> dict[str, tuple[Decimal, float, float, float, bool, float]] | None:
+        """Позиции кошелька на всех площадках опроса (SCAN_DEXES): {бумага:
+        (размер, вход, плечо, маржа, кросс ли, капитал площадки)}; какая-то не
+        ответила — None."""
+        pos: dict[str, tuple[Decimal, float, float, float, bool, float]] = {}
+        for dex in SCAN_DEXES:
+            got = self._hl_state(w, dex)
+            if got is None:
+                return None
+            for coin, p in got[0].items():
+                pos[coin] = (*p, got[1])   # капитал — той площадки, где позиция
+        return pos
 
     def _copy_resize(self, op: dict[str, Any], target: float) -> str:
         """Наш объём — к target контрактов (на шаге бумаги) лимитным ордером
@@ -2025,7 +2114,7 @@ class Trader:
             try:
                 self.okx.order(body)
             except OkxError as e:
-                if e.code.isdigit() and len(e.code) == 5:
+                if okx_answered(e):
                     cp.pop("pending", None)   # биржа отказала (цена ушла — лимит взял бы с рынка) — ордера нет
                 raise
             o = self.okx.get_order(op["inst"], cl_id=cl)
@@ -2325,16 +2414,21 @@ class Trader:
             self.okx.order({"instId": inst, "tdMode": td, "side": "buy" if s["side"] > 0 else "sell",
                             "ordType": "market", "sz": fmt_dec(sz), "clOrdId": cl, **self._ps(s["side"])})
         except OkxError as e:
-            if self.st.get("entering") and not (e.code.isdigit() and len(e.code) == 5):
+            if self.st.get("entering") and not okx_answered(e):
                 # Ответ не от биржи (ошибка шлюза, обрыв, порча ответа): ордер
                 # мог уйти. Запись «входим» остаётся — сверка найдёт его по метке
                 # и примет исполнение или снимет; до тех пор новых входов нет.
                 self.event(f"{inst}: ответ на ордер не получен — {e}; сверка по счёту")
                 self.save()
                 return self._skip("unconfirmed", f"{inst}: ответ на ордер не получен — сверка")
-            # Ордер не принят биржей — позиции нет.
+            # Ордер не принят биржей (или не ушёл: сеть на плече) — позиции нет.
             self.st.pop("entering", None)
             why = str(e).split(" [")[0][:400]
+            if not okx_answered(e) or e.code in TRANSIENT_CODES:
+                # Сеть до ордера или OKX перегружен — бумага ни при чём: без паузы
+                # по ней, сигнал ждёт (до COPY_WAIT_MS), повтор на следующем шаге.
+                self.event(f"{inst}: OKX не ответил — {why}; сигнал ждёт, повтор")
+                return self._skip("net", f"{inst}: OKX не ответил ({e.code}) — повтор")
             if e.code in MARKET_CODES:
                 # Закрыто ключу, а не бумаге: пауза всего рынка, бумаги не исключаются.
                 self.st["market_block"][inst_type(inst)] = {"at": now, "why": why}
@@ -2492,7 +2586,12 @@ class Trader:
                       and self.clock() - num(o.get("cTime")) < 7 * 86_400_000
                       and str(o.get("ordId") or "") not in self.st["closed_ids"]]
             if tagged:
-                self.adopt(p, tagged[0])
+                try:
+                    self.adopt(p, tagged[0])
+                except OkxError as e:
+                    # Своя, но не принята (OKX не дал цену): пока не примем — новых входов нет.
+                    self.unverified.add(inst)
+                    self.event(f"{inst}: своя позиция не принята — {e}; повтор")
                 return
 
     def step(self) -> None:
@@ -2524,7 +2623,13 @@ class Trader:
             if key in self.miss_wait:
                 continue   # ордер входа только что не исполнился — не долбить ордерами каждые 5 с
             self.skip_code = "other"
-            why = self.try_enter(s)
+            try:
+                why = self.try_enter(s)
+            except OkxError as e:
+                # OKX не ответил до ордера (цена, каталог) — сигнал ждёт, остальные —
+                # дальше, шаг не падает (его пауза задержала бы и выходы).
+                self.skip_code = "net"
+                why = f"OKX не ответил — {str(e)[:200]}; сигнал ждёт, повтор"
             if not why:
                 # Вошли — этот сигнал снят, остальные ждут свободного стойла (их MAX_OPEN);
                 # следующий вход — после сверки счёта (доступная маржа уже меньше).

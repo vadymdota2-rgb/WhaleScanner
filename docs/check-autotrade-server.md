@@ -218,7 +218,7 @@ journalctl -u whale-autotrade --since "-6 hour" --no-pager | grep -v -iE 'key|se
 выход не попал в базу (вышли на его следующей сделке); `market` —
 ключу закрыт рынок; `blocked` — OKX не даёт торговать бумагой; `unverified`,
 `own_unknown`, `entering`, `unconfirmed` — бот ждёт сверку счёта;
-`limit_miss` — рыночный ордер входа не исполнился (биржа сняла без сделки); `no_inst`, `other_asset`,
+`limit_miss` — рыночный ордер входа не исполнился (биржа сняла без сделки); `net` — OKX не ответил (сеть, перегрузка, частота) до ордера или отказал по частоте: сигнал ждёт, повтор на следующем шаге, бумага не исключается; `no_inst`, `other_asset`,
 `no_price`, `bad_params`, `min_size`, `tick`, `no_equity` — бумага или счёт
 не подходят.
 
