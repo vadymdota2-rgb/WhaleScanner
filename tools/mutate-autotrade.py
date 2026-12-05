@@ -542,7 +542,7 @@ CORE_MUTS = [
     ('COPY_CLOSE_PCT = 90 ', 'COPY_CLOSE_PCT = 95 ', "закрыл 90 % — порог в коде"),
     ('lambda r: r[3] <= TRADER_MAX_HOLD_MS)', 'lambda r: True)', "трейдеры — позиции не дольше суток"),
     ('r[4] <= start - TRADER_MIN_AGE_DAYS * DAY_MS', 'True', "залётные: торгует от 14 дней"),
-    ('lambda r: r[5] >= TRADER_MIN_DAYS)', 'lambda r: True)', "залётные: закрытия в 2 разных днях"),
+    ('lambda r: r[5] >= TRADER_MIN_DAYS)', 'lambda r: True)', "залётные: сделки закрывал минимум в 2 разных днях"),
     ('lambda r: r[6] == 0)', 'lambda r: True)', "залётные: ни одной ликвидации"),
     ('lambda r: r[7] >= TRADER_MIN_PF * r[8])', 'lambda r: True)', "залётные: плюсов вдвое больше минусов"),
     ('TRADER_MIN_AGE_DAYS = 14', 'TRADER_MIN_AGE_DAYS = 7', "залётные: стаж — 14 дней (в коде)"),

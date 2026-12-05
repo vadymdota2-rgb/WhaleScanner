@@ -87,9 +87,10 @@ def okx_candidate(coin: str) -> tuple[str, float]:
 # будущего; список — раз в сутки.
 # Против «залётных» (правило владельца 29.11.2026: «недавно торганул 6 раз в
 # плюс, а потом его ликвидировало»): торгует давно — первая сделка не позже
-# TRADER_MIN_AGE_DAYS до суток отбора; не одним заходом — закрытия в
-# TRADER_MIN_DAYS разных днях; ни одной ликвидации за окно; прибыль закрытий — не меньше TRADER_MIN_PF ×
-# убытков (9 мелких плюсов не прячут один огромный минус).
+# TRADER_MIN_AGE_DAYS до суток отбора; не одним заходом — сделки закрывал
+# минимум в TRADER_MIN_DAYS разных сутках (UTC) — шесть плюсов за один вечер
+# не стиль, а удача; ни одной ликвидации за окно; прибыль закрытий — не
+# меньше TRADER_MIN_PF × убытков (9 мелких плюсов не прячут один огромный минус).
 LEADER_DAYS = 30
 TRADER_MIN_TRADES = 5
 TRADER_MAX_TRADES = 200
@@ -242,8 +243,9 @@ def trader_rules(start: int) -> list[tuple[str, bool, Callable[[list[float]], bo
     Сделок от TRADER_MIN_TRADES до TRADER_MAX_TRADES, винрейт от
     TRADER_WINRATE (точно, без округления), позиции не дольше
     TRADER_MAX_HOLD_MS; не «залётный»: первая сделка не позже
-    TRADER_MIN_AGE_DAYS до start, закрытия — в TRADER_MIN_DAYS разных днях,
-    ни одной ликвидации, плюсов не меньше TRADER_MIN_PF × минусов, пополнял
+    TRADER_MIN_AGE_DAYS до start, сделки закрывал минимум в TRADER_MIN_DAYS
+    разных сутках (UTC), ни одной ликвидации, плюсов не меньше TRADER_MIN_PF ×
+    минусов, пополнял
     счёт, пока позиция в убытке, не больше TRADER_MAX_DEPOSITS раз, доливал
     в убыток не больше TRADER_MAX_LOSS_ADDS раз в одной позиции; ROI за окно
     (итог закрытий / капитал на самой ранней сделке) — от TRADER_MIN_ROI %."""
@@ -251,7 +253,7 @@ def trader_rules(start: int) -> list[tuple[str, bool, Callable[[list[float]], bo
             (f"винрейт от {TRADER_WINRATE} %", False, lambda r: 100 * r[1] >= TRADER_WINRATE * r[0]),
             (f"позиции не дольше {TRADER_MAX_HOLD_MS // DAY_MS} дней", False, lambda r: r[3] <= TRADER_MAX_HOLD_MS),
             (f"торгует от {TRADER_MIN_AGE_DAYS} дней", True, lambda r: r[4] <= start - TRADER_MIN_AGE_DAYS * DAY_MS),
-            (f"закрытия в {TRADER_MIN_DAYS} разных днях", True, lambda r: r[5] >= TRADER_MIN_DAYS),
+            (f"сделки закрывал минимум в {TRADER_MIN_DAYS} разных днях", True, lambda r: r[5] >= TRADER_MIN_DAYS),
             ("без ликвидаций", True, lambda r: r[6] == 0),
             (f"плюсов не меньше {TRADER_MIN_PF:g} × минусов", True, lambda r: r[7] >= TRADER_MIN_PF * r[8]),
             (f"пополнял счёт в убытке не больше {TRADER_MAX_DEPOSITS} раз", True, lambda r: r[9] <= TRADER_MAX_DEPOSITS),

@@ -159,8 +159,8 @@ EOF
 трейдеров; 29.11, 30.11, 03.12): трейдеры — как рейтинг Hyperliquid во вкладке,
 за 30 дней до начала суток (UTC), список раз в сутки: 5–200 закрытий (больше —
 бот), винрейт от 98 % (точно, без округления), не забанен, не «залётный»
-(торгует от 14 дней, закрытия в 2 разных днях, без ликвидаций, плюсы ≥ 2 ×
-минусы), не спасает позиции деньгами, ROI за 30 дней — от 10 % капитала, и
+(торгует от 14 дней, сделки закрывал минимум в 2 разных днях, без
+ликвидаций, плюсы ≥ 2 × минусы), не спасает позиции деньгами, ROI за 30 дней — от 10 % капитала, и
 каждую позицию закрывает полностью в течение 10 дней (05.12, было 7; сейчас
 нет открытой старше 10 дней); трейдеры, с кем у счёта больше 3 сделок в плюс, — в списке
 навсегда, мимо фильтров (убрать — только владелец во вкладке); отобранные —
@@ -327,6 +327,57 @@ PY
 Ожидается: служба жива. Путей может не быть (окно — 2 секунды, запросы
 редкие) — это норма. Файла нет — служба не запущена или каталог без прав.
 
+## 4г. Порог дней — сколько трейдеров при каждом пороге (только чтение)
+
+Правило «сделки закрывал минимум в 2 разных днях» (раздел 130 устройства):
+сколько трейдеров, прошедших **все остальные** правила, осталось бы при
+пороге 1…7 разных суток с закрытиями и при пороге «полностью закрыл от N
+разных позиций». База — только на чтение, ничего не пишется.
+
+```bash
+cd "$T" && python3 -I - <<'PY'
+import collections, os, sys, time
+sys.path.insert(0, os.path.expanduser("~/WhaleScanner/tools"))
+import autotrade_core as core, autotrade_live as live
+db = os.path.expanduser("~/WhaleScanner/hyperliquid.db")
+start = int(time.time() * 1000) // core.DAY_MS * core.DAY_MS
+since = start - core.LEADER_DAYS * core.DAY_MS
+con = core.open_ro(db)
+banned = con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'hl_banned'").fetchone()
+full = collections.Counter()      # полностью закрытых (или развёрнутых) позиций
+full_days = collections.defaultdict(set)
+pos = {}
+def rows():
+    for row in con.execute(live.LEADER_SQL_BAN if banned else live.LEADER_SQL, (since, start)):
+        w, coin, ts, code, flat, nanos, st, sz, side = row[:9]
+        was = int(st) if st is not None else pos.get((w, coin))
+        after = core.position_after(was, sz, side) if was is not None else None
+        if was and after is not None and (after == 0 or (after > 0) != (was > 0)):
+            full[w] += 1
+            full_days[w].add(int(ts) // core.DAY_MS)
+        pos[(w, coin)] = after
+        yield row
+t0 = time.time()
+res = core.trader_results(rows(), start, since)
+con.close()
+rules = core.trader_rules(start)
+other = [ok for name, _, ok in rules if "разных днях" not in name]
+assert len(other) == len(rules) - 1, "правило дней не найдено по названию"
+base = {w: r for w, r in res.items() if all(ok(r) for ok in other)}
+print(f"кошельков с закрытиями: {len(res)}; прошли все правила, кроме дней: {len(base)}; {time.time() - t0:.0f} с")
+print("отобрано сейчас (порог", core.TRADER_MIN_DAYS, "):", sum(r[5] >= core.TRADER_MIN_DAYS for r in base.values()))
+for k in range(1, 8):
+    print(f"  сутки с закрытиями ≥ {k}: {sum(r[5] >= k for r in base.values())}")
+for k in range(1, 6):
+    print(f"  полностью закрытых позиций ≥ {k}: {sum(full[w] >= k for w in base)}"
+          f"; из них в ≥ 2 разных сутках: {sum(full[w] >= k and len(full_days[w]) >= 2 for w in base)}")
+print("у прошедших (дни, полных позиций, закрытий):",
+      sorted((int(r[5]), full[w], int(r[0])) for w, r in base.items())[:40])
+PY
+```
+
+Доложить все строки вывода как есть (кошельки не печатаются).
+
 ## 5. Бэктест руками — не запускать
 
 Его считает служба ночью и по кнопке «Пересчитать сейчас» (шаг 6); второй
@@ -467,6 +518,7 @@ rm -rf "$T"
    (Hyperliquid молчал, каталог прислал другой размер контракта, позиция на
    бирже меньше записи, стоп-кран, ответ на ордер не получен) — с временем;
    последние события журнала и закрытые сделки; сбои в журнале службы.
+   Порог дней (шаг 4г) — все строки вывода.
    Счета друзей: у каждого — жив ли, ошибка, капитал, позиции, ликвидация
    ближе 10 %.
 6. Ночной пересчёт: включён ли модуль, когда был последний, идёт ли сейчас
