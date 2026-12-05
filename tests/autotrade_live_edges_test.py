@@ -1184,12 +1184,25 @@ class FuzzFindingsTest(base.Base):
     """Находки фаззинга (autotrade_fuzz_test.py, 05.12.2026) — каждая точным случаем."""
 
     def test_deep_json_is_not_a_crash(self) -> None:
+        # Глубина, на которой разбор падает RecursionError, зависит от стека
+        # (Python 3.14 меряет сам стек: на машине CI 100 000 скобок разбираются) —
+        # поэтому RecursionError подставлен точно, а настоящий глубокий ответ —
+        # только «не роняет»: либо разобран, либо «не JSON».
         deep = b"[" * 100_000 + b"]" * 100_000
-        with self.assertRaises(lv.OkxError) as e:
-            lv._read_json(Reply(deep), lv.MAX_REPLY)
-        self.assertEqual(e.exception.code, "json")
+        with mock.patch.object(json, "loads", side_effect=RecursionError("too deep")):
+            with self.assertRaises(lv.OkxError) as e:
+                lv._read_json(Reply(deep), lv.MAX_REPLY)
+            self.assertEqual(e.exception.code, "json")
+            with mock.patch.object(core.OPENER, "open", return_value=Reply(deep)), mock.patch.object(core, "okx_budget_path", None):
+                self.assertIsNone(core.okx_public("/api/v5/public/instruments", {}))
+        try:
+            got = lv._read_json(Reply(deep), lv.MAX_REPLY)
+        except lv.OkxError as err:
+            self.assertEqual(err.code, "json")
+        else:
+            self.assertIsInstance(got, list)
         with mock.patch.object(core.OPENER, "open", return_value=Reply(deep)), mock.patch.object(core, "okx_budget_path", None):
-            self.assertIsNone(core.okx_public("/api/v5/public/instruments", {}))
+            self.assertIsNone(core.okx_public("/api/v5/public/instruments", {}), "список вместо объекта — не ответ")
 
     def test_contract_value_must_be_plausible(self) -> None:
         ins = {"ctVal": "10", "ctMult": "1", "lotSz": "1", "minSz": "1"}
