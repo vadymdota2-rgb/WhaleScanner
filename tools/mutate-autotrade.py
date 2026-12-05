@@ -35,6 +35,7 @@ MUTS = [
     ("* self.share(op, live[0]) if live", "if live", "стойло: ручная докупка — не маржа бота"),
     ("            after = str(got[-1].get(\"ordId\") or \"\") if len(got) == 100 else \"\"", "            after = \"\"",
      "история ордеров — дальше первой сотни"),
+    ("            if not after or pages <= 0:", "            if not after:", "история ордеров — не больше 4 страниц"),
     ("        hot = self.hot.all(now) & set(self.leaders)", "        hot = frozenset[str]()", "с копиями: мимо круга — каждые 30 с"),
     ("            if now - self.hot_at.get(w, -COPY_POLL_SEC * 1000) >= COPY_POLL_SEC * 1000:", "            if True:",
      "с копиями: не чаще раза в 30 с"),

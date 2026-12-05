@@ -720,14 +720,14 @@ class Okx:
         каждые 20 с — ордер входа за неделю мог уйти дальше первой сотни)."""
         out: list[dict[str, Any]] = []
         after = ""
-        for _ in range(pages):
+        while True:
             got = self.call("GET", "/api/v5/trade/orders-history",
                             {"instType": inst_type(inst), "instId": inst, "limit": "100", **({"after": after} if after else {})})
             out += got
+            pages -= 1
             after = str(got[-1].get("ordId") or "") if len(got) == 100 else ""
-            if not after:
-                break
-        return out
+            if not after or pages <= 0:
+                return out
 
     def trade_fee(self, inst_type: str) -> tuple[float, float] | None:
         """Комиссии счёта (тейкер, мейкер), % от объёма: плюс — платим,
