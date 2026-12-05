@@ -392,7 +392,9 @@ def size_of(v: Any) -> Decimal:
         d = Decimal(str(v))
     except ArithmeticError:
         return Decimal(0)
-    return abs(d) if d.is_finite() and abs(d) <= DEC_MAX else Decimal(0)
+    # copy_abs — без округления контекста: abs() огромного числа (1e999999999999)
+    # бросает Overflow, а мусор должен давать 0, а не исключение посреди шага.
+    return d.copy_abs() if d.is_finite() and d.copy_abs() <= DEC_MAX else Decimal(0)
 
 
 def dec(v: Any) -> Decimal | None:
@@ -1773,7 +1775,7 @@ class Trader:
                 szi = Decimal(str(pos.get("szi")))
             except ArithmeticError:
                 return None   # размер — мусор: как было
-            if not szi.is_finite() or abs(szi) > DEC_MAX:
+            if not szi.is_finite() or szi.copy_abs() > DEC_MAX:   # copy_abs: огромное — мусор, не Overflow
                 return None   # бесконечность или абсурд (больше 10^15 монет) — мусор
             lv_ = pos.get("leverage")
             entry = max(0.0, num(pos.get("entryPx")))
@@ -2775,7 +2777,7 @@ def scan_base(raw: object) -> dict[str, dict[str, str]]:
                 d = Decimal(v) if isinstance(c, str) and isinstance(v, str) else None
             except ArithmeticError:
                 d = None
-            if d is not None and d.is_finite() and abs(d) <= DEC_MAX:
+            if d is not None and d.is_finite() and d.copy_abs() <= DEC_MAX:
                 ok[c] = str(d)
         out[w] = ok
     return out
@@ -2959,5 +2961,5 @@ def main(argv: list[str] | None = None) -> int:
         friends.close()
 
 
-if __name__ == "__main__":
+if __name__ == "__main__":  # pragma: no cover — запуск службы из командной строки
     sys.exit(main())

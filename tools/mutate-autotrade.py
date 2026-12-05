@@ -17,7 +17,7 @@ PATH = os.path.join(ROOT, "tools", "autotrade_live.py")
 CORE_PATH = os.path.join(ROOT, "tools", "autotrade_core.py")  # отбор трейдеров, размер по ликвидации, база — общие с бэктестом
 RP_PATH = os.path.join(ROOT, "tools", "autotrade_replay.py")    # бэктест-повтор по правилам живого бота
 TESTS = ["tests/autotrade_live_test.py", "tests/autotrade_live_security_test.py", "tests/autotrade_live_props_test.py",
-         "tests/autotrade_replay_test.py", "tests/autotrade_core_test.py"]
+         "tests/autotrade_replay_test.py", "tests/autotrade_core_test.py", "tests/autotrade_live_edges_test.py"]
 ENV = {**os.environ, "AUTOTRADE_PROPS": "400", "AUTOTRADE_FUZZ": "400", "AUTOTRADE_SCALE_ROWS": "20000",
        "PYTHONDONTWRITEBYTECODE": "1"}
 # Свеча «по началу» в повторе: все запросы свечи — ровно на её начале
@@ -26,6 +26,9 @@ ENV = {**os.environ, "AUTOTRADE_PROPS": "400", "AUTOTRADE_FUZZ": "400", "AUTOTRA
 EQUIV: set[str] = {"повтор: свеча — по началу"}
 
 MUTS = [
+    ('    return d.copy_abs() if d.is_finite() and d.copy_abs() <= DEC_MAX else Decimal(0)', '    return abs(d) if d.is_finite() and abs(d) <= DEC_MAX else Decimal(0)', "мусорный объём (1e999999999999) — 0, а не исключение"),
+    ('            if not szi.is_finite() or szi.copy_abs() > DEC_MAX:', '            if not szi.is_finite() or abs(szi) > DEC_MAX:', "позиция трейдера: абсурдный размер — мусор, а не исключение"),
+    ('            if d is not None and d.is_finite() and d.copy_abs() <= DEC_MAX:', '            if d is not None and d.is_finite() and abs(d) <= DEC_MAX:', "позиции с прошлого опроса: абсурд — мимо, а не исключение"),
     ('            why = (self._brake(op) or self._copy_follow(op)) if', '            why = (self._copy_follow(op)) if', "стоп-кран — проверка на каждом шаге"),
     ('        if td_of(op) != "cross":\n            return ""\n        w, slot', '        if False:\n            return ""\n        w, slot', "стоп-кран — только кросс"),
     ('                    if p.get("instId") == o["inst"] and self._side_of(p) == o["side"])\n        limit = core.brake_limit', '                    if p.get("instId") == op["inst"] and self._side_of(p) == o["side"])\n        limit = core.brake_limit', "стоп-кран — убыток всех копий трейдера вместе"),
@@ -201,7 +204,7 @@ MUTS = [
     ('        w = wallets[m % len(wallets)]', '        w = wallets[0]', "опрос по часам: в минуту m — номер m mod N"),
     ('    return core.is_perp(coin) and (coin.split(":", 1)[0] if ":" in coin else "") in SCAN_DEXES', '    return core.is_perp(coin)', "опрос видит основную площадку и xyz, не другие HIP-3"),
     ('        self.st["scan_pos"] = {w: {c: str(v) for c, v in p.items()} for w, p in self.scan_pos.items()}', '        self.st["scan_pos"] = {}', "опрос: позиции с прошлого опроса — в state.json"),
-    ('            if d is not None and d.is_finite() and abs(d) <= DEC_MAX:', '            if d is not None:', "опрос: порча позиций в state.json — без неё"),
+    ('            if d is not None and d.is_finite() and d.copy_abs() <= DEC_MAX:', '            if d is not None:', "опрос: порча позиций в state.json — без неё"),
     ('pos.items() if prev is not None else ()', 'pos.items()', "опрос: первый раз — только запомнить позиции"),
     ('            self.watch[self.wkey(s)] = s\n', '            pass\n', "опрос: новая позиция — сигнал"),
     ('                self.scan_out.append(wk)', '                pass', "опрос: вышел, пока ждали цену, — сигнал снят"),
@@ -235,7 +238,7 @@ MUTS = [
     ('        got = self._hl_state(wallet, coin.split(":", 1)[0] if ":" in coin else "")', '        got = self._hl_state(wallet)', "позиция бумаги dex (xyz:) — с dex"),
     ('        if not (isinstance(got, dict) and isinstance(got.get("marginSummary"), dict)\n                and isinstance(got.get("assetPositions"), list)):', '        if not (isinstance(got, dict) and isinstance(got.get("assetPositions"), list)):', "ответ без состояния счёта — не закрываем"),
     ('        p = got[0].get(coin)\n', '        p = next(iter(got[0].values()), None)\n', "позиция — только этой бумаги"),
-    ('            if not szi.is_finite() or abs(szi) > DEC_MAX:\n                return None', '            if False:\n                return None', "размер NaN — не закрываем"),
+    ('            if not szi.is_finite() or szi.copy_abs() > DEC_MAX:   # copy_abs: огромное — мусор, не Overflow\n                return None', '            if False:\n                return None', "размер NaN — не закрываем"),
     ('        if szi == 0 or (szi > 0) != (op["side"] > 0):\n            return (f"трейдер', '        if szi == 0:\n            return (f"трейдер', "разворот по Hyperliquid — выходим"),
     ('        cp["his_now"] = int(abs(szi) * core.NANOS)\n', '', "его позиция с Hyperliquid — в пропорцию"),
     ('**({"copy": {**e["copy"], "our_prev": float(got)}} if', '**({"copy": e["copy"]} if', "копия — наш начальный объём"),

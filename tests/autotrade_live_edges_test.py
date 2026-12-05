@@ -1,0 +1,623 @@
+#!/usr/bin/env python3
+# © 2026 Wallet Tracker. Все права защищены — см. LICENSE.
+"""Автоторговля: защитные ветки, до которых не доходят сценарии торговли, —
+сбои сети, диска и биржи, порча ответов, главный цикл службы и входы
+бэктеста. Каждая ветка — с проверкой того, что она делает (а не только что
+выполнилась): уровень карточки халвинга — покрытие строк и ветвлений
+модуля целиком.
+
+    python3 tests/autotrade_live_edges_test.py
+"""
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import urllib.error
+from decimal import Decimal
+from typing import Any, ClassVar
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+sys.path.insert(0, os.path.join(ROOT, "tests"))
+import autotrade_core as core  # noqa: E402
+import autotrade_live as lv  # noqa: E402
+import autotrade_live_test as base  # noqa: E402 — общие поддельные биржа и Hyperliquid (модулем: их тесты здесь не повторяются)
+import autotrade_replay as rp  # noqa: E402
+import autotrade_replay_test as rbase  # noqa: E402 — поддельный OKX и база для бэктеста (модулем)
+
+MIN = base.MIN
+
+
+class Reply(io.BytesIO):
+    """Ответ urllib: читается и закрывается как настоящий."""
+
+    def __enter__(self) -> "Reply":
+        return self
+
+    def __exit__(self, *_a: object) -> None:
+        self.close()
+
+
+class NetTest(unittest.TestCase):
+    """Сеть: публичный OKX для бэктеста, запрос к OKX и к Hyperliquid."""
+
+    def test_okx_public_data_or_none(self) -> None:
+        seen: list[Any] = []
+        for answer, want in (({"code": "0", "data": [1]}, [1]), ({"code": "51001", "data": [1]}, None), ([1], None)):
+            def urlopen(req: Any, timeout: float, answer: object = answer) -> Reply:
+                seen.append((req.full_url, req.get_header("User-agent"), timeout))
+                return Reply(json.dumps(answer).encode())
+            with mock.patch.object(core.urllib.request, "urlopen", urlopen):
+                self.assertEqual(core.okx_public("/api/v5/x", {"a": 1}), want)
+        self.assertEqual(seen[0], ("https://www.okx.com/api/v5/x?a=1", "Mozilla/5.0 (compatible; backtest)", 20))
+        with mock.patch.object(rp.core, "okx_public", return_value=[7]) as pub:
+            self.assertEqual(rp.okx_fetch({"okx": "/p", "params": {"q": 1}}), [7])
+            self.assertEqual(rp.okx_fetch({"okx": "/p"}), [7])
+        self.assertEqual(pub.call_args_list, [mock.call("/p", {"q": 1}), mock.call("/p", {})])
+
+    def test_http_transport_and_hl_info(self) -> None:
+        """OKX: ответ — JSON; ошибка HTTP с телом OKX — его тело (там код
+        отказа); без JSON — OkxError с кодом HTTP; чужой адрес — не отправляем.
+        Hyperliquid — POST JSON, ответ — JSON."""
+        url = "https://www.okx.com/api/v5/account/balance"
+        with mock.patch.object(lv._OPENER, "open", return_value=Reply(b'{"code":"0"}')) as op:
+            self.assertEqual(lv.http_transport("GET", url, {"X": "1"}, None), {"code": "0"})
+        req = op.call_args.args[0]
+        self.assertEqual((req.get_method(), req.get_header("Accept-encoding"), req.get_header("X")), ("GET", "identity", "1"))
+
+        def http_error(body: bytes) -> urllib.error.HTTPError:
+            return urllib.error.HTTPError(url, 401, "no", {}, io.BytesIO(body))  # type: ignore[arg-type]
+        with mock.patch.object(lv._OPENER, "open", side_effect=http_error(b'{"code":"50113","msg":"x"}')):
+            self.assertEqual(lv.http_transport("GET", url, {}, None)["code"], "50113")
+        with mock.patch.object(lv._OPENER, "open", side_effect=http_error(b"<html>")), \
+                self.assertRaises(lv.OkxError) as e:
+            lv.http_transport("GET", url, {}, None)
+        self.assertEqual(e.exception.code, "401")
+        with self.assertRaises(lv.OkxError) as e:
+            lv.http_transport("GET", "https://evil.example/api", {}, None)
+        self.assertEqual(e.exception.code, "host")
+        with mock.patch.object(lv._OPENER, "open", return_value=Reply(b'{"assetPositions":[]}')) as op:
+            self.assertEqual(lv.hl_info({"type": "clearinghouseState"}), {"assetPositions": []})
+        req = op.call_args.args[0]
+        self.assertEqual((req.full_url, req.get_method(), json.loads(req.data)), (lv.HL_INFO, "POST", {"type": "clearinghouseState"}))
+
+    def test_limit_memory(self) -> None:
+        """Предел памяти: 0 — без предела; иначе — RLIMIT_AS, не выше жёсткого предела системы."""
+        import resource
+        with mock.patch.object(resource, "setrlimit") as setr:
+            core.limit_memory(0)
+            self.assertEqual(setr.call_count, 0)
+            for hard, want in ((resource.RLIM_INFINITY, 100 << 20), (50 << 20, 50 << 20)):
+                with mock.patch.object(resource, "getrlimit", return_value=(1, hard)):
+                    core.limit_memory(100)
+                self.assertEqual(setr.call_args.args, (resource.RLIMIT_AS, (want, hard)))
+
+
+class ParseTest(unittest.TestCase):
+    """Числа из ответов: мусор — 0, а не исключение посреди шага."""
+
+    def test_size_and_round_step_garbage(self) -> None:
+        for bad in ("abc", "1e999999999999", "--1"):
+            self.assertEqual(lv.size_of(bad), Decimal(0), bad)
+        self.assertEqual(lv.round_step(Decimal("NaN"), "1", lv.ROUND_DOWN), Decimal(0))
+        self.assertEqual(lv.round_step(Decimal("5"), "0", lv.ROUND_DOWN), Decimal(0), "шаг не положительный")
+        self.assertEqual(lv.round_step(Decimal("-5"), "1", lv.ROUND_DOWN), Decimal(0))
+        self.assertEqual(lv.round_step(Decimal("5.7"), Decimal("1"), lv.ROUND_DOWN), Decimal(5))
+
+    def test_scan_base_bad_numbers(self) -> None:
+        got = lv.scan_base({"0xa": {"BTC": "1.5", "ETH": "abc", "SOL": "1e999999999999", "X": "NaN", 5: "1"}, 7: {}})
+        self.assertEqual(got, {"0xa": {"BTC": "1.5"}})
+
+    def test_repeated_bad_stamp(self) -> None:
+        self.assertFalse(lv.repeated(["2026-13-45 99:99:99 текст"], "текст"), "дата испорчена — не повтор")
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
+        self.assertTrue(lv.repeated([f"{stamp} текст"], "текст"))
+
+
+class SharedTest(unittest.TestCase):
+    def test_memory_does_not_grow(self) -> None:
+        """Больше SHARED_MAX ответов — устаревшие (ответы и отказы) вон."""
+        t = {"now": 0.0}
+        sh = lv.Shared(hl=lambda p: p, clock=lambda: t["now"], hl_ttl=10.0)
+        with mock.patch.object(lv, "SHARED_MAX", 2):
+            for i in range(3):
+                sh.get(f"hl {i}", lambda i=i: i)
+            with self.assertRaises(RuntimeError):
+                sh.get("hl bad", lambda: (_ for _ in ()).throw(RuntimeError("сбой")))
+            t["now"] = 100.0
+            sh.get("hl new", lambda: "n")
+        self.assertEqual(set(sh._got), {"hl new"})
+        self.assertEqual(sh._bad, {})
+        self.assertEqual(set(sh._keys), {"hl new"})
+
+
+class FilesTest(unittest.TestCase):
+    """Диск: сбой чтения или удаления — пропуск, а не падение службы."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = self.tmp.name
+
+    def test_memory_probes_without_proc(self) -> None:
+        with mock.patch("builtins.open", side_effect=OSError("нет /proc")):
+            self.assertEqual(lv.cgroup_limit_mb(), float("inf"))
+            self.assertEqual(lv.rss_mb(), 0.0)
+
+    def test_prune_and_cache_survive_os_errors(self) -> None:
+        self.assertEqual(lv.Janitor.prune(os.path.join(self.dir, "нет"), time.time()), 0)
+        os.makedirs(os.path.join(self.dir, "c"))
+        for name in ("decisions.jsonl", "replay_funding_A.json", "old_5m.json"):
+            with open(os.path.join(self.dir, "c", name), "w") as f:
+                f.write("x" * 10)
+        real_stat = os.DirEntry.stat
+
+        def stat(e: os.DirEntry[str], **kw: Any) -> os.stat_result:
+            if e.name == "decisions.jsonl":
+                raise OSError("исчез")
+            return real_stat(e, **kw)
+        with mock.patch.object(os.DirEntry, "stat", stat):
+            self.assertEqual(lv.Janitor.prune(os.path.join(self.dir, "c"), time.time()), 0, "исчез посреди — пропуск")
+        with mock.patch.object(lv.os, "remove", side_effect=OSError("занят")):
+            self.assertEqual(lv.Janitor.clean_cache(os.path.join(self.dir, "c"), time.time()), 0)
+            with mock.patch.object(lv, "CACHE_MAX_BYTES", 0):
+                self.assertEqual(lv.Janitor.clean_cache(os.path.join(self.dir, "c"), time.time()), 0)
+        self.assertEqual(len(os.listdir(os.path.join(self.dir, "c"))), 3)
+
+
+class BacktestProcTest(unittest.TestCase):
+    """Процесс бэктеста: дольше 6 часов — остановлен; ход — из progress.json."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = self.tmp.name
+        self.bts = lv.Backtests(self.dir, os.path.join(self.dir, "hl.db"), limit_mb=lambda: float("inf"))
+
+    def test_timeout_kills_and_progress(self) -> None:
+        proc = mock.Mock()
+        proc.poll.return_value = None
+        self.bts.proc, self.bts.log = proc, None
+        now = time.time()
+        self.bts.st["started"] = now - lv.BT_TIMEOUT_SEC - 1
+        self.bts.tick(True, now)
+        proc.kill.assert_called_once()
+        proc.terminate.assert_not_called()
+        self.assertIsNone(self.bts.proc)
+        self.assertEqual(self.bts.st["error"], "бэктест шёл дольше 6 часов — остановлен")
+
+    def test_progress_garbage_eta_and_unchanged(self) -> None:
+        os.makedirs(os.path.join(self.dir, "run"))
+        path = os.path.join(self.dir, "run", "progress.json")
+        with open(path, "w") as f:
+            json.dump([1], f)
+        self.bts._progress()
+        self.assertEqual(self.bts.st["progress"], "", "не объект — без хода")
+        with open(path, "w") as f:
+            json.dump({"stage": "повтор", "done": 250, "total": 1000, "trades": 3, "requests": 9}, f)
+        self.bts.st["started"] = time.time() - 600
+        with mock.patch.object(self.bts, "_write") as w:
+            self.bts._progress()
+            self.bts._progress()
+        self.assertEqual(self.bts.st["progress"],
+                         "повтор: 25 % (250 из 1 000 сделок), осталось ≈ 30 мин, сделок 3, запросов к OKX 9")
+        self.assertEqual(w.call_count, 1, "тот же ход — не переписываем")
+        with open(path, "w") as f:
+            json.dump({"stage": "каталог OKX", "total": 0}, f)
+        self.bts._progress()
+        self.assertEqual(self.bts.st["progress"], "каталог OKX, сделок 0, запросов к OKX 0", "сколько всего — ещё неизвестно")
+
+    def test_stop_polite_then_kill(self) -> None:
+        proc = mock.Mock()
+        proc.wait.side_effect = [subprocess.TimeoutExpired("bt", 30), 0]
+        lv.Backtests._stop(proc, terminate=True)
+        proc.terminate.assert_called_once()
+        proc.kill.assert_called_once()
+        proc = mock.Mock()
+        lv.Backtests._stop(proc, terminate=True)
+        proc.kill.assert_not_called()
+
+    def test_code_updated_restarts_backtest(self) -> None:
+        """Код обновился посреди пересчёта: пересчёт остановлен и заказан
+        заново; свой счёт — строка в журнал и запись состояния."""
+        me = [os.path.join(self.dir, "x.py")]
+        with open(me[0], "w") as f:
+            f.write("x")
+        stamp = lv.mtimes(me)
+        self.assertFalse(lv.code_updated(me, stamp, self.bts, None))
+        self.bts.proc = mock.Mock()
+        tr = mock.Mock()
+        self.assertTrue(lv.code_updated(me, [0.0], self.bts, tr))
+        self.bts.proc = None
+        self.assertTrue(lv.code_updated(me, [0.0], self.bts, None))
+        tr.event.assert_called_once_with("код обновился — перезапуск")
+        tr.save.assert_called_once()
+        with open(os.path.join(self.dir, "run.request"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["why"], "update")
+        self.assertEqual(lv.mtimes([os.path.join(self.dir, "нет")]), [0.0])
+
+
+class TraderEdgeTest(base.Base):
+    """Шаг бота: порча записи, сбои OKX и Hyperliquid посреди выхода,
+    подстройки и доклада маржи — пропуск или повтор, а не падение."""
+
+    def test_load_drops_spoiled_exit_and_log_write_failure(self) -> None:
+        os.makedirs(os.path.join(self.dir, "live"))
+        op = {"coin": "BTC", "inst": "BTC-USDT-SWAP", "side": 1, "opened": 1, "px": 100.0, "size": "1", "notional": 100.0,
+              "exit": "мусор"}
+        with open(os.path.join(self.dir, "live", "state.json"), "w", encoding="utf-8") as f:
+            json.dump({"opens": [op]}, f)
+        os.makedirs(os.path.join(self.dir, "live", "live.log"))   # журнал не записать (каталог вместо файла)
+        tr = self.go()
+        self.assertEqual([o["inst"] for o in tr.st["opens"]], ["BTC-USDT-SWAP"])
+        self.assertNotIn("exit", tr.st["opens"][0], "испорченная запись выхода — снята, решит сверка")
+        tr.event("строка")
+        self.assertTrue(tr.st["events"][-1].endswith("строка"), "журнал не записан — в состоянии всё равно есть")
+
+    def test_futures_catalog_only_live_xperp(self) -> None:
+        self.ex.instr["ETH-USD_UM_XPERP-1"] = {"instId": "ETH-USD_UM_XPERP-1", "instType": "FUTURES", "state": "suspend"}
+        self.ex.instr["BTC-USD-261226"] = {"instId": "BTC-USD-261226", "instType": "FUTURES", "state": "live"}
+        tr = self.go()
+        got = tr.instruments()
+        self.assertNotIn("ETH-USD_UM_XPERP-1", got, "не торгуется — не берём")
+        self.assertNotIn("BTC-USD-261226", got, "срочный фьючерс — не бессрочный")
+
+    def test_close_without_history_waits_five_minutes(self) -> None:
+        """Наш выход исполнен, истории OKX нет: ждём до 5 минут, потом — итог по нашим ордерам."""
+        tr = self.go()
+        self.opened(tr)
+        op = tr.st["opens"][0]
+        op["exit"] = {"at": self.now, "tried": 0, "why": "трейдер вышел"}
+        self.ex.pos, self.ex.history = [], []
+        tr._close_done(op, {"pnl": 5.0})
+        self.assertEqual((len(tr.st["opens"]), op["exit"]["filled"]), (1, self.now), "ждём историю")
+        self.now += 5 * MIN
+        tr._close_done(op, {"pnl": 5.0})
+        self.assertEqual((tr.st["opens"], [t["why"] for t in self.trades()]), ([], ["трейдер вышел"]))
+
+    def test_exit_waits_for_resize_and_dust(self) -> None:
+        """Выход: лимит подстройки ещё висит — сначала он (иначе исполнился бы
+        после выхода); остаток позиции меньше шага лота — ордера нет."""
+        tr = self.go()
+        self.opened(tr)
+        tr.sync()
+        tr.positions[0]["pos"] = "0.001"   # на счёте осталось меньше лота 0.01
+        op = tr.st["opens"][0]
+        op["exit"] = {"at": self.now, "tried": 0, "why": "x"}
+        op["copy"]["pending"] = {"cl": "wtrz1", "at": self.now}
+        n = len(self.market_orders())
+        with mock.patch.object(tr, "_resize_pending", return_value=False) as rz:
+            tr._follow_one(op)
+        rz.assert_called_once_with(op, force=True)
+        op["copy"].pop("pending")
+        op["exit"]["tried"] = 0
+        tr._follow_one(op)
+        self.assertEqual(len(self.market_orders()), n, "ордеров выхода нет")
+
+    def test_margin_add_failure_is_logged_and_retried(self) -> None:
+        tr = self.go()
+        self.opened(tr)
+        op = tr.st["opens"][0]
+        tr.sync()
+        with mock.patch.object(tr.okx, "add_margin", side_effect=lv.OkxError("51000", "сбой")):
+            tr._copy_margin(op, 0.5)
+        self.assertTrue(any("доложить маржу не вышло" in e for e in tr.st["events"]))
+        self.assertEqual(tr.positions[0]["margin"], self.ex.pos[0]["margin"], "запись маржи не тронута")
+
+    def test_hl_state_skips_junk_and_rejects_absurd_size(self) -> None:
+        tr = self.go()
+        ok = {"marginSummary": {"accountValue": "100"}, "assetPositions": [5, {"position": {"coin": 1}}, {"x": 1}]}
+        tr.hl = lambda _p: ok
+        self.assertEqual(tr._hl_state("0xt"), ({}, 100.0), "мусорные строки — мимо")
+        huge = {**ok, "assetPositions": [{"position": {"coin": "BTC", "szi": "1e999999999999"}}]}
+        tr.hl = lambda _p: huge
+        self.assertIsNone(tr._hl_state("0xt"), "абсурдный размер — ответ мусор (без исключения)")
+
+    def test_resize_needs_lot_and_pending_errors(self) -> None:
+        tr = self.go()
+        self.opened(tr)
+        op = tr.st["opens"][0]
+        with mock.patch.dict(tr.instruments()["BTC-USDT-SWAP"], {"lotSz": "x"}):
+            self.assertEqual(tr._copy_resize(op, 1.0), "wait", "шаг лота — мусор: ждём")
+        op["copy"]["pending"] = {"cl": "wtrz1", "at": self.now - 10 * MIN}
+        live = {"state": "live", "ordId": "9"}
+        for got, why in (([lv.OkxError("50001", "сбой")], "не проверен"),
+                         ([live, lv.OkxError("50001", "сбой")], "после снятия не проверен"),
+                         ([live, live], "после снятия всё ещё висит")):
+            with mock.patch.object(tr.okx, "get_order", side_effect=got), mock.patch.object(tr.okx, "cancel"):
+                self.assertFalse(tr._resize_pending(op), why)
+        self.assertIn("pending", op["copy"])
+        op["copy"]["pending"]["at"] = self.now
+        with mock.patch.object(tr.okx, "get_order", side_effect=lv.OkxError("51603", "нет")):
+            self.assertFalse(tr._resize_pending(op), "ордера ещё нет (51603) — ждём до 10 минут")
+
+    def test_exit_fills_unexpected_error_raises(self) -> None:
+        tr = self.go()
+        self.opened(tr)
+        op = tr.st["opens"][0]
+        op["exit"] = {"ids": ["wtex1"]}
+        with mock.patch.object(tr.okx, "get_order", side_effect=lv.OkxError("50001", "сбой")), \
+                self.assertRaises(lv.OkxError):
+            tr._exit_fills(op)
+        with mock.patch.object(tr.okx, "get_order", side_effect=lv.OkxError("51603", "нет")):
+            got = tr._exit_fills(op)
+        self.assertEqual(got[0] if got is not None else None, Decimal(0), "ордер до биржи не дошёл — исполнения нет")
+
+    def test_leaders_db_down_but_kept_changed(self) -> None:
+        """База не ответила, а список сохранённых изменился — сохранённые в
+        трейдерах сразу (с прежним отбором); отбора на сутки ещё не было —
+        счётчика сохранённых в нём нет."""
+        tr = self.go()
+        w = "0x" + "a" * 40
+        tr.kept = mock.Mock(get=lambda: {w: {"trades": 4, "wins": 4, "pnl": 9.0}})
+        with mock.patch.object(tr.sig, "leaders", side_effect=lv.sqlite3.OperationalError("занята")):
+            tr.refresh_leaders()
+        self.assertIn(w, tr.leaders)
+        self.assertNotIn("leaders", tr.st)
+        self.assertTrue(any("сохранённые трейдеры" in e for e in tr.st["events"]))
+
+    def test_find_own_when_full_and_gone_signal(self) -> None:
+        tr = self.go()
+        tr.st["opens"] = [{"inst": f"X{i}"} for i in range(lv.OPENS_KEEP)]
+        with mock.patch.object(tr.okx, "positions", side_effect=AssertionError("не спрашиваем")):
+            tr.find_own()
+        tr.st["opens"] = []
+        tr.scan_out = [("BTC", 1, "0xz")]   # ушёл трейдер, которого не ждали
+        tr.step()
+        self.assertNotEqual((tr.st.get("last_skip") or {}).get("code"), "whale_out")
+
+
+class AccountsEdgeTest(base.Base):
+    """Счета друзей: нет ключа хранилища, ключ не расшифровать, OKX отверг
+    ключ, работа по удалённому идёт, очистка без каталога, выход без пула."""
+
+    ACC = "0a1b2c3d"
+    VAULT = bytes(range(32))
+
+    def setUp(self) -> None:
+        super().setUp()
+        base.make_db(self.db, [])
+        self.home = os.path.join(self.dir, "accounts", self.ACC)
+        os.makedirs(self.home)
+        with open(os.path.join(self.dir, "accounts.json"), "w", encoding="utf-8") as f:
+            json.dump({"accounts": [{"id": self.ACC, "name": "Друг"}]}, f)
+
+    def accounts(self, vault: bytes | None = VAULT) -> lv.Accounts:
+        return lv.Accounts(self.dir, lv.Signals(self.db), vault, clock=lambda: self.now, log=self.logs.append,
+                           hl=self.hl, transport=self.ex)
+
+    def vault_file(self, raw: bytes) -> None:
+        with open(os.path.join(self.home, "key.vault"), "wb") as f:
+            f.write(raw)
+
+    def test_key_problems_reach_the_tab(self) -> None:
+        self.vault_file(b"x")
+        acc = self.accounts(vault=None)
+        acc.refresh(0.0)
+        self.assertIn(f"нет {lv.VAULT_ENV}", self.logs[-1])
+        self.vault_file(lv.seal(self.VAULT, "{не json".encode()))
+        acc = self.accounts()
+        acc.refresh(0.0)
+        self.assertIn("не расшифровать", self.logs[-1])
+        self.vault_file(lv.seal(self.VAULT, json.dumps({"key": "k", "secret": "s", "passphrase": "p"}).encode()))
+        acc = self.accounts()
+        with mock.patch.object(lv.Okx, "config", side_effect=lv.OkxError("50111", "ключ не тот")):
+            acc.refresh(0.0)
+        self.assertIn("ключ OKX друга не принят", self.logs[-1])
+        self.assertNotIn(self.ACC, acc.traders)
+        with open(os.path.join(self.home, "live", "state.json"), encoding="utf-8") as f:
+            self.assertIn("ключ OKX друга не принят", json.load(f)["error"], "во вкладку друга")
+
+    def test_busy_removed_trader_and_vanished_and_tidy(self) -> None:
+        acc = self.accounts()
+        tr = mock.Mock(st={})
+        acc.traders[self.ACC] = tr
+        with open(os.path.join(self.dir, "accounts.json"), "w", encoding="utf-8") as f:
+            json.dump({"accounts": []}, f)
+        from concurrent.futures import Future
+        acc.busy[self.ACC] = Future()   # работа по счёту ещё идёт
+        acc.refresh(0.0)
+        self.assertIs(acc.traders[self.ACC], tr, "идёт работа — убрать на следующем круге")
+        acc.busy.clear()
+        seen: list[object] = []
+        acc.step(0.0, tidy=seen.append)
+        self.assertEqual((seen, tr.step.call_count), ([tr], 1), "очистка — в том же шаге счёта")
+
+        class Vanishing(dict):  # type: ignore[type-arg]
+            def get(self, _k: object, _d: object = None) -> None:
+                return None
+        acc.traders = Vanishing({self.ACC: tr})
+        acc.step(0.0)
+        self.assertEqual(tr.step.call_count, 1, "счёт убрали, пока шаг ждал, — шага нет")
+        acc.pool = None
+        acc.close()
+        self.assertEqual(acc.busy, {})
+
+    def test_purge_without_accounts_dir(self) -> None:
+        acc = self.accounts()
+        os.rmdir(self.home)
+        os.rmdir(os.path.join(self.dir, "accounts"))
+        acc.purge(time.time())
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "accounts")))
+
+
+class OwnerAndMainTest(base.Base):
+    """Свой счёт: ключ не принят — ошибка во вкладку; главный цикл: сбои
+    очистки, бэктеста, шага и друзей — в журнал, служба живёт дальше."""
+
+    KEYS: ClassVar[dict[str, str]] = {"OKX_API_KEY": "k", "OKX_API_SECRET": "s", "OKX_API_PASSPHRASE": "p"}
+
+    def test_owner_key_refused_and_without_friends(self) -> None:
+        sh = lv.Shared(hl=self.hl)
+        with mock.patch.dict(os.environ, self.KEYS), \
+                mock.patch.object(lv.Okx, "detect", side_effect=lv.OkxError("50111", "ключ не тот")):
+            self.assertIsNone(lv.owner_trader(self.dir, lv.Signals(self.db), sh))
+        self.assertIn("50111", self.state()["error"])
+        with mock.patch.dict(os.environ, self.KEYS), mock.patch.object(lv.Okx, "detect", return_value=lv.OKX_BASES[0]), \
+                mock.patch.object(lv.Okx, "config", return_value={"uid": "7", "acctLv": "2"}), \
+                mock.patch.object(lv.Okx, "positions", return_value=[]):
+            tr = lv.owner_trader(self.dir, lv.Signals(self.db), sh)
+        self.assertEqual(tr.st["uid"] if tr is not None else None, "7")
+
+    def test_main_loop_survives_every_failure(self) -> None:
+        """Главный цикл: своего трейдера нет — повтор через минуту (строки — в
+        вывод службы); сбой очистки, бэктеста, шага (пауза своему счёту) и
+        друзей — в журнал; очистка сказала «перезапуск» — выход 0, пул
+        друзей закрыт."""
+        os.makedirs(os.path.join(self.dir, "live", "sub"))   # не файл — права не трогаем
+        tr = mock.Mock(st={})
+        tr.step.side_effect = RuntimeError("шаг упал")
+        friends = mock.Mock()
+        friends.registry.return_value = ["0a1b2c3d"]
+        friends.refresh.side_effect = RuntimeError("друзья упали")
+        jan = mock.Mock()
+        jan.due.return_value = True
+        jan.run.side_effect = [RuntimeError("очистка упала"), False, True]
+        bts = mock.Mock(proc=None)
+        bts.tick.side_effect = RuntimeError("бэктест упал")
+        clock = iter(range(0, 10**9, 70))
+        out = io.StringIO()
+        with mock.patch.object(lv, "owner_trader", side_effect=[None, None, tr]) as own, \
+                mock.patch.object(lv, "Accounts", return_value=friends), mock.patch.object(lv, "Janitor", return_value=jan), \
+                mock.patch.object(lv, "Backtests", return_value=bts), mock.patch.object(lv, "write_beat"), \
+                mock.patch.object(lv, "code_updated", return_value=False), \
+                mock.patch.object(lv.time, "time", lambda: float(next(clock))), mock.patch("sys.stdout", out):
+            self.assertEqual(lv.main(["--db", self.db, "--dir", self.dir]), 0)
+        self.assertEqual(own.call_count, 3, "своего нет — повтор, пока ключ не примут")
+        text = out.getvalue()
+        for s in ("очистка: очистка упала", "бэктест: бэктест упал", "счета друзей: друзья упали"):
+            self.assertIn(f"[AUTO-LIVE] {s}", text)
+        events = [c.args[0] for c in tr.event.call_args_list]
+        self.assertIn("сбой: шаг упал", events)
+        self.assertIn(f"служба заняла больше {lv.RSS_MAX_MB} МБ — перезапуск", events)
+        self.assertEqual(tr.st["error"], "шаг упал")
+        friends.close.assert_called_once()
+
+    def test_main_loop_restart_without_own_trader(self) -> None:
+        """Своего счёта нет (ключ не принят), друзья есть: круг без очистки —
+        друзья без неё; очистка сказала «перезапуск» — выход 0."""
+        friends = mock.Mock()
+        friends.registry.return_value = ["0a1b2c3d"]
+        jan = mock.Mock()
+        jan.due.side_effect = [False, True]
+        jan.run.return_value = True
+        with mock.patch.object(lv, "owner_trader", return_value=None), mock.patch.object(lv, "Accounts", return_value=friends), \
+                mock.patch.object(lv, "Janitor", return_value=jan), mock.patch.object(lv, "Backtests", return_value=mock.Mock(proc=None)), \
+                mock.patch.object(lv, "write_beat"), mock.patch.object(lv, "code_updated", return_value=False), \
+                mock.patch("sys.stdout", io.StringIO()) as out:
+            self.assertEqual(lv.main(["--db", self.db, "--dir", self.dir]), 0)
+        self.assertEqual(friends.step.call_args_list[0].args[1], None, "круг без очистки — друзья без неё")
+        friends.purge.assert_not_called()
+        self.assertIn(f"служба заняла больше {lv.RSS_MAX_MB} МБ — перезапуск", out.getvalue())
+
+
+class ReplayEdgeTest(rbase.ReplayBase):
+    """Бэктест: частота запросов, порча кеша и сбой сети, строки базы без
+    позиции, долив при полном стойле, серии убытков, длинный график, запуск
+    из командной строки."""
+
+    def test_limiter_spaces_requests(self) -> None:
+        slept: list[float] = []
+        lim = rp.Limiter(0.5)
+        with mock.patch.object(rp.time, "sleep", slept.append):
+            lim.wait()
+            lim.wait()
+        self.assertEqual(len(slept), 1)
+        self.assertGreater(slept[0], 0.4)
+
+    def test_spoiled_cache_and_network_failure(self) -> None:
+        """Строки кеша не той формы — мимо; сеть упала — без новых данных,
+        сбой в счёт, кеш не переписан."""
+        lim = rp.Limiter(0)
+        os.makedirs(self.cache, exist_ok=True)
+        f = rp.Funding(self.cache, lambda _b: [], lim, True, 0)
+        v = rp.Volumes(self.cache, lambda _b: [], lim, True, 0)
+        for path in (f._file("BTC-USDT-SWAP"), v._file("BTC-USDT-SWAP")):
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump([[1, 0.001], [2], "x", [3, True], [4, "5"]], fh)
+        self.assertEqual(f.of("BTC-USDT-SWAP"), [(1, 0.001)])
+        self.assertEqual(v.of("BTC-USDT-SWAP"), {1: 0.001})
+
+        def down(_b: object) -> object:
+            raise OSError("сеть")
+        for cls in (rp.Funding, rp.Volumes):
+            obj = cls(self.cache, down, lim, False, 0)
+            obj.of("ETH-USDT-SWAP")
+            self.assertEqual((obj.errors, os.path.exists(obj._file("ETH-USDT-SWAP"))), (1, False), cls.__name__)
+
+    def test_pages_end_without_reaching_period_not_cached(self) -> None:
+        """OKX отдаёт полные страницы, а начала периода всё нет (предел
+        страниц): данные — в памяти, кеш не пишем (иначе пропуск остался бы)."""
+        lim = rp.Limiter(0)
+        page = {"n": 0}
+
+        def endless(body: dict[str, Any]) -> list[Any]:
+            page["n"] += 1
+            top = 10**15 - page["n"] * 10**9
+            if "funding" in body["okx"]:
+                return [{"fundingTime": str(top - i), "fundingRate": "0.0001"} for i in range(100)]
+            return [[str(top - i), "1", "1", "1", "1", "1", "1", "5", "1"] for i in range(100)]
+        for cls, pages in ((rp.Funding, 30), (rp.Volumes, 10)):
+            page["n"] = 0
+            obj = cls(self.cache, endless, lim, False, 0)
+            self.assertEqual(len(obj.of("BTC-USDT-SWAP")), 100 * pages, cls.__name__)
+            self.assertEqual(obj.requests, pages)
+            self.assertFalse(os.path.exists(obj._file("BTC-USDT-SWAP")), cls.__name__)
+
+    def test_fill_without_position_is_skipped(self) -> None:
+        """Строка базы без позиции до сделки (не открытие) — не понять, что
+        было: мимо (и не копия)."""
+        row = list(self.his("0xt", "BTC", rbase.T, 0, 0.5, "B", 100_000.0))
+        row[3], row[12] = 3, None   # закрытие без позиции до него
+        r = self.go([*self.picked(), tuple(row)])
+        self.assertEqual((r["trades"], r["skips"]), ([], {}))
+
+    def test_add_when_his_slot_is_full_is_nothing(self) -> None:
+        """Стойло трейдера занято целиком (две позиции по половине) — его
+        долив: доливать некуда, ни объёма, ни комиссии."""
+        rows = [*self.picked(), self.his("0xt", "BTC", rbase.T, 0, 1.0, "B", 100_000.0),
+                self.his("0xt", "ETH", rbase.T + MIN, 0, 1.0, "B", 100_000.0),
+                self.his("0xt", "BTC", rbase.T + 2 * MIN, 1.0, 0.5, "B", 100_000.0),
+                self.his("0xt", "BTC", rbase.T + 3 * MIN, 1.5, 1.5, "A", 100_000.0)]
+        r = self.go(rows)
+        btc = next(t for t in r["trades"] if t.coin == "BTC")
+        self.assertEqual(round(btc.notional, 6), 100_000)
+        self.assertAlmostEqual(btc.fees, 2 * 100_000 * rbase.TAKER)
+
+    def test_worst_streak_ties_take_the_bigger_loss(self) -> None:
+        def tr(pnl: float, t: int) -> rp.Trade:
+            return rp.Trade("BTC", 1, t, t + 1, 1.0, 1.0, 1.0, pnl, "трейдер вышел", 0.0, "0xt", 0.0, 0.0, "cross")
+        st = rp.stats([tr(-1, 1), tr(-1, 2), tr(3, 3), tr(-5, 4), tr(-5, 5)])
+        self.assertEqual((st["worst_streak"], st["worst_streak_usd"]), (2, -10.0))
+
+    def test_long_equity_curve_thinned_to_500(self) -> None:
+        rows: list[tuple] = []
+        for w in ("0xt", "0xu", "0xv"):   # до 200 закрытий у каждого (больше — бот, не отобран)
+            rows += self.picked(w)
+            for i in range(175):
+                t = rbase.T - 2 * rbase.DAY + i * 2 * MIN
+                rows += [self.his(w, "BTC", t, 0, 0.01, "B", 100_000.0), self.his(w, "BTC", t + MIN, 0.01, 0.01, "A", 100_000.0)]
+        s = self.go(rows)["summary"]
+        self.assertEqual(s["full"]["trades"], 525)
+        self.assertLessEqual(len(s["equity"]), 501)
+        self.assertEqual(s["equity"][-1][0], max(t[0] for t in s["equity"]), "последняя точка — всегда")
+
+    def test_main_prints_report(self) -> None:
+        out = io.StringIO()
+        with mock.patch.object(rp, "run", return_value={"text": "отчёт"}) as run, mock.patch.object(rp.os, "nice") as nice, \
+                mock.patch.object(rp.core, "limit_memory"), mock.patch("sys.stdout", out):
+            self.assertEqual(rp.main(["--db", self.db, "--nice", "5", "--max-mem-mb", "0"]), 0)
+        nice.assert_called_once_with(5)
+        self.assertEqual(out.getvalue(), "отчёт")
+        a = run.call_args.args[0]
+        self.assertTrue(os.path.isdir(a.out), "нет --out — отчёт во временный каталог")
+        os.rmdir(a.out)
+
+
+if __name__ == "__main__":
+    unittest.main()
