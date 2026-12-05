@@ -3392,6 +3392,14 @@ class KeptTest(Base):
         r = rp.Replay(a, lambda _p: None)
         r.pick(self.now)
         self.assertIn(self.W, r.leaders)
+        # Только прошлое: сделки, закрытые в эти сутки или позже, — не в счёт сохранённых.
+        with open(os.path.join(self.dir, "live", "trades.jsonl"), "w", encoding="utf-8") as f:
+            for i in range(4):
+                f.write(json.dumps({"wallet": self.W, "pnl": 5.0, "opened": self.now - 10, "closed": self.now + i,
+                                    "coin": "BTC"}) + "\n")
+        self.assertEqual(lv.kept_rows(self.dir, until=self.now), {})
+        self.assertIn(self.W, lv.kept_rows(self.dir, until=self.now + 4))
+        self.assertIn(self.W, lv.kept_rows(self.dir), "без until — все (служба)")
 
 
 class BacktestServiceTest(unittest.TestCase):

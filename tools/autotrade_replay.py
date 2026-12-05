@@ -319,28 +319,34 @@ class Replay:
         self.slots: dict[str, dict[str, Any]] = {}   # трейдер → его стойло: cap $, coins — бумаги копий
         self.hl: dict[str, float] = {}               # бумага → последняя цена Hyperliquid (сделки базы)
         self.skips: defaultdict[str, int] = defaultdict(int)
-        self.leaders: dict[str, list[float]] = {}   # трейдеры — как у живого бота сегодня (pick)
-        self.leaders_at = 0                          # начало суток отбора
+        self.leaders: dict[str, list[float]] = {}   # трейдеры суток — как у живого бота в те сутки (pick)
+        self.leaders_at = -1                         # начало суток отбора
+        self.days: list[list[int]] = []              # [начало суток, отобрано] — по суткам периода
         self.now = 0                                 # конец данных
 
     def pick(self, now: int) -> None:
         """Трейдеры — как у живого бота на сутки момента now: по их сделкам за
-        core.LEADER_DAYS до начала этих суток (core.pick_traders)."""
+        core.LEADER_DAYS до начала этих суток (core.pick_traders) — только
+        прошлое: отбор по тому же отрезку, что повторяем, — взгляд в будущее
+        (трейдер попал бы в отбор именно этими сделками, итог — хороший по
+        построению). Сохранённые (больше 3 сделок в плюс с нами) — тоже, по
+        сделкам, закрытым до этих суток."""
         start = now // core.DAY_MS * core.DAY_MS
         self.leaders = core.pick_traders(self.sig.leader_results(start - core.LEADER_DAYS * core.DAY_MS, start), start)
-        if self.a.live_dir:   # сохранённые трейдеры бота (больше 3 сделок в плюс) — тоже, мимо фильтров
-            for w, r in lv.kept_rows(os.path.dirname(os.path.abspath(self.a.live_dir))).items():
+        if self.a.live_dir:   # сохранённые трейдеры бота — тоже, мимо фильтров
+            for w, r in lv.kept_rows(os.path.dirname(os.path.abspath(self.a.live_dir)), until=start).items():
                 self.leaders.setdefault(w, [float(r["trades"]), float(r["wins"]), r["pnl"], 0.0])
         self.leaders_at = start
+        self.days.append([start, len(self.leaders)])
 
     def run(self, since: int, until: int) -> None:
-        """Трейдеры — как у бота на сутки until (pick); сделки базы по времени:
+        """Трейдеры — на каждые сутки, как у бота в те сутки (pick); сделки базы по времени:
         каждая — цена Hyperliquid своей бумаги (наши копии этой бумаги —
         copy_mark); у нашей копии его бумаги — его сделка (copy_event); новая
         позиция отобранного трейдера (с нуля или разворот) — наша копия по его
         цене (copy_open). Бумаги — бессрочные основной площадки и xyz (их
         видит опрос бота, lv.scanned)."""
-        self.pick(until)
+        self.pick(since)
         self.now = until
         con = core.open_ro(self.a.db)
         try:
@@ -353,6 +359,8 @@ class Replay:
                 for wallet, coin, code, ts, start, sz, side, px, lev, acct in batch:
                     done += 1
                     name, price, t = str(coin), lv.num(px), int(ts)
+                    if t - self.leaders_at >= core.DAY_MS:
+                        self.pick(t)   # новые сутки — новый отбор (по 30 дням до них)
                     if not lv.scanned(name) or not price > 0:
                         continue   # спот и HIP-3 не из опроса бот не видит
                     self.hl[name] = price   # цена Hyperliquid — по сделке любого кошелька
@@ -393,8 +401,8 @@ class Replay:
         капитала нет — 5 % стойла × 5×, изолированная. Объём — точно, без
         шага лота."""
         wallet, coin = key
-        if wallet not in self.leaders:
-            return
+        if wallet not in self.leaders and wallet not in self.slots:
+            return   # не отобран в эти сутки и наших копий его нет (есть — его новые позиции в его стойло, как у бота)
         if self.volumes is not None and core.is_crypto(coin):
             # Неликвидная крипта — как бот, не входим: оборот OKX за прошлые
             # сутки меньше core.MIN_VOLUME_USD; монеты нет в каталоге OKX — у
@@ -614,7 +622,7 @@ def summary(a: argparse.Namespace, rp: Replay, since: int, now: int) -> dict[str
         "by_exit": group(lambda t: t.why),
         # Наш итог по каждому трейдеру — кто нам нужен.
         "by_wallet": group(lambda t: t.wallet)[:50],
-        "leaders": {"days": [[rp.leaders_at, len(rp.leaders)]], "last": [
+        "leaders": {"days": rp.days, "last": [
             {"wallet": w, "trades": int(r[0]), "wins": int(r[1]), "pnl": round(r[2], 2), "hold_h": round(r[3] / core.HOUR_MS, 1)}
             for w, r in sorted(rp.leaders.items(), key=lambda kv: (-kv[1][1] / kv[1][0], -kv[1][0]))[:30]]},
         "skips": dict(sorted(rp.skips.items(), key=lambda kv: -kv[1])),
@@ -687,7 +695,8 @@ def run(a: argparse.Namespace, fetch: Fetch | None = None, now_ms: int | None = 
     text = "\n".join([
         "Бэктест: сделки отобранных трейдеров, наложенные на бота",
         f"Период: {fmt(since)} — {fmt(now)}; капитал {a.deposit:.2f} $ → {rp.equity:.2f} $ (закрытые сделки); "
-        f"трейдеры — как у бота сегодня, {len(rp.leaders)} (за {core.LEADER_DAYS} дней до суток: "
+        f"трейдеры — на каждые сутки, как у бота: по их сделкам за {core.LEADER_DAYS} дней до этих суток, без будущего "
+        f"(в последние сутки — {len(rp.leaders)}; правила: "
         + "; ".join(name for name, _, _ in core.trader_rules(rp.leaders_at))
         + "); каждая его новая позиция — наша (кроме неликвидной крипты), по его цене в момент его сделки, "
         f"у каждого трейдера — своё стойло (треть капитала), все его позиции — в нём; маржа — "

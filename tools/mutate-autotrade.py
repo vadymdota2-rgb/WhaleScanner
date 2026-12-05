@@ -26,6 +26,8 @@ ENV = {**os.environ, "AUTOTRADE_PROPS": "400", "AUTOTRADE_FUZZ": "400", "AUTOTRA
 EQUIV: set[str] = {"повтор: свеча — по началу"}
 
 MUTS = [
+    ('                    if until is not None and num(t.get("closed"), num(t.get("opened"))) >= until:', '                    if False:',
+     "сохранённые для бэктеста — только по прошлому"),
     ("    except (ValueError, RecursionError):\n        # RecursionError", "    except ValueError:\n        # RecursionError",
      "фаззинг: сверхглубокий JSON — ошибка ответа, не падение"),
     ("    return one if CONTRACT_USD_MIN <= one <= CONTRACT_USD_MAX else None", "    return one",
@@ -406,6 +408,11 @@ MUTS = [
 ]
 
 RP_MUTS = [
+    ("                    if t - self.leaders_at >= core.DAY_MS:\n                        self.pick(t)", "                    if False:\n                        self.pick(t)",
+     "повтор: отбор — на каждые сутки, без будущего"),
+    ("        self.pick(since)\n", "        self.pick(until)\n", "повтор: первый отбор — на начало периода"),
+    ("        if wallet not in self.leaders and wallet not in self.slots:", "        if wallet not in self.leaders:",
+     "повтор: выпал из отбора, копия открыта — его новые позиции в стойло"),
     ("    core.okx_budget_path = a.okx_budget or None", "    pass", "учёт OKX: бэктест — в общем учёте"),
     ('                        self.copy_brake(w, t)', '                        pass', "повтор: стоп-кран"),
     ('if w == wallet and c["td"] == "cross"]', 'if w == wallet]', "повтор: стоп-кран — только кросс"),
@@ -432,9 +439,8 @@ RP_MUTS = [
     ('        "by_wallet": group(lambda t: t.wallet)[:50],', '        "by_wallet": group(lambda t: "")[:50],', 'повтор: итог по трейдерам'),
     ('        cur["his_max"] = max(cur["his_max"], abs(after))\n', '', 'повтор копии: 90 % от самой большой его позиции'),
     ('            cur["fees"] += cur["coins"] * px * self.a.fee_taker / 100\n        pnl', '        pnl', 'повтор копии: комиссия выхода'),
-    ('        if wallet not in self.leaders:\n            return', '        if False:\n            return', 'повтор: только отобранные'),
+    ('        if wallet not in self.leaders and wallet not in self.slots:\n            return', '        if False:\n            return', 'повтор: только отобранные'),
     ('        start = now // core.DAY_MS * core.DAY_MS\n        self.leaders', '        start = now\n        self.leaders', 'повтор: трейдеры — как у бота: до начала текущих суток'),
-    ('        self.pick(until)\n', '        self.pick(until - core.DAY_MS)\n', 'повтор: трейдеры — как у бота сегодня'),
     ('cap = self.equity / lv.MAX_OPEN if slot is None else', 'cap = float(self.a.deposit) / lv.MAX_OPEN if slot is None else', 'повтор: стойло — от капитала по закрытым'),
     ('        cross = self.a.margin == "cross"\n        margin, our_lev', '        cross = False\n        margin, our_lev', 'повтор: кросс — его капитал — стойло'),
     ('            margin, our_lev, cross = cap * lv.MARGIN_FRAC, core.ISO_MAX_LEV, False', '            margin, our_lev, cross = cap, core.ISO_MAX_LEV, False', 'повтор: данных нет — 5 % стойла'),

@@ -2,7 +2,7 @@
 # © 2026 Wallet Tracker. Все права защищены — см. LICENSE.
 """Бэктест «сделки отобранных трейдеров из базы на нашей модели»
 (tools/autotrade_replay.py) — на синтетической базе и поддельном OKX (каталог
-и ставки фандинга), без сети: трейдеры — как у бота сегодня; каждая его новая
+и ставки фандинга), без сети: трейдеры — на каждые сутки, как у бота в те сутки; каждая его новая
 позиция — наша, всегда, по его цене в момент его сделки; доливы, частичные
 закрытия и выход — по его ценам, каждая сделка — тейкер; у каждого трейдера —
 своё стойло (треть капитала), все его позиции — в нём; кросс — его капитал —
@@ -208,7 +208,7 @@ class InfraTest(ReplayBase):
         self.assertEqual(s["skips"], {"entered": 1})
         self.assertEqual(s["data"], {"signals": 1, "requests": 2, "errors": 0}, "два запроса — ставки фандинга и обороты BTC")
         self.assertEqual((s["full"]["fees"], s["full"]["net"]), (50.25, 449.75), "комиссии входа и выхода тейкера")
-        for text in ("Бэктест: сделки отобранных трейдеров, наложенные на бота", "трейдеры — как у бота сегодня, 1 (",
+        for text in ("Бэктест: сделки отобранных трейдеров, наложенные на бота", "трейдеры — на каждые сутки, как у бота: по их сделкам за 30 дней до этих суток, без будущего (в последние сутки — 1; ",
                      "каждая его новая позиция — наша (кроме неликвидной крипты), по его цене в момент его сделки, у каждого трейдера — своё "
                      "стойло (треть капитала), все его позиции — в нём; маржа — кросс: его капитал — половина стойла (вторая — запас) "
                      "(плечо не выше 10×); доливы (пока маржа меньше 50 % стойла)",
@@ -243,6 +243,23 @@ class CopyAllTest(ReplayBase):
         self.assertAlmostEqual(tr.fees, 0.5 * 100_000 * TAKER + 0.5 * 102_000 * TAKER)
         self.assertAlmostEqual(tr.pnl, 949.5)
         self.assertEqual(r["summary"]["sizing"]["deposit_end"], 60_949.5)
+
+    def test_dropped_trader_with_open_copy_keeps_his_slot(self) -> None:
+        """Как у бота: трейдер выпал из отбора (через двое суток его закрытия
+        ушли из 30 дней), а наша копия его открыта — ведём её и его новые
+        позиции берём в его стойло; копий не осталось — новых не берём."""
+        d = 86_400_000
+        early = [cls(900 + i, "0xt", "ETH", 1, self.day - int(x * d), 5.0) for i, x in enumerate((29.9, 29.5, 29.0, 28.6, 28.1))]
+        rows = [*early, self.his("0xt", "BTC", T, 0, 0.5, "B", 100_000.0),
+                self.his("0xt", "SOL", T + 2 * d + 60 * MIN, 0, 100.0, "B", 150.0),          # выпал, копия BTC открыта — берём
+                self.his("0xt", "BTC", T + 2 * d + 70 * MIN, 0.5, 0.5, "A", 101_000.0),     # вышел из BTC
+                self.his("0xt", "SOL", T + 2 * d + 80 * MIN, 100.0, 100.0, "A", 151.0),      # и из SOL — копий нет
+                self.his("0xt", "DOGE", T + 2 * d + 90 * MIN, 0, 1000.0, "B", 0.2)]          # не отобран и копий нет — нет
+        r = self.go(rows)
+        got = sorted((t.coin, t.why) for t in r["trades"])
+        self.assertEqual(got, [("BTC", "трейдер вышел"), ("SOL", "трейдер вышел")])
+        days = dict(map(tuple, r["summary"]["leaders"]["days"]))
+        self.assertEqual((days[self.day], days[self.day + 2 * d]), (1, 0), "в сутки входа — отобран, через двое — нет")
 
     def test_all_positions_at_once_one_slot_per_trader(self) -> None:
         """Позиций — сколько угодно: три бумаги одного трейдера — в его стойле
@@ -440,21 +457,25 @@ class CopyAllTest(ReplayBase):
                          [("BTC", "стоп-кран", 78_000.0, T + 4 * MIN), ("ETH", "стоп-кран", 7_790.0, T + 4 * MIN)])
         self.assertAlmostEqual(rp.core.brake_limit(20_000.0), 11_000.0)
 
-    def test_traders_as_the_bot_has_today(self) -> None:
-        """Трейдеры — те же, что у бота сегодня: по сделкам за 30 дней до
-        начала текущих суток; не отобранный — не копируем (и не считаем);
-        его закрытия старше 30 дней или уже сегодняшние — не в счёт отбора."""
+    def test_traders_picked_per_day_without_the_future(self) -> None:
+        """Трейдеры — на каждые сутки, как у бота в те сутки: по сделкам за
+        30 дней до начала этих суток. Не отобранный — не копируем (и не
+        считаем); его закрытия старше 30 дней до суток сигнала или ПОСЛЕ
+        сигнала (тот же отрезок, что повторяем, — взгляд в будущее: в отбор он
+        попал бы именно этими сделками) — не в счёт отбора."""
         r = self.go([*self.picked(), self.his("0xz", "BTC", T, 0, 0.5, "B", 100_000.0)])
         self.assertEqual((r["trades"], r["skips"]), ([], {}))
-        start = NOW // DAY * DAY
-        self.assertEqual(r["summary"]["leaders"]["days"], [[start, 1]])
+        days = r["summary"]["leaders"]["days"]
+        self.assertEqual(days[0][0], (NOW - 30 * DAY) // DAY * DAY, "отбор — с первых суток периода")
+        self.assertIn([self.day, 1], days, "в сутки сигнала — 0xt (по его закрытиям до этих суток)")
         self.assertEqual([x["wallet"] for x in r["summary"]["leaders"]["last"]], ["0xt"])
-        old = [cls(700 + i, "0xt", "ETH", 1, start - (31 + i) * DAY, 5.0) for i in range(10)]
-        today = [cls(800 + i, "0xt", "ETH", 1, NOW - (i + 1) * MIN, 5.0) for i in range(10)]
-        self.assertTrue(all(x[4] >= start for x in today))
-        for rows in (old, today):
+        old = [cls(700 + i, "0xt", "ETH", 1, self.day - (31 + i) * DAY, 5.0) for i in range(10)]
+        after = [cls(800 + i, "0xt", "ETH", 1, NOW - (i + 1) * MIN, 5.0) for i in range(10)]
+        self.assertTrue(all(x[4] > T for x in after))
+        for rows in (old, after):
             r = self.go([*rows, self.his("0xt", "BTC", T, 0, 0.5, "B", 100_000.0)])
-            self.assertEqual((r["trades"], r["summary"]["leaders"]["days"]), ([], [[start, 0]]))
+            self.assertEqual(r["trades"], [], "в отбор — только прошлое суток сигнала")
+            self.assertIn([self.day, 0], r["summary"]["leaders"]["days"])
 
     def test_margin_modes_and_no_data(self) -> None:
         """Кросс (по умолчанию): его капитал — половина стойла (10 000), плечо

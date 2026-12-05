@@ -917,14 +917,16 @@ def trade_files(data_dir: str) -> list[str]:
     return paths
 
 
-def kept_rows(data_dir: str) -> dict[str, dict[str, Any]]:
+def kept_rows(data_dir: str, until: float | None = None) -> dict[str, dict[str, Any]]:
     """Сохранённые трейдеры по сделкам всех счетов (свой — live/trades.jsonl,
     друзей — accounts/<id>/live/trades.jsonl, удалённых друзей —
     kept_history/*.jsonl): {кошелёк: {trades, wins,
     pnl $, accounts, since мс}} — у кого на каком-то счёте не меньше
     KEPT_MIN_WINS сделок в плюс. Владелец удалил трейдера
     (kept_removed.json: {кошелёк: когда мс}, пишет API) — считаются только
-    сделки, открытые после удаления. Статистика — по всем счетам."""
+    сделки, открытые после удаления. Статистика — по всем счетам. until (мс,
+    бэктест) — только сделки, закрытые раньше (нет времени закрытия — открытые
+    раньше): на прошлые сутки — без будущего."""
     removed: dict[str, float] = {}
     with contextlib.suppress(OSError, ValueError):
         with open(os.path.join(data_dir, "kept_removed.json"), encoding="utf-8") as f:
@@ -944,6 +946,8 @@ def kept_rows(data_dir: str) -> dict[str, dict[str, Any]]:
                         continue
                     w = t.get("wallet") if isinstance(t, dict) else None
                     if not (isinstance(w, str) and WALLET.fullmatch(w)) or num(t.get("opened")) <= removed.get(w, -1.0):
+                        continue
+                    if until is not None and num(t.get("closed"), num(t.get("opened"))) >= until:
                         continue
                     r = mine.setdefault(w, [0, 0, 0.0, math.inf])
                     pnl = num(t.get("pnl"))
