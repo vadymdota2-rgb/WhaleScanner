@@ -1113,6 +1113,33 @@ class LineRevisionTest(base.Base):
         self.assertEqual(call.call_count, 1, "без номера ордера — дальше не листаем")
 
 
+class DroppedTraderTest(base.Base):
+    """Трейдер выпал из отбора (новые сутки), а его копии ещё открыты (у
+    своего счёта или друга): бот ведёт их до конца — его доливы и частичные
+    закрытия, его выход, стоп-кран; новых его позиций не берёт."""
+
+    def test_open_copy_followed_to_the_end(self) -> None:
+        tr = self.go()
+        self.opened(tr)
+        self.assertEqual(self.open()["size"], 50.0)
+        tr.refresh_leaders = lambda: None   # type: ignore[method-assign]
+        tr.leaders, tr.picked = {}, {}      # выпал из отбора
+        self.ex.rest = False
+        self.his("0xt", "BTC", 0.5, 0.5, "B", 100_000.0)   # долил вдвое
+        self.step(tr)
+        self.assertEqual(self.open()["size"], 100.0, "долив — вслед за ним, хоть он и не отобран")
+        self.his("0xt", "ETH", 0, 1.0, "B", 3_000.0)        # новая его позиция — не сигнал
+        self.his("0xt", "BTC", 1.0, 0.5, "A", 100_000.0)   # закрыл половину
+        self.step(tr)
+        self.assertEqual(self.open()["size"], 50.0, "частичное закрытие — тоже")
+        self.assertEqual(tr.watch, {}, "новых его позиций не берём")
+        self.his("0xt", "BTC", 0.5, 0.5, "A", 100_000.0)   # вышел совсем
+        self.step(tr)
+        self.assertIsNone(self.open(), "вышел — и мы вышли")
+        self.assertEqual(self.trades()[-1]["why"], "трейдер вышел")
+        self.assertNotIn("ETH-USDT-SWAP", {m["instId"] for m in self.market_orders()})
+
+
 class OkxBudgetTest(unittest.TestCase):
     """Публичные запросы OKX с адреса сервера (правило владельца 05.12.2026:
     «в приоритете запросы на OKX для автоторговли»): служба не ждёт и только
