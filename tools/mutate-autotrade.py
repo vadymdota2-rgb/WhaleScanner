@@ -26,7 +26,8 @@ ENV = {**os.environ, "AUTOTRADE_PROPS": "400", "AUTOTRADE_FUZZ": "400", "AUTOTRA
 EQUIV: set[str] = {"повтор: свеча — по началу"}
 
 MUTS = [
-    ('    if hl_budget_path is not None and hl_take(hl_budget_path, hl_weight(payload), True, now_ms()) is False:', '    if False:', "бюджет HL: выбран целиком — запроса нет"),
+    ('        if got is False:\n            raise OkxError("hl_budget"', '        if False:\n            raise OkxError("hl_budget"', "бюджет HL: выбран целиком — запроса нет"),
+    ('        if got is None and hl_budget_path not in _hl_warned:', '        if got is None:', "бюджет HL: учёт недоступен — одна строка в журнал"),
     ('    reserve = min(HL_RESERVE_MAX, max(HL_RESERVE_MIN, 2 * auto_used)) if alive else 0', '    reserve = 0', "бюджет HL: резерв автоторговли"),
     ('    return min(HL_SERVER_PER_MINUTE - reserve - (total - auto_used), HL_SERVER_PER_MINUTE - total)', '    return HL_SERVER_PER_MINUTE - reserve - (total - auto_used)', "бюджет HL: остальным — не больше остатка всего бюджета"),
     ('total + weight <= HL_SERVER_PER_MINUTE if autotrade', 'True if autotrade', "бюджет HL: служба — не больше бюджета сервера"),

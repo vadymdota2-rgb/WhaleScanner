@@ -294,6 +294,7 @@ HL_CELL_MAX = 100_000         # вес в ячейке больше — порч
 HL_LIGHT = frozenset({"clearinghouseState", "allMids", "l2Book", "orderStatus", "spotClearinghouseState", "exchangeStatus"})
 HL_BUDGET_FILE = "hl_budget.json"
 hl_budget_path: str | None = None   # main: файл учёта в каталоге модуля; None — без учёта
+_hl_warned: list[str] = []          # о недоступном учёте — одна строка на процесс
 
 
 def hl_weight(payload: dict[str, Any]) -> int:
@@ -380,8 +381,14 @@ def hl_info(payload: dict[str, Any]) -> Any:
     Без прокси и перенаправлений, ответ — не больше MAX_REPLY. Сначала —
     общий учёт бюджета сервера (служба — в первую очередь); выбран весь
     бюджет сервера — запроса нет (как сбой ответа: позиции — как были)."""
-    if hl_budget_path is not None and hl_take(hl_budget_path, hl_weight(payload), True, now_ms()) is False:
-        raise OkxError("hl_budget", "бюджет Hyperliquid сервера выбран — запрос позже")
+    if hl_budget_path is not None:
+        got = hl_take(hl_budget_path, hl_weight(payload), True, now_ms())
+        if got is False:
+            raise OkxError("hl_budget", "бюджет Hyperliquid сервера выбран — запрос позже")
+        if got is None and hl_budget_path not in _hl_warned:
+            # Учёт не открыть (права) — бот и API не видят расход службы: приоритета нет.
+            _hl_warned.append(hl_budget_path)
+            print(f"[AUTO-LIVE] общий учёт бюджета Hyperliquid недоступен ({hl_budget_path}) — без приоритета", flush=True)
     req = urllib.request.Request(HL_INFO, data=json.dumps(payload).encode(), method="POST",
                                  headers={"Content-Type": "application/json", "Accept-Encoding": "identity",
                                           "User-Agent": "wt-autotrade"})

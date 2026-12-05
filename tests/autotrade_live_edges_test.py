@@ -684,6 +684,13 @@ class HlBudgetTest(unittest.TestCase):
             self.assertEqual(lv.hl_info({"type": "clearinghouseState", "user": "0x1"}), {})
         with open(self.path, encoding="utf-8") as f:
             self.assertEqual(sum(v[1] for v in json.load(f)["sec"].values()), 2, "вес службы — в учёте")
+        bad = os.path.join(self.tmp.name, "нет", lv.HL_BUDGET_FILE)
+        with mock.patch.object(lv, "hl_budget_path", bad), mock.patch.object(lv, "_hl_warned", []), \
+                mock.patch.object(lv._OPENER, "open", side_effect=lambda *_a, **_k: Reply(b"{}")), \
+                mock.patch("sys.stdout", io.StringIO()) as out:
+            lv.hl_info({"type": "allMids"})
+            lv.hl_info({"type": "allMids"})
+        self.assertEqual(out.getvalue().count("общий учёт бюджета Hyperliquid недоступен"), 1, "учёта нет — запрос идёт, строка одна")
 
 
 if __name__ == "__main__":
