@@ -1116,7 +1116,9 @@ class LineRevisionTest(base.Base):
 class DroppedTraderTest(base.Base):
     """Трейдер выпал из отбора (новые сутки), а его копии ещё открыты (у
     своего счёта или друга): бот ведёт их до конца — его доливы и частичные
-    закрытия, его выход, стоп-кран; новых его позиций не берёт."""
+    закрытия, его выход, стоп-кран; его новые позиции (правило владельца
+    05.12.2026) — в то же стойло, пока его копия у счёта открыта; копий не
+    осталось — новых не берём."""
 
     def test_open_copy_followed_to_the_end(self) -> None:
         tr = self.go()
@@ -1124,20 +1126,36 @@ class DroppedTraderTest(base.Base):
         self.assertEqual(self.open()["size"], 50.0)
         tr.refresh_leaders = lambda: None   # type: ignore[method-assign]
         tr.leaders, tr.picked = {}, {}      # выпал из отбора
-        self.ex.rest = False
         self.his("0xt", "BTC", 0.5, 0.5, "B", 100_000.0)   # долил вдвое
         self.step(tr)
         self.assertEqual(self.open()["size"], 100.0, "долив — вслед за ним, хоть он и не отобран")
-        self.his("0xt", "ETH", 0, 1.0, "B", 3_000.0)        # новая его позиция — не сигнал
-        self.his("0xt", "BTC", 1.0, 0.5, "A", 100_000.0)   # закрыл половину
+        self.assertEqual(tr.st["scan"]["hot"], 1, "его копия у счёта — опрос каждые 30 с, хоть он и не отобран")
+        self.his("0xt", "STX", 0, 10_000.0, "B", 0.5)      # новая его позиция — в то же стойло
+        self.his("0xt", "BTC", 1.0, 0.5, "A", 100_000.0)   # закрыл половину BTC
         self.step(tr)
-        self.assertEqual(self.open()["size"], 50.0, "частичное закрытие — тоже")
-        self.assertEqual(tr.watch, {}, "новых его позиций не берём")
-        self.his("0xt", "BTC", 0.5, 0.5, "A", 100_000.0)   # вышел совсем
+        opens = {o["inst"]: o for o in self.state()["opens"]}
+        self.assertEqual(opens["BTC-USDT-SWAP"]["size"], 50.0, "частичное закрытие — тоже")
+        self.assertEqual((opens["STX-USDT-SWAP"]["wallet"], opens["STX-USDT-SWAP"]["slot"]), ("0xt", opens["BTC-USDT-SWAP"]["slot"]),
+                         "новая его позиция — в его стойло")
+        self.his("0xt", "BTC", 0.5, 0.5, "A", 100_000.0)   # вышел из BTC
+        self.his("0xt", "STX", 10_000.0, 10_000.0, "A", 0.5)  # и из STX
         self.step(tr)
-        self.assertIsNone(self.open(), "вышел — и мы вышли")
-        self.assertEqual(self.trades()[-1]["why"], "трейдер вышел")
-        self.assertNotIn("ETH-USDT-SWAP", {m["instId"] for m in self.market_orders()})
+        self.assertEqual(self.state()["opens"], [], "вышел — и мы вышли")
+        self.assertEqual({t["why"] for t in self.trades()}, {"трейдер вышел"})
+        n = len(self.market_orders())
+        self.his("0xt", "BTC", 0, 0.5, "B", 100_000.0)     # копий не осталось — новая позиция не берётся
+        self.step(tr)
+        self.step(tr)
+        self.assertEqual((len(self.market_orders()), self.state()["opens"]), (n, []), "выпал и копий нет — не входим")
+        self.assertNotIn("0xt", tr.scan_pos, "и не опрашиваем")
+
+    def test_order_tags_unique_within_one_millisecond(self) -> None:
+        tr = self.go()
+        a, b = tr.cl_id("ex", self.now), tr.cl_id("ex", self.now)
+        self.assertNotEqual(a, b, "два ордера в одну миллисекунду — разные метки")
+        self.assertTrue(a.startswith("wtex") and len(a) <= 32 and a.isalnum(), a)
+        tr._cl_n = 999
+        self.assertTrue(tr.cl_id("in", self.now).endswith("000"), "номер — по кругу, три цифры")
 
 
 class OkxBudgetTest(unittest.TestCase):

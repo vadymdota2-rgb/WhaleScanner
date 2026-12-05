@@ -1481,6 +1481,7 @@ class Trader:
         self.kept: Kept | None = None               # сохранённые трейдеры (общие на все счета службы)
         self._kept_keys: frozenset[str] = frozenset()
         self._logged: dict[str, float] = {}         # повторяющийся сбой → когда последний раз в журнал службы
+        self._cl_n = 0                              # номер ордера процесса — в метке (cl_id)
         self.hl_down_at = 0                         # Hyperliquid не отвечает с (мс; 0 — отвечает)
         self.hl_down_said = False                   # и об этом уже сказано во вкладке
         self._saved: tuple[str, float] = ("", -math.inf)   # что и когда записано в state.json (без сигнала жизни)
@@ -1868,7 +1869,7 @@ class Trader:
             sz = round_step(min(size_of(live[0].get("pos")), remaining), ins.get("lotSz", "1"), ROUND_DOWN)
             if sz <= 0:
                 return
-            cl = f"{TAG}ex{now % 10**12}"
+            cl = self.cl_id("ex", now)
             body = {"instId": op["inst"], "tdMode": td_of(op), "side": "sell" if op["side"] > 0 else "buy",
                     "ordType": "market", "sz": fmt_dec(sz), "clOrdId": cl, **self._ps(op["side"])}
             if self.pos_mode != "long_short_mode":
@@ -2099,16 +2100,18 @@ class Trader:
         входа — его средняя цена на Hyperliquid. Первый опрос кошелька — только
         запомнить позиции (когда открыты — неизвестно). Сбой ответа — круг
         дальше, позиции кошелька — как были. Трейдеры с открытыми копиями (на
-        любом счёте службы) — не в круге, а каждые COPY_POLL_SEC (05.12.2026)."""
+        любом счёте службы) — не в круге, а каждые COPY_POLL_SEC (05.12.2026);
+        свои копии выпавших из отбора — тоже (их новые позиции — в то же стойло)."""
         now = self.clock()
-        for k in [k for k in self.scan_pos if k not in self.leaders]:
-            del self.scan_pos[k]   # не отобран больше — его позиции не нужны
         # Трейдеры с открытыми копиями (у этого счёта или любого другого) — каждые
         # COPY_POLL_SEC, мимо круга (правило владельца 05.12.2026): их новые
-        # позиции видны за полминуты, а круг по остальным — короче.
-        self.hot.put(self.dir, {str(o["copy"]["wallet"]) for o in self.st["opens"]
-                                if isinstance(o.get("copy"), dict) and o["copy"].get("wallet")}, now)
-        hot = self.hot.all(now) & set(self.leaders)
+        # позиции видны за полминуты, а круг по остальным — короче. Свои копии —
+        # и выпавших из отбора: их новые позиции этот счёт берёт в то же стойло.
+        mine = self.copy_wallets()
+        self.hot.put(self.dir, mine, now)
+        hot = (self.hot.all(now) & set(self.leaders)) | mine
+        for k in [k for k in self.scan_pos if k not in self.leaders and k not in mine]:
+            del self.scan_pos[k]   # не отобран больше и копий нет — его позиции не нужны
         self.hot_at = {w: t for w, t in self.hot_at.items() if w in hot}
         self.hl_seen = {w: v for w, v in self.hl_seen.items() if w in hot}
         out: list[dict[str, Any]] = []
@@ -2128,6 +2131,19 @@ class Trader:
         got = self._scan_wallet(w, now)
         self.st["scan"] = {"at": now, "wallet": w, "wallets": len(wallets), "hot": len(hot), "ok": got is not None}
         return out + (got or [])
+
+    def cl_id(self, kind: str, now: int) -> str:
+        """Метка ордера (clOrdId, до 32 знаков): приставка, вид (in — вход, ad/rd —
+        долив/убавка, ex — выход), миллисекунды и номер ордера процесса: два
+        ордера в одну миллисекунду (выход по двум копиям сразу) — разные метки,
+        иначе проверка исполнения второго нашла бы первый."""
+        self._cl_n = (self._cl_n + 1) % 1000
+        return f"{TAG}{kind}{now % 10**12}{self._cl_n:03d}"
+
+    def copy_wallets(self) -> frozenset[str]:
+        """Трейдеры открытых копий этого счёта."""
+        return frozenset(str(o["copy"]["wallet"]) for o in self.st["opens"]
+                         if isinstance(o.get("copy"), dict) and o["copy"].get("wallet"))
 
     def _scan_wallet(self, w: str, now: int) -> list[dict[str, Any]] | None:
         """Опрос кошелька (обе площадки): новые с прошлого опроса позиции —
@@ -2217,7 +2233,7 @@ class Trader:
             diff = min(diff, contract_size(ins, self.slot_room(op) * num(op.get("lev"), LEVERAGE), px))
             if diff < max(lot, min_sz):
                 return "small"
-        cl = f"{TAG}{'ad' if add else 'rd'}{now % 10**12}"
+        cl = self.cl_id("ad" if add else "rd", now)
         body: dict[str, Any] = {"instId": op["inst"], "tdMode": td_of(op), "sz": fmt_dec(abs(diff)), "clOrdId": cl,
                                 "side": "buy" if buy else "sell", "ordType": "post_only", "px": fmt_dec(Decimal(repr(px))),
                                 **self._ps(op["side"])}
@@ -2331,16 +2347,19 @@ class Trader:
         первыми, по ключу (wkey) — один; выше винрейт трейдера — раньше (при
         равном — больше сделок)."""
         now = self.clock()
+        # Выпал из отбора, а его копия у счёта открыта (правило владельца
+        # 05.12.2026) — его новые позиции берём в то же стойло, пока она открыта.
+        mine = self.copy_wallets()
         seen: set[tuple[str, int, str]] = set()
         out = []
         for s in reversed(sigs):
             key = self.wkey(s)
-            if key in seen or now - s["ts"] > COPY_WAIT_MS or s.get("wallet") not in self.leaders:
+            if key in seen or now - s["ts"] > COPY_WAIT_MS or (s.get("wallet") not in self.leaders and s.get("wallet") not in mine):
                 continue
             seen.add(key)
             out.append(s)
-        out.sort(key=lambda s: (-self.leaders[s["wallet"]][1] / max(1.0, self.leaders[s["wallet"]][0]),
-                                -self.leaders[s["wallet"]][0]))
+        out.sort(key=lambda s: (-self.leaders.get(s["wallet"], [1.0, 0.0])[1] / max(1.0, self.leaders.get(s["wallet"], [1.0, 0.0])[0]),
+                                -self.leaders.get(s["wallet"], [0.0])[0]))
         return out
 
     def refresh_leaders(self) -> None:
@@ -2513,7 +2532,7 @@ class Trader:
         sz = contract_size(ins, notional, last)
         if sz <= 0:
             return self._skip("min_size", f"позиция {notional:.0f} $ меньше минимальной на OKX")
-        cl = f"{TAG}in{now % 10**12}"
+        cl = self.cl_id("in", now)
         try:
             ps = str(self._ps(s["side"]).get("posSide", ""))
             if self.lever_set.get(f"{inst}:{ps}:{td}") != lev:
