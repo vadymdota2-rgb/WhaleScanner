@@ -415,13 +415,29 @@ class CopyAllTest(ReplayBase):
     def test_no_liquidation_we_exit_only_with_him(self) -> None:
         """Своей ликвидации нет: цена ушла на −80 % (изолированная — половина
         стойла × 5: позиция 50 000 $, провал 40 000 $ — вдвое больше стойла),
-        он не вышел — и мы держим; вышел по 100 000 — и мы."""
+        он не вышел — и мы держим; вышел по 100 000 — и мы. Кросс — стоп-кран:
+        его полная ликвидация дала бы нам −10 000 $, а здесь −40 000 $ —
+        зеркало сломано, выходим по 20 000."""
         rows = [*self.copy(), self.tick("BTC", T + 10 * MIN, 20_000.0), self.tick("BTC", T + 20 * MIN, 100_000.0)]
         [tr] = self.go(rows, margin="isolated")["trades"]
         self.assertEqual((tr.why, tr.exit_px), ("трейдер вышел", 100_000.0))
         self.assertAlmostEqual(tr.mae, 40_000.0)
         [tr] = self.go(rows)["trades"]
-        self.assertEqual(tr.why, "трейдер вышел")
+        self.assertEqual((tr.why, tr.exit_px, tr.exit_t), ("стоп-кран", 20_000.0, T + 10 * MIN))
+
+    def test_brake_all_his_cross_copies_together(self) -> None:
+        """Стоп-кран в бэктесте, как у бота: кросс, стойло 20 000 — предел
+        10 000 + 10 % = 11 000 $ на все его копии вместе. BTC −22 % (−5 500)
+        и ETH −22 % (−5 500) — ровно предел, держим; ETH ещё ниже — убыток
+        11 025 $: закрываем обе по последним ценам Hyperliquid."""
+        rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 0.25, "B", 100_000.0),
+                self.his("0xt", "ETH", T + MIN, 0, 2.5, "B", 10_000.0),
+                self.tick("BTC", T + 2 * MIN, 78_000.0), self.tick("ETH", T + 3 * MIN, 7_800.0),
+                self.tick("ETH", T + 4 * MIN, 7_790.0)]
+        r = self.go(rows)
+        self.assertEqual(sorted((t.coin, t.why, t.exit_px, t.exit_t) for t in r["trades"]),
+                         [("BTC", "стоп-кран", 78_000.0, T + 4 * MIN), ("ETH", "стоп-кран", 7_790.0, T + 4 * MIN)])
+        self.assertAlmostEqual(rp.core.brake_limit(20_000.0), 11_000.0)
 
     def test_traders_as_the_bot_has_today(self) -> None:
         """Трейдеры — те же, что у бота сегодня: по сделкам за 30 дней до

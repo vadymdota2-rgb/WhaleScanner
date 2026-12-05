@@ -26,6 +26,10 @@ ENV = {**os.environ, "AUTOTRADE_PROPS": "400", "AUTOTRADE_FUZZ": "400", "AUTOTRA
 EQUIV: set[str] = {"повтор: свеча — по началу"}
 
 MUTS = [
+    ('            why = (self._brake(op) or self._copy_follow(op)) if', '            why = (self._copy_follow(op)) if', "стоп-кран — проверка на каждом шаге"),
+    ('        if td_of(op) != "cross":\n            return ""\n        w, slot', '        if False:\n            return ""\n        w, slot', "стоп-кран — только кросс"),
+    ('                    if p.get("instId") == o["inst"] and self._side_of(p) == o["side"])\n        limit = core.brake_limit', '                    if p.get("instId") == op["inst"] and self._side_of(p) == o["side"])\n        limit = core.brake_limit', "стоп-кран — убыток всех копий трейдера вместе"),
+    ('            if o is not op and not o.get("exit"):', '            if False:', "стоп-кран — на выход сразу все его кросс-копии"),
     ('            if vol < core.MIN_VOLUME_USD:\n                return self._skip("illiquid"', '            if False:\n                return self._skip("illiquid"', "неликвидная крипта — не входим"),
     ('                    vol = max(vol, self.okx.quote(swap)[1])', '                    pass', "неликвидная: европейский контракт — по обороту монеты на USDT-SWAP"),
     ('        return last, max(0.0, num(r.get("volCcy24h")) * last)', '        return last, max(0.0, num(r.get("volCcy24h")))', "оборот OKX — в $ (монеты × цена)"),
@@ -166,7 +170,7 @@ MUTS = [
     ('"ликвидация" if str(h.get("type")) in ("3", "4")', '"ликвидация" if False', "ликвидация OKX — «ликвидация» в сделке"),
     ('        if self.clock() - num(op.get("opened")) < 60_000:\n            return  # биржа', '        if False:\n            return  # биржа', "только что открытая — биржа ещё не показала"),
     ('        if not hist and self.clock() - num(op.get("gone_at"), self.clock()) < 300_000:', '        if False:', "истории закрытия нет — ждём 5 минут"),
-    ('            why = self._copy_follow(op) if isinstance(op.get("copy"), dict) else ""', '            why = ""', "выход и подстройка — вслед за трейдером"),
+    ('            why = (self._brake(op) or self._copy_follow(op)) if isinstance(op.get("copy"), dict) else ""', '            why = (self._brake(op)) if isinstance(op.get("copy"), dict) else ""', "выход и подстройка — вслед за трейдером"),
     ('                self.watch.pop(key, None)\n                self.last_sync = 0\n                break', '                self.last_sync = 0\n                break', "копия: вошли — этот сигнал снят"),
     ('        self.watch = {k: s for k, s in self.watch.items() if now - s["ts"] <= COPY_WAIT_MS}', '        self.watch = self.watch', "ожидание цены — не дольше 2 часов"),
     ('            if key in seen or now - s["ts"] > COPY_WAIT_MS or s.get("wallet") not in self.leaders:', '            if key in seen or now - s["ts"] > COPY_WAIT_MS:', "сигналы — только отобранных трейдеров"),
@@ -308,6 +312,9 @@ MUTS = [
 ]
 
 RP_MUTS = [
+    ('                        self.copy_brake(w, t)', '                        pass', "повтор: стоп-кран"),
+    ('if w == wallet and c["td"] == "cross"]', 'if w == wallet]', "повтор: стоп-кран — только кросс"),
+    ('        if loss > core.brake_limit(cross[0]["slot_cap"]):', '        if loss > 2 * core.brake_limit(cross[0]["slot_cap"]):', "повтор: стоп-кран — предел"),
     ('                self.skips["illiquid"] += 1\n                return', '                self.skips["illiquid"] += 1', "повтор: неликвидная крипта — не входим"),
     ('if not self.instr or swap in self.instr else 0.0', 'if True else 0.0', "повтор: крипты нет на OKX — оборота нет"),
     ('        return self.of(inst).get(ts // core.DAY_MS * core.DAY_MS - core.DAY_MS, 0.0)', '        return self.of(inst).get(ts // core.DAY_MS * core.DAY_MS, 0.0)', "повтор: оборот — прошлых суток (без будущего)"),
@@ -376,6 +383,8 @@ RP_MUTS = [
 ]
 
 CORE_MUTS = [
+    ('BRAKE_TOL = 0.10', 'BRAKE_TOL = 0.0', "стоп-кран — допуск 10 %"),
+    ('    return COPY_CROSS_SHARE * slot_cap * (1 + BRAKE_TOL)', '    return slot_cap * (1 + BRAKE_TOL)', "стоп-кран — половина стойла"),
     ('MIN_VOLUME_USD = 10_000_000', 'MIN_VOLUME_USD = 1_000_000', "неликвидная — оборот от 10 млн $"),
     ('    return ":" not in coin', '    return True', "неликвидная — правило только для крипты (не HIP-3)"),
     ("    if not os.path.isfile(path):\n        raise OSError", "    if False:\n        raise OSError", "нет базы — ошибка шага, не выход"),

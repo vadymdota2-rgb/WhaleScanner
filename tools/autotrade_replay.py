@@ -355,6 +355,8 @@ class Replay:
                     self.hl[name] = price   # цена Hyperliquid — по сделке любого кошелька
                     for w in self.by_coin.get(name, ()):
                         self.copy_mark(self.opens[(w, name)], t)
+                    for w in list(self.by_coin.get(name, ())):
+                        self.copy_brake(w, t)
                     was = start if start is not None else 0 if code in (core.OPEN_LONG, core.OPEN_SHORT) else None
                     after = core.position_after(was, sz, side)
                     if after is None or was is None:
@@ -478,6 +480,18 @@ class Replay:
             for _ft, rate in self.funding.between(cur["inst"], cur["last_t"], until):
                 cur["funding"] += cur["side"] * rate * cur["coins"] * px
         cur["last_t"] = until
+
+    def copy_brake(self, wallet: str, t: int) -> None:
+        """Стоп-кран, как у бота: убыток всех наших кросс-копий трейдера по
+        последним ценам Hyperliquid больше core.brake_limit его стойла —
+        закрываем их по этим ценам («стоп-кран»)."""
+        cross = [c for (w, _), c in self.opens.items() if w == wallet and c["td"] == "cross"]
+        if not cross:
+            return
+        loss = -sum(c["coins"] * c["side"] * (self.hl[c["coin"]] - c["avg"]) for c in cross)
+        if loss > core.brake_limit(cross[0]["slot_cap"]):
+            for c in cross:
+                self.copy_close(c, t, self.hl[c["coin"]], "стоп-кран")
 
     def copy_close(self, cur: dict[str, Any], t: int, px: float | None, why: str) -> None:
         """Выход в момент t по цене px (его; тейкером) или, если позиция
@@ -677,7 +691,8 @@ def run(a: argparse.Namespace, fetch: Fetch | None = None, now_ms: int | None = 
         f"(плечо не выше {lv.LEVERAGE if a.margin == 'cross' else core.ISO_MAX_LEV}×); доливы (пока маржа меньше "
         f"{core.copy_add_max(a.margin == 'cross') * 100:g} % стойла) и "
         f"частичные закрытия — по его ценам, закрыл {core.COPY_CLOSE_PCT} % — закрываем всё по его цене; "
-        f"выходим только с ним",
+        f"выходим только с ним; стоп-кран — убыток его кросс-копий больше половины стойла + "
+        f"{core.BRAKE_TOL * 100:g} % (его полная ликвидация): зеркало сломано — выходим",
         f"Бумаги — все бессрочные Hyperliquid из опроса бота (основная площадка и xyz; крипта — только с оборотом "
         f"OKX за прошлые сутки от {core.MIN_VOLUME_USD / 1e6:g} млн $); каждая сделка — тейкер, "
         f"комиссия OKX {a.fee_taker} % ({src}); фандинг OKX — {s['funding']:+.2f} $",

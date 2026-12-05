@@ -52,6 +52,11 @@
   стойла × 5×, изолированная; не больше доступной маржи счёта;
 - держим, сколько держит он: своего выхода по времени нет (правило
   владельца 29.11.2026: «полностью следуем за трейдером»);
+- стоп-кран (05.12): убыток всех наших кросс-копий трейдера больше его
+  полной ликвидации — половины стойла + 10 % (core.brake_limit) — зеркало
+  сломано (он докладывал деньги на счёт, обвал быстрее опроса, сбой):
+  закрываем их по рынку (_brake); у изолированной убыток и так не больше
+  маржи позиции;
 - дальше — всё как он: долил — доливаем в его пропорции, пока маржа позиции
   меньше половины её стойла (и у кросса, и у изолированной:
   core.copy_add_max; дальше не усредняем), закрыл часть — закрываем ту же
@@ -1589,7 +1594,7 @@ class Trader:
         now = self.clock()
         if not op.get("exit"):
             # подхвачена без трейдера (запись потеряна) — вести некого: закроет владелец
-            why = self._copy_follow(op) if isinstance(op.get("copy"), dict) else ""
+            why = (self._brake(op) or self._copy_follow(op)) if isinstance(op.get("copy"), dict) else ""
             if not why:
                 return
             op["exit"] = {"at": now, "tried": 0, "why": why}
@@ -1639,6 +1644,31 @@ class Trader:
             return
         if got is not None and got[0] >= size_of(op.get("size")):
             self._close_done(op, got[1])
+
+    def _brake(self, op: dict[str, Any]) -> str:
+        """Стоп-кран (правило владельца 05.12.2026): убыток всех наших
+        кросс-копий трейдера (upl позиций OKX) больше его полной ликвидации —
+        половины стойла (core.brake_limit, с допуском) — причина выхода: зеркало
+        сломано. На выход — сразу все его кросс-копии (закрытие первой
+        уменьшило бы сумму, и остальные остались бы). Изолированная — без
+        этого: её убыток не больше маржи."""
+        if td_of(op) != "cross":
+            return ""
+        w, slot = op["copy"].get("wallet"), op.get("slot")
+        his = [o for o in self.st["opens"] if td_of(o) == "cross" and isinstance(o.get("copy"), dict)
+               and o["copy"].get("wallet") == w and o.get("slot") == slot]
+        loss = -sum(num(p.get("upl")) for o in his for p in self.positions
+                    if p.get("instId") == o["inst"] and self._side_of(p) == o["side"])
+        limit = core.brake_limit(num(op.get("slot_cap")) or self.equity / MAX_OPEN)
+        if not loss > limit:
+            return ""
+        why = (f"стоп-кран: убыток копий трейдера {str(w)[:10]}… {loss:.2f} $ больше его полной ликвидации "
+               f"({limit:.2f} $: половина стойла + {core.BRAKE_TOL * 100:g} %) — зеркало сломано, выходим")
+        for o in his:
+            if o is not op and not o.get("exit"):
+                o["exit"] = {"at": self.clock(), "tried": 0, "why": why}
+                self.event(f"{o['inst']}: {why} — закрываю позицию бота по рынку")
+        return why
 
     @staticmethod
     def wkey(s: dict[str, Any]) -> tuple[str, int, str]:

@@ -2334,6 +2334,40 @@ class CopyTest(Base):
         self.step(tr)
         self.assertEqual(self.market_orders()[-1]["tdMode"], "cross", "выход — в режиме позиции")
 
+    def test_brake_cross_loss_beyond_his_full_liquidation(self) -> None:
+        """Стоп-кран (правило владельца 05.12.2026): убыток всех наших
+        кросс-копий трейдера больше его полной ликвидации — половины стойла
+        (20 000 $) + 10 % = 22 000 $ — зеркало сломано: закрываем все его
+        кросс-копии по рынку, хоть он и держит. Ровно предел — держим; каждая
+        копия по отдельности меньше предела — считаем вместе. Изолированная —
+        без стоп-крана (её убыток не больше маржи)."""
+        tr = self.go()
+        self.cross.add("0xt")
+        self.his("0xt", "BTC", 0, 1.0, "B", 100_000.0, ago=MIN, lev=20)   # у нас 100 000 $, кросс
+        tr.step()
+        self.his("0xt", "STX", 0, 10_000.0, "B", 0.5, ago=MIN, lev=20)    # вторая его позиция — в том же стойле
+        self.step(tr)
+        self.assertEqual([m["instId"] for m in self.market_orders()], ["BTC-USDT-SWAP", "STX-USDT-SWAP"])
+        upl = {"BTC-USDT-SWAP": "-12000", "STX-USDT-SWAP": "-10000"}
+        for p in self.ex.pos:
+            p["upl"] = upl[p["instId"]]
+        self.step(tr)
+        self.assertEqual(len(self.market_orders()), 2, "ровно 22 000 $ — держим")
+        self.ex.pos[0]["upl"] = "-12000.5"
+        self.step(tr)
+        out = self.market_orders()[2:]
+        self.assertEqual(sorted((m["instId"], m["side"], m["tdMode"]) for m in out),
+                         [("BTC-USDT-SWAP", "sell", "cross"), ("STX-USDT-SWAP", "sell", "cross")], "закрыты обе его копии")
+        self.assertTrue(any("стоп-кран: убыток копий трейдера 0xt… 22000.50 $ больше его полной ликвидации "
+                            "(22000.00 $: половина стойла + 10 %) — зеркало сломано, выходим" in e
+                            for e in self.state()["events"]))
+        self.reset()
+        tr = self.go()
+        self.opened(tr)   # изолированная
+        self.ex.pos[0]["upl"] = "-1000000"
+        self.step(tr)
+        self.assertEqual(len(self.market_orders()), 1, "изолированная — без стоп-крана")
+
     def test_signal_of_dropped_trader_is_not_entered(self) -> None:
         """Ждущий сигнал трейдера, которого больше нет в отобранных (новые
         сутки), — не вход."""
