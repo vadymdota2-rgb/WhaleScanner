@@ -481,6 +481,8 @@ class OwnerAndMainTest(base.Base):
         друзей — в журнал; очистка сказала «перезапуск» — выход 0, пул
         друзей закрыт."""
         os.makedirs(os.path.join(self.dir, "live", "sub"))   # не файл — права не трогаем
+        for d in (self.dir, os.path.join(self.dir, "live")):
+            os.chmod(d, 0o755)   # noqa: S103 — как ставила прежняя установка (проверка, что служба закроет)
         tr = mock.Mock(st={})
         tr.step.side_effect = RuntimeError("шаг упал")
         friends = mock.Mock()
@@ -510,6 +512,8 @@ class OwnerAndMainTest(base.Base):
         friends.close.assert_called_once()
         with open(os.path.join(self.dir, lv.HL_BUDGET_FILE), encoding="utf-8") as f:
             self.assertGreater(json.load(f)["auto_at"], 0, "признак жизни службы — в общем учёте Hyperliquid")
+        for d in (self.dir, os.path.join(self.dir, "live")):
+            self.assertEqual(os.stat(d).st_mode & 0o777, 0o700, f"{d}: каталог модуля — только владельцу")
         with open(os.path.join(self.dir, core.OKX_BUDGET_FILE), encoding="utf-8") as f:
             self.assertEqual(json.load(f), {"auto_at": mock.ANY, "ep": {}}, "и в учёте OKX — без записи запроса")
         self.assertEqual(core.okx_budget_path, os.path.join(self.dir, core.OKX_BUDGET_FILE))

@@ -26,6 +26,9 @@ ENV = {**os.environ, "AUTOTRADE_PROPS": "400", "AUTOTRADE_FUZZ": "400", "AUTOTRA
 EQUIV: set[str] = {"повтор: свеча — по началу"}
 
 MUTS = [
+    ("        os.chmod(a.dir, 0o700)\n        os.chmod(live_dir, 0o700)\n", "", "каталоги модуля — только владельцу"),
+    ("        return round(eq, 2) if eq >= BT_MIN_DEPOSIT else 1000.0", "        return round(eq, 2) if eq > 0 else 1000.0",
+     "бэктест: почти пустой счёт — от 1000 $"),
     ('                    if until is not None and num(t.get("closed"), num(t.get("opened"))) >= until:', '                    if False:',
      "сохранённые для бэктеста — только по прошлому"),
     ("    except (ValueError, RecursionError):\n        # RecursionError", "    except ValueError:\n        # RecursionError",

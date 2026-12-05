@@ -1013,6 +1013,7 @@ BT_DAYS = 30                      # сколько последних дней �
 BT_MEM_MB = 1200                  # предел памяти самого бэктеста (RLIMIT_AS)
 BT_NEED_MB = 1600                 # столько должна разрешать служба (MemoryMax) — иначе не запускаем
 BT_TIMEOUT_SEC = 6 * 3600
+BT_MIN_DEPOSIT = 100.0            # капитал счёта меньше — бэктест считается от 1000 $ (Backtests.deposit)
 
 
 def next_run(now: float) -> int:
@@ -1118,13 +1119,14 @@ class Backtests:
 
     def deposit(self) -> float:
         """Капитал для бэктеста — как у счёта сейчас (из состояния торговли);
-        неизвестен — 1000 $."""
+        неизвестен или меньше BT_MIN_DEPOSIT (счёт почти пуст: итог в центах
+        ничего не говорит, а критерий просадки — 15 % от него) — 1000 $."""
         try:
             with open(os.path.join(self.dir, "live", "state.json"), encoding="utf-8") as f:
                 eq = num(json.load(f).get("equity"))
         except (OSError, ValueError, AttributeError):
             eq = 0.0
-        return round(eq, 2) if eq > 0 else 1000.0
+        return round(eq, 2) if eq >= BT_MIN_DEPOSIT else 1000.0
 
     def _progress(self) -> None:
         """Ход пересчёта (progress.json бэктеста) — во вкладку строкой."""
@@ -3286,6 +3288,9 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     os.umask(0o077)  # состояние и журнал — только владельцу службы (позиции, капитал)
     live_dir = os.path.join(a.dir, "live")
+    with contextlib.suppress(OSError):  # каталоги модуля — только владельцу (ставились 755 прежней установкой)
+        os.chmod(a.dir, 0o700)
+        os.chmod(live_dir, 0o700)
     with contextlib.suppress(OSError):  # созданные до umask — тоже только владельцу
         for e in os.scandir(live_dir):
             if e.is_file(follow_symlinks=False):

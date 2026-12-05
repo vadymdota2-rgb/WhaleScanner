@@ -3639,6 +3639,11 @@ class BacktestServiceTest(unittest.TestCase):
 
     def test_deposit_unknown_is_1000(self) -> None:
         self.assertEqual(lv.Backtests(self.dir, "/db").deposit(), 1000.0)
+        os.makedirs(os.path.join(self.dir, "live"), exist_ok=True)
+        for eq, want in ((0.84, 1000.0), (99.99, 1000.0), (100.0, 100.0), (121.614, 121.61)):
+            with open(os.path.join(self.dir, "live", "state.json"), "w", encoding="utf-8") as f:
+                json.dump({"equity": eq}, f)
+            self.assertEqual(lv.Backtests(self.dir, "/db").deposit(), want, "почти пустой счёт — бэктест от 1000 $")
 
     def test_next_run_nightly_utc(self) -> None:
         day = 1_800_000_000 // 86400 * 86400

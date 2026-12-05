@@ -57,7 +57,7 @@ if ! grep -qE '^AUTOTRADE_VAULT_KEY=[0-9a-f]{64}' "$ENV"; then
     chmod 600 "$ENV"
     echo "ключ хранилища для счетов друзей создан в $ENV (не менять: иначе ключи друзей придётся вписать заново)"
 fi
-install -d -o "$USER_NAME" -g "$USER_NAME" -m 755 "$DATA" "$DATA/live"
+install -d -o "$USER_NAME" -g "$USER_NAME" -m 700 "$DATA" "$DATA/live"
 systemctl daemon-reload
 systemctl enable whale-autotrade >/dev/null
 systemctl restart whale-autotrade
