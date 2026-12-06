@@ -1486,20 +1486,37 @@ class MakerExitTest(base.Base):
         self.assertEqual(x["state"], "canceled")
         self.assertIsNone(self.open())
 
+    def test_maker_exit_waits_until_resize_order_is_off(self) -> None:
+        # Лимит долива снять не вышло — выход лимитом не ставим (иначе долив исполнился бы под выходом).
+        tr = self.go()
+        self.ex.rest = True
+        self.opened(tr)
+        self.his("0xt", "BTC", 0.5, 0.5, "B", 100_000.0)
+        self.step(tr)
+        self.ex.pos[0]["upl"] = "500"
+        self.his("0xt", "BTC", 1.0, 1.0, "A", 100_000.0)
+        with mock.patch.object(lv.Trader, "_resize_pending", return_value=False):
+            self.step(tr)
+        self.assertEqual(self.exits(), [], "лимит долива не снят — выход после")
+
     def test_pending_resize_cancelled_before_maker_exit(self) -> None:
+        # Лимит долива висит 5 с (меньше 20 с), а трейдер уже вышел: лимит долива
+        # снимается сразу (принудительно), и только потом — выход лимитом.
+        # Трейдер с копией — на каждом шаге (а не раз в 30 с): его выход виден за 5 с.
+        poll = mock.patch.object(lv, "COPY_POLL_SEC", 0)
+        poll.start()
+        self.addCleanup(poll.stop)
         tr = self.go()
         self.ex.rest = True
         self.opened(tr)
         self.his("0xt", "BTC", 0.5, 0.5, "B", 100_000.0)   # долил — лимит долива висит
         self.step(tr)
         [add] = [o for o in self.ex.orders if str(o.get("clOrdId", "")).startswith("wtad")]
+        self.assertEqual(add["state"], "live")
         self.ex.pos[0]["upl"] = "500"
         self.his("0xt", "BTC", 1.0, 1.0, "A", 100_000.0)   # и закрыл всё
-        with mock.patch.object(lv.Trader, "_resize_pending", return_value=False):
-            self.step(tr)
-        self.assertEqual(self.exits(), [], "лимит долива не снят — выход после")
         self.step(tr, 5_000)
-        self.assertEqual(add["state"], "canceled")
+        self.assertEqual(add["state"], "canceled", "5 с — а снят: выход ждать не должен")
         self.assertEqual([o["ordType"] for o in self.exits()], ["post_only"])
 
 
