@@ -330,7 +330,7 @@ MUTS = [
     ('        if self.snap:\n            self.profiles_step()', '        if False:\n            self.profiles_step()', "профиль трейдера — раз в сутки"),
     ('        if now - self._prof_at < PROFILE_GAP_SEC * 1000:\n            return', '        if False:\n            return', "профиль — один трейдер в минуту"),
     ('                and self._prof_fail.get((w, day), 0) < PROFILE_TRIES]', '                ]', "профиль: не ответил — не больше 3 раз за сутки"),
-    ('num(self._profiles.get(w, {}).get("at")) < day', 'num(self._profiles.get(w, {}).get("at")) < now + 1', "профиль — раз в сутки, не на каждом шаге"),
+    ('num(profiles.get(w, {}).get("at")) < day', 'num(profiles.get(w, {}).get("at")) < now + 1', "профиль — раз в сутки, не на каждом шаге"),
     ('    return 2 if kind in HL_LIGHT else HL_FILLS_WEIGHT if kind == "userFills" else 20', '    return 2 if kind in HL_LIGHT else 20', "вес сделок кошелька — по наибольшему"),
     ('"roi": round(100 * r[2] / r[10], 1) if r[10] > 0 else 0.0', '"roi": round(100 * r[2] / max(r[10], 1e-9), 1)', "карточка: ROI без капитала — 0"),
     ('    return sorted(out, key=lambda r: -abs(r[3]))[:PROFILE_ROWS]', '    return out[:PROFILE_ROWS]', "спот — крупные первыми"),
