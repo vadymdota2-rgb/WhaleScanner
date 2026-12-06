@@ -79,10 +79,15 @@ def make_db(path: str, rows: list[tuple]) -> None:
     con.close()
 
 
-def cls(tid: int, wallet: str, coin: str, side: int, ts: int, pnl: float, acct: float = 200.0) -> tuple:
-    """Его закрытие для отбора; капитал acct $ — база ROI (10 плюсов по 5 $ при 200 $ — 25 %)."""
-    return (tid, wallet, coin, 3 if side > 0 else 4, ts, int(5000 * 1e9), "0.05", int(pnl * 1e9), "", "", "", 0, None, 0,
-            int(acct * 1e9))
+def cls(tid: int, wallet: str, coin: str, side: int, ts: int, pnl: float, acct: float = 200.0) -> list[tuple]:
+    """Его заход для отбора: позиция 0,05 открыта минутой раньше (номер 50 000 + tid)
+    и закрыта целиком с итогом pnl; капитал acct $ — база ROI (10 плюсов по
+    5 $ при 200 $ — 25 %)."""
+    long = side > 0
+    return [(50_000 + tid, wallet, coin, 1 if long else 2, ts - MIN, int(5000 * 1e9), "0.05", 0, "", "B" if long else "A", "",
+             0, 0, 0, int(acct * 1e9)),
+            (tid, wallet, coin, 3 if long else 4, ts, int(5000 * 1e9), "0.05", int(pnl * 1e9), "", "A" if long else "B", "", 0,
+             50_000_000 if long else -50_000_000, 0, int(acct * 1e9))]
 
 
 class ReplayBase(unittest.TestCase):
@@ -128,8 +133,8 @@ class ReplayBase(unittest.TestCase):
 
     def picked(self, wallet: str = "0xt") -> list[tuple]:
         """10 закрытий в плюс — по одному в 2 дня до суток сигнала (давно, в разные дни — не «залётный»)."""
-        return [cls(700 + i + 100 * (ord(wallet[-1]) - ord("t")), wallet, "ETH", 1, self.day - (i + 1) * 2 * DAY, 5.0)
-                for i in range(10)]
+        return [f for i in range(10)
+                for f in cls(700 + i + 100 * (ord(wallet[-1]) - ord("t")), wallet, "ETH", 1, self.day - (i + 1) * 2 * DAY, 5.0)]
 
     def copy(self, coin: str = "BTC", px: float = 100_000.0, out: float | None = None) -> list[tuple]:
         """Отобранный трейдер открыл 0,5 в T по px и закрыл через час по out."""
@@ -249,7 +254,7 @@ class CopyAllTest(ReplayBase):
         ушли из 30 дней), а наша копия его открыта — ведём её и его новые
         позиции берём в его стойло; копий не осталось — новых не берём."""
         d = 86_400_000
-        early = [cls(900 + i, "0xt", "ETH", 1, self.day - int(x * d), 5.0) for i, x in enumerate((29.9, 29.5, 29.0, 28.6, 28.1))]
+        early = [f for i, x in enumerate((29.9, 29.5, 29.0, 28.6, 28.1)) for f in cls(900 + i, "0xt", "ETH", 1, self.day - int(x * d), 5.0)]
         rows = [*early, self.his("0xt", "BTC", T, 0, 0.5, "B", 100_000.0),
                 self.his("0xt", "SOL", T + 2 * d + 60 * MIN, 0, 100.0, "B", 150.0),          # выпал, копия BTC открыта — берём
                 self.his("0xt", "BTC", T + 2 * d + 70 * MIN, 0.5, 0.5, "A", 101_000.0),     # вышел из BTC
@@ -469,8 +474,8 @@ class CopyAllTest(ReplayBase):
         self.assertEqual(days[0][0], (NOW - 30 * DAY) // DAY * DAY, "отбор — с первых суток периода")
         self.assertIn([self.day, 1], days, "в сутки сигнала — 0xt (по его закрытиям до этих суток)")
         self.assertEqual([x["wallet"] for x in r["summary"]["leaders"]["last"]], ["0xt"])
-        old = [cls(700 + i, "0xt", "ETH", 1, self.day - (31 + i) * DAY, 5.0) for i in range(10)]
-        after = [cls(800 + i, "0xt", "ETH", 1, NOW - (i + 1) * MIN, 5.0) for i in range(10)]
+        old = [f for i in range(10) for f in cls(700 + i, "0xt", "ETH", 1, self.day - (31 + i) * DAY, 5.0)]
+        after = [f for i in range(10) for f in cls(800 + i, "0xt", "ETH", 1, NOW - (i + 1) * MIN, 5.0)]
         self.assertTrue(all(x[4] > T for x in after))
         for rows in (old, after):
             r = self.go([*rows, self.his("0xt", "BTC", T, 0, 0.5, "B", 100_000.0)])

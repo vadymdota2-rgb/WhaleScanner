@@ -87,9 +87,10 @@ def okx_candidate(coin: str) -> tuple[str, float]:
 # будущего; список — раз в сутки.
 # Против «залётных» (правило владельца 29.11.2026: «недавно торганул 6 раз в
 # плюс, а потом его ликвидировало»): торгует давно — первая сделка не позже
-# TRADER_MIN_AGE_DAYS до суток отбора; не одним заходом — сделки закрывал
-# минимум в TRADER_MIN_DAYS разных сутках (UTC) — шесть плюсов за один вечер
-# не стиль, а удача; ни одной ликвидации за окно; прибыль закрытий — не
+# TRADER_MIN_AGE_DAYS до суток отбора; не одним заходом — полностью закрыл
+# от TRADER_MIN_POSITIONS позиций (заходы, а не строки: одна позиция, закрытая
+# пятью частями, — один заход; правило владельца 06.12.2026), и не в одни
+# сутки — в TRADER_MIN_DAYS разных (UTC): шесть плюсов за вечер — не стиль, а удача; ни одной ликвидации за окно; прибыль закрытий — не
 # меньше TRADER_MIN_PF × убытков (9 мелких плюсов не прячут один огромный минус).
 LEADER_DAYS = 30
 TRADER_MIN_TRADES = 5
@@ -98,6 +99,7 @@ TRADER_WINRATE = 98   # правило владельца 03.12.2026 (было 9
 TRADER_MAX_HOLD_MS = 10 * 24 * 3_600_000   # правило владельца 05.12.2026 (было 7 дней)
 TRADER_MIN_AGE_DAYS = 14
 TRADER_MIN_DAYS = 2
+TRADER_MIN_POSITIONS = 3   # правило владельца 06.12.2026: заходы, а не строки закрытий
 TRADER_MIN_PF = 2.0
 # Не спасает позиции пополнениями (правило владельца 30.11.2026): его капитал
 # на Hyperliquid вырос на TRADER_DEPOSIT_PCT % и больше от капитала при
@@ -151,10 +153,12 @@ def trader_results(rows: Iterable[Any], until: int, since: int | None = None) ->
     """Сделки кошельков (кошелёк, бумага, время, код, flat, closed_pnl,
     start_pos, размер, сторона[, цена, его капитал нано]) по кошельку, бумаге
     и времени → {кошелёк: [сделок, плюсовых, итог $, самая долгая позиция мс,
-    первая сделка мс, дней с закрытиями, ликвидаций, сумма плюсов $, сумма
+    первая сделка мс, разных суток (UTC) с полными закрытиями позиций, ликвидаций, сумма плюсов $, сумма
     минусов $, позиций с пополнением в убытке, наибольшее число доливов в
     убыток в одной позиции, его капитал $ на самой ранней сделке окна (0 —
-    неизвестен), время этой сделки мс]}. Пополнение в убытке — сделка по открытой
+    неизвестен), время этой сделки мс, полностью закрытых позиций]}. Полное
+    закрытие — сделка, после которой позиция 0 или развёрнута: один заход,
+    сколькими бы частями он ни закрывался. Пополнение в убытке — сделка по открытой
     позиции, когда она в убытке (по цене этой сделки от его средней), а его
     капитал больше капитала при её открытии на TRADER_DEPOSIT_PCT % и больше
     (позиция считается один раз). Долив в убыток — увеличение позиции по
@@ -181,7 +185,7 @@ def trader_results(rows: Iterable[Any], until: int, since: int | None = None) ->
             r[3] = max(r[3], till - opened)
 
     for wallet, coin, ts, code, flat, nanos, start, sz, side, *more in rows:
-        r = out.setdefault(str(wallet), [0, 0, 0.0, 0, int(ts), 0, 0, 0.0, 0.0, 0, 0, 0.0, 0])
+        r = out.setdefault(str(wallet), [0, 0, 0.0, 0, int(ts), 0, 0, 0.0, 0.0, 0, 0, 0.0, 0, 0])
         r[4] = min(r[4], int(ts))
         px, acct = (_num(more[0]), _num(more[1]) / NANOS) if len(more) >= 2 else (0.0, 0.0)
         if acct > 0 and (r[11] <= 0 or int(ts) < r[12]):
@@ -197,7 +201,6 @@ def trader_results(rows: Iterable[Any], until: int, since: int | None = None) ->
             r[1] += pnl > 0
             r[2] += pnl / NANOS
             r[7 if pnl > 0 else 8] += abs(pnl) / NANOS
-            days.setdefault(str(wallet), set()).add(int(ts) // DAY_MS)
         if int(code or 0) >= LIQ_LONG and pnl < 0:
             r[6] += 1   # ликвидация (6, 7) или иная (8); ADL в плюс — нет
         was = int(start) if start is not None else pos if pos is not None else 0 if code in (OPEN_LONG, OPEN_SHORT) else None
@@ -224,6 +227,8 @@ def trader_results(rows: Iterable[Any], until: int, since: int | None = None) ->
             opened = since   # позиция была до окна — держится как минимум с его начала
         fresh = False
         if was != 0 and (after == 0 or (after > 0) != (was > 0)):
+            r[13] += 1   # позиция закрыта полностью (или развёрнута) — один заход
+            days.setdefault(str(wallet), set()).add(int(ts) // DAY_MS)
             if opened is not None:
                 r[3] = max(r[3], int(ts) - opened)        # закрыта или развёрнута
             opened = int(ts) if after != 0 else None
@@ -243,8 +248,8 @@ def trader_rules(start: int) -> list[tuple[str, bool, Callable[[list[float]], bo
     Сделок от TRADER_MIN_TRADES до TRADER_MAX_TRADES, винрейт от
     TRADER_WINRATE (точно, без округления), позиции не дольше
     TRADER_MAX_HOLD_MS; не «залётный»: первая сделка не позже
-    TRADER_MIN_AGE_DAYS до start, сделки закрывал минимум в TRADER_MIN_DAYS
-    разных сутках (UTC), ни одной ликвидации, плюсов не меньше TRADER_MIN_PF ×
+    TRADER_MIN_AGE_DAYS до start, полностью закрыл от TRADER_MIN_POSITIONS
+    позиций, и не в одни сутки — в TRADER_MIN_DAYS разных (UTC), ни одной ликвидации, плюсов не меньше TRADER_MIN_PF ×
     минусов, пополнял
     счёт, пока позиция в убытке, не больше TRADER_MAX_DEPOSITS раз, доливал
     в убыток не больше TRADER_MAX_LOSS_ADDS раз в одной позиции; ROI за окно
@@ -253,7 +258,8 @@ def trader_rules(start: int) -> list[tuple[str, bool, Callable[[list[float]], bo
             (f"винрейт от {TRADER_WINRATE} %", False, lambda r: 100 * r[1] >= TRADER_WINRATE * r[0]),
             (f"позиции не дольше {TRADER_MAX_HOLD_MS // DAY_MS} дней", False, lambda r: r[3] <= TRADER_MAX_HOLD_MS),
             (f"торгует от {TRADER_MIN_AGE_DAYS} дней", True, lambda r: r[4] <= start - TRADER_MIN_AGE_DAYS * DAY_MS),
-            (f"сделки закрывал минимум в {TRADER_MIN_DAYS} разных днях", True, lambda r: r[5] >= TRADER_MIN_DAYS),
+            (f"полностью закрыл от {TRADER_MIN_POSITIONS} позиций", True, lambda r: r[13] >= TRADER_MIN_POSITIONS),
+            (f"закрывал позиции минимум в {TRADER_MIN_DAYS} разных днях", True, lambda r: r[5] >= TRADER_MIN_DAYS),
             ("без ликвидаций", True, lambda r: r[6] == 0),
             (f"плюсов не меньше {TRADER_MIN_PF:g} × минусов", True, lambda r: r[7] >= TRADER_MIN_PF * r[8]),
             (f"пополнял счёт в убытке не больше {TRADER_MAX_DEPOSITS} раз", True, lambda r: r[9] <= TRADER_MAX_DEPOSITS),

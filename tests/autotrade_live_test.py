@@ -207,10 +207,18 @@ ACCT = 200.0   # капитал трейдера в сделках отбора,
 
 
 def close_fill(path: str, tid: int, wallet: str, coin: str, code: int, ts: int, pnl_usd: float, acct: float = ACCT) -> None:
-    """Закрытие кошелька (3/4 — закрытие лонга/шорта) с итогом pnl_usd — для отбора трейдеров."""
+    """Закрытие кошелька (3/4 — закрытие лонга/шорта) с итогом pnl_usd — для отбора трейдеров:
+    позиция 0,05 открыта минутой раньше и закрыта целиком — один заход."""
+    long = code in (3, 6)
     con = sqlite3.connect(path)
-    con.execute("INSERT INTO hl_fills(tid, wallet, coin, dir_code, ts, notional_nanos, sz, closed_pnl_nanos, account_value_nanos) "
-                "VALUES (?,?,?,?,?,?,?,?,?)", (tid, wallet, coin, code, ts, 5000 * 10**9, "0.05", int(pnl_usd * 1e9), int(acct * 1e9)))
+    # Открытие за минуту до закрытия (свой номер — 10⁶ + tid): заход целиком.
+    con.execute("INSERT INTO hl_fills(tid, wallet, coin, dir_code, ts, notional_nanos, sz, start_pos_nanos, side) "
+                "VALUES (?,?,?,?,?,?,?,?,?)", (10**6 + tid, wallet, coin, 1 if long else 2, ts - MIN, 5000 * 10**9, "0.05", 0,
+                                               "B" if long else "A"))
+    con.execute("INSERT INTO hl_fills(tid, wallet, coin, dir_code, ts, notional_nanos, sz, closed_pnl_nanos, account_value_nanos, "
+                "start_pos_nanos, side) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (tid, wallet, coin, code, ts, 5000 * 10**9, "0.05", int(pnl_usd * 1e9), int(acct * 1e9),
+                 50_000_000 if long else -50_000_000, "A" if long else "B"))
     con.commit()
     con.close()
 
@@ -324,16 +332,19 @@ class Base(unittest.TestCase):
         tr.step()
 
     def picked(self, wallet: str = "0xt", wins: int = 10, n: int = 10) -> None:
-        """Его закрытые сделки до начала суток — по одной в 2 дня (давно
-        торгует, в разные дни — не «залётный»; позиция до них неизвестна —
-        длительность не считается)."""
+        """Его сделки до начала суток — по одной в 2 дня (давно торгует, в
+        разные дни — не «залётный»): лонг 0,05 ETH открыт и через минуту
+        закрыт целиком — каждая сделка отдельный заход."""
         con = sqlite3.connect(self.db)
         for i in range(n):
-            self.tid += 1
+            ts = self.day - (i + 1) * 2 * lv.core.DAY_MS
+            self.tid += 2
+            con.execute("INSERT INTO hl_fills(tid, wallet, coin, dir_code, ts, notional_nanos, sz, start_pos_nanos, side) "
+                        "VALUES (?,?,?,?,?,?,?,?,?)", (self.tid - 1, wallet, "ETH", 1, ts - MIN, 5000 * 10**9, "0.05", 0, "B"))
             con.execute("INSERT INTO hl_fills(tid, wallet, coin, dir_code, ts, notional_nanos, sz, closed_pnl_nanos, "
-                        "account_value_nanos) VALUES (?,?,?,?,?,?,?,?,?)",
-                        (self.tid, wallet, "ETH", 3, self.day - (i + 1) * 2 * lv.core.DAY_MS, 5000 * 10**9,
-                         "0.05", int((5.0 if i < wins else -1.0) * 1e9), int(ACCT * 1e9)))
+                        "account_value_nanos, start_pos_nanos, side) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        (self.tid, wallet, "ETH", 3, ts, 5000 * 10**9,
+                         "0.05", int((5.0 if i < wins else -1.0) * 1e9), int(ACCT * 1e9), 50_000_000, "A"))
         con.commit()
         con.close()
 
@@ -1499,7 +1510,7 @@ class DefaultsTest(Base):
                  if isinstance(x, ast.Name) and (x.id.startswith(("LEADER_", "TRADER_", "COPY_")))}
         self.assertEqual(rules, {"LEADER_DAYS": "30", "TRADER_MIN_TRADES": "5", "TRADER_MAX_TRADES": "200",
                                  "TRADER_WINRATE": "98", "TRADER_MAX_HOLD_MS": "10 * 24 * 3600000", "TRADER_MIN_AGE_DAYS": "14",
-                                 "TRADER_MIN_DAYS": "2", "TRADER_MIN_PF": "2.0",
+                                 "TRADER_MIN_DAYS": "2", "TRADER_MIN_POSITIONS": "3", "TRADER_MIN_PF": "2.0",
                                  "TRADER_DEPOSIT_PCT": "25", "TRADER_MAX_DEPOSITS": "2", "TRADER_MAX_LOSS_ADDS": "3",
                                  "TRADER_MIN_ROI": "10", "COPY_CLOSE_PCT": "90", "COPY_MAX_LEV": "10",
                                  "COPY_CROSS_SHARE": "0.5"})
@@ -1570,11 +1581,17 @@ class CopyTest(Base):
                           "0xh": [1, 0, -9.0, 45 * h], "0xi": [1, 1, 1.0, 2 * h - (30 * h - 30 * 24 * h)],
                           "0xj": [1, 1, 2.0, 0], "0xk": [0, 0, 0.0, 26 * h]},
                          "долгая — шорт 25 ч до разворота; лонг после разворота держится 5 ч; 0xc открыт 30 ч")
-        # [первая сделка, дней с закрытиями, ликвидаций, сумма плюсов, сумма минусов]
-        # [..., капитал на самой ранней сделке (в этих строках его нет — 0), её время]
-        self.assertEqual(got["0xa"][4:], [0, 2, 0, 7.0, 1.0, 0, 0, 0.0, 0], "закрытия в 2 ч, 3 ч и 25 ч — двое суток")
-        self.assertEqual(got["0xh"][4:], [h, 1, 1, 0.0, 9.0, 0, 0, 0.0, 0], "ликвидация — сделка, минус и ликвидация; первая — по всем бумагам")
-        self.assertEqual(got["0xc"][4:], [0, 0, 0, 0.0, 0.0, 0, 0, 0.0, 0])
+        # [первая сделка, суток с полными закрытиями, ликвидаций, сумма плюсов, сумма минусов]
+        # [..., капитал на самой ранней сделке (в этих строках его нет — 0), её время, полностью закрытых позиций]
+        self.assertEqual(got["0xa"][4:], [0, 2, 0, 7.0, 1.0, 0, 0, 0.0, 0, 2],
+                         "три закрытия, но заходов два: BTC закрыт целиком в 3 ч (часть в 2 ч — не заход), ETH развёрнут "
+                         "в 25 ч — двое суток")
+        self.assertEqual(got["0xh"][4:], [h, 1, 1, 0.0, 9.0, 0, 0, 0.0, 0, 1], "ликвидация — сделка, минус и ликвидация; первая — по всем бумагам")
+        self.assertEqual(got["0xc"][4:], [0, 0, 0, 0.0, 0.0, 0, 0, 0.0, 0, 0])
+        self.assertEqual({w: [r[5], r[13]] for w, r in got.items()},
+                         {"0xa": [2, 2], "0xb": [0, 0], "0xc": [0, 0], "0xd": [0, 0], "0xe": [0, 0], "0xf": [1, 1],
+                          "0xg": [1, 1], "0xh": [1, 1], "0xi": [1, 1], "0xj": [0, 0], "0xk": [0, 0]},
+                         "заход — позиция закрыта целиком или развёрнута; позиция до сделки не видна — заход не засчитан")
         since = 30 * h - 30 * 24 * h
         self.assertEqual(got["0xi"][3], 2 * h - since, "позиция до окна — держится как минимум с начала окна")
         self.assertEqual(lv.core.trader_results(rows, 30 * h, since=-h)["0xi"][3], 3 * h, "своё начало окна")
@@ -1582,20 +1599,23 @@ class CopyTest(Base):
         day = 24 * h
 
         def t(n: int, w: int, hold: int = 0, first: int = -20 * day, days: int = 10, liq: int = 0,
-              plus: float = 10.0, minus: float = 0.0, dep: int = 0, adds: int = 0, acct: float = 50.0) -> list[float]:
-            return [n, w, plus - minus, hold, first, days, liq, plus, minus, dep, adds, acct, 0]
+              plus: float = 10.0, minus: float = 0.0, dep: int = 0, adds: int = 0, acct: float = 50.0,
+              pos: int = 10) -> list[float]:
+            return [n, w, plus - minus, hold, first, days, liq, plus, minus, dep, adds, acct, 0, pos]
         pick = lv.core.pick_traders({
             "ok": t(10, 10, hold=10 * day), "max": t(200, 200), "few": t(4, 4), "five": t(5, 5), "bot": t(201, 201),
             "r99": t(100, 99, minus=1.0), "r985": t(200, 197, minus=1.0), "long": t(10, 10, hold=10 * day + 1),
             "new": t(10, 10, first=-13 * day), "age14": t(10, 10, first=-14 * day),
             "burst": t(10, 10, days=1), "days2": t(10, 10, days=2), "liq": t(10, 10, liq=1),
+            "pos2": t(10, 10, pos=2), "pos3": t(10, 10, pos=3),
             "pf": t(100, 99, plus=9.0, minus=5.0), "pf2": t(100, 99, plus=10.0, minus=5.0), "none": t(0, 0, plus=0.0),
             "dep2": t(10, 10, dep=2), "dep3": t(10, 10, dep=3), "adds3": t(10, 10, adds=3), "adds4": t(10, 10, adds=4),
             "r975": t(200, 195, minus=1.0), "roi10": t(10, 10, acct=100.0), "roi9": t(10, 10, acct=101.0),
             "noacct": t(10, 10, acct=0.0)}, 0)
-        self.assertEqual(sorted(pick), ["adds3", "age14", "days2", "dep2", "five", "max", "ok", "pf2", "r985", "r99", "roi10"],
+        self.assertEqual(sorted(pick), ["adds3", "age14", "days2", "dep2", "five", "max", "ok", "pf2", "pos3", "r985", "r99",
+                                        "roi10"],
                          "5–200 закрытий, винрейт от 98 % точно (98,5 % — да, 97,5 % — нет), позиции закрыты за сутки; не «залётный»: "
-                         "торгует от 14 дней, сделки закрывал минимум в 2 разных днях, ни одной ликвидации, плюсов вдвое больше минусов, "
+                         "торгует от 14 дней, полностью закрыл от 3 позиций (2 — нет), закрывал их минимум в 2 разных днях, ни одной ликвидации, плюсов вдвое больше минусов, "
                          "пополнял счёт в убытке не больше 2 раз, доливал в убыток не больше 3 раз в позиции; ROI от 10 % "
                          "(10 $ при капитале 100 $ — да, 101 $ — нет; капитала нет — нет)")
         funnel = lv.core.trader_funnel({
@@ -1603,20 +1623,23 @@ class CopyTest(Base):
             "r99": t(100, 99, minus=1.0), "r985": t(200, 197, minus=1.0), "long": t(10, 10, hold=10 * day + 1),
             "new": t(10, 10, first=-13 * day), "age14": t(10, 10, first=-14 * day),
             "burst": t(10, 10, days=1), "days2": t(10, 10, days=2), "liq": t(10, 10, liq=1),
+            "pos2": t(10, 10, pos=2), "pos3": t(10, 10, pos=3),
             "pf": t(100, 99, plus=9.0, minus=5.0), "pf2": t(100, 99, plus=10.0, minus=5.0), "none": t(0, 0, plus=0.0),
             "pfliq": t(100, 99, plus=9.0, minus=5.0, liq=1),
             "r975": t(200, 195, minus=1.0), "roi10": t(10, 10, acct=100.0), "roi9": t(10, 10, acct=101.0),
             "noacct": t(10, 10, acct=0.0)}, 0)
-        self.assertEqual(funnel["steps"], [["все кошельки с закрытиями", 21], ["5–200 закрытий", 18], ["винрейт от 98 %", 17],
-                                           ["позиции не дольше 10 дней", 16], ["торгует от 14 дней", 15],
-                                           ["сделки закрывал минимум в 2 разных днях", 14], ["без ликвидаций", 12],
-                                           ["плюсов не меньше 2 × минусов", 11], ["пополнял счёт в убытке не больше 2 раз", 11],
-                                           ["доливов в убыток не больше 3 в позиции", 11], ["ROI за 30 дней от 10 %", 9]],
+        self.assertEqual(funnel["steps"], [["все кошельки с закрытиями", 23], ["5–200 закрытий", 20], ["винрейт от 98 %", 19],
+                                           ["позиции не дольше 10 дней", 18], ["торгует от 14 дней", 17],
+                                           ["полностью закрыл от 3 позиций", 16], ["закрывал позиции минимум в 2 разных днях", 15],
+                                           ["без ликвидаций", 13], ["плюсов не меньше 2 × минусов", 12],
+                                           ["пополнял счёт в убытке не больше 2 раз", 12],
+                                           ["доливов в убыток не больше 3 в позиции", 12], ["ROI за 30 дней от 10 %", 10]],
                          "по шагам — сколько прошло правило и все прежние; последний — отобранные")
-        self.assertEqual(funnel["without"], [["торгует от 14 дней", 10], ["сделки закрывал минимум в 2 разных днях", 10],
-                                             ["без ликвидаций", 10], ["плюсов не меньше 2 × минусов", 9],
-                                             ["пополнял счёт в убытке не больше 2 раз", 9],
-                                             ["доливов в убыток не больше 3 в позиции", 9]],
+        self.assertEqual(funnel["without"], [["торгует от 14 дней", 11], ["полностью закрыл от 3 позиций", 11],
+                                             ["закрывал позиции минимум в 2 разных днях", 11],
+                                             ["без ликвидаций", 11], ["плюсов не меньше 2 × минусов", 10],
+                                             ["пополнял счёт в убытке не больше 2 раз", 10],
+                                             ["доливов в убыток не больше 3 в позиции", 10]],
                          "без одного правила «залётных» — сколько было бы (pfliq не прошёл бы и так: два правила)")
         with mock.patch.object(lv.core, "TRADER_WINRATE", 80):   # другой порог — так же точно
             self.assertEqual(sorted(lv.core.pick_traders({"a": t(10, 8, minus=1.0), "b": t(200, 159, minus=1.0)}, 0)), ["a"],
@@ -1664,7 +1687,7 @@ class CopyTest(Base):
         roi = [("0xr", "AAA", h, 3, 0, 5 * n, None, "1", "A", "100", 300 * n),
                ("0xr", "BBB", 5 * h, 3, 0, 5 * n, None, "1", "A", "100", 100 * n),
                ("0xr", "CCC", 7 * h, 3, 0, 0, None, "1", "A", "100", 0)]
-        self.assertEqual(lv.core.trader_results(roi, 30 * h)["0xr"][11:], [300.0, h], "капитал первой сделки окна")
+        self.assertEqual(lv.core.trader_results(roi, 30 * h)["0xr"][11:13], [300.0, h], "капитал первой сделки окна")
         self.assertEqual(lv.core.trader_results([r[:9] for r in rows], 30 * h)["0xm"][9], 0, "без цены и капитала — не видно")
 
     def test_copy_size_math(self) -> None:
@@ -2560,11 +2583,12 @@ class CopyTest(Base):
         tr.step()
         self.assertEqual(self.state()["leaders"]["count"], 0)
         funnel = self.state()["leaders"]["funnel"]
-        self.assertEqual(funnel["steps"][-7:-4], [["торгует от 14 дней", 1], ["сделки закрывал минимум в 2 разных днях", 0], ["без ликвидаций", 0]],
-                         "видно, какое правило отсеяло")
-        self.assertEqual(funnel["without"][1], ["сделки закрывал минимум в 2 разных днях", 1])
+        self.assertEqual(funnel["steps"][-8:-4], [["торгует от 14 дней", 1], ["полностью закрыл от 3 позиций", 1],
+                                                  ["закрывал позиции минимум в 2 разных днях", 0], ["без ликвидаций", 0]],
+                         "видно, какое правило отсеяло: 8 заходов, но в одних сутках")
+        self.assertEqual(funnel["without"][2], ["закрывал позиции минимум в 2 разных днях", 1])
         self.assertTrue(any("отбор по шагам: все кошельки с закрытиями 1 → 5–200 закрытий 1 →" in e and
-                            "без «сделки закрывал минимум в 2 разных днях» — 1" in e for e in self.state()["events"]))
+                            "без «закрывал позиции минимум в 2 разных днях» — 1" in e for e in self.state()["events"]))
         self.now += day   # новые сутки — новый список: вчерашние закрытия — второй день
         tr.step()
         self.assertEqual(self.state()["leaders"]["count"], 1)
