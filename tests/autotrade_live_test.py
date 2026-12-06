@@ -3293,8 +3293,7 @@ class KeptTest(Base):
         self.stamp("kept_added.json", {self.W: 50})
         got = lv.kept_rows(self.dir)
         self.assertEqual(list(got), [self.W], "сохранил владелец")
-        self.assertEqual(got[self.W], {"wallet": self.W, "trades": 8, "wins": 8, "pnl": 24.0, "accounts": 2, "since": 100,
-                                       "manual": True})
+        self.assertEqual(got[self.W], {"wallet": self.W, "trades": 8, "wins": 8, "pnl": 24.0, "accounts": 2, "since": 100})
         self.stamp("kept_removed.json", {self.W: 102})
         self.assertEqual(lv.kept_rows(self.dir), {}, "удалён владельцем")
         self.stamp("kept_added.json", {self.W: 400})
@@ -3335,8 +3334,7 @@ class KeptTest(Base):
         with open(os.path.join(self.dir, lv.KEPT_HISTORY, "notes.txt"), "w", encoding="utf-8") as f:
             f.write("".join(json.dumps({"wallet": self.V, "pnl": 1, "opened": i}) + "\n" for i in range(5)))   # не .jsonl — не сделки
         got = lv.kept_rows(self.dir)
-        self.assertEqual(got[self.W], {"wallet": self.W, "trades": 4, "wins": 4, "pnl": 8.0, "accounts": 1, "since": 100,
-                                       "manual": True})
+        self.assertEqual(got[self.W], {"wallet": self.W, "trades": 4, "wins": 4, "pnl": 8.0, "accounts": 1, "since": 100})
         self.assertEqual(got[self.V]["trades"], 0)
         self.assertNotEqual(kept._signature(), before, "история — в подписи: пересчёт")
 

@@ -925,7 +925,7 @@ def kept_rows(data_dir: str) -> dict[str, dict[str, Any]]:
     """Сохранённые трейдеры — добавленные владельцем из отобранных
     (kept_added.json: {кошелёк: когда мс}, пишет API) после последнего
     удаления или бана (kept_removed.json, kept_banned.json — тоже API):
-    {кошелёк: {trades, wins, pnl $, accounts, since мс, manual}}. Статистика —
+    {кошелёк: {trades, wins, pnl $, accounts, since мс}}. Статистика —
     наши сделки с ним на всех счетах (свой — live/trades.jsonl, друзей —
     accounts/<id>/live/trades.jsonl, удалённых друзей — kept_history/*.jsonl),
     открытые после удаления."""
@@ -957,7 +957,7 @@ def kept_rows(data_dir: str) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     for w, t in keep.items():
         row = total.get(w) or {"wallet": w, "trades": 0, "wins": 0, "pnl": 0.0, "accounts": 0, "since": t}
-        out[w] = {**row, "pnl": round(row["pnl"], 2), "since": int(row["since"]), "manual": True}
+        out[w] = {**row, "pnl": round(row["pnl"], 2), "since": int(row["since"])}
     return out
 
 

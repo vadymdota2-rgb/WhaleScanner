@@ -1716,8 +1716,7 @@ class SavedTradersTest(base.Base):
             json.dump({"0xb": 200, "0xc": 200}, f)
         rows = lv.kept_rows(self.dir)
         self.assertEqual(sorted(rows), ["0xa", "0xb"], "удалён после добавления — нет; добавлен снова — да; мусор — нет")
-        self.assertEqual(rows["0xa"], {"wallet": "0xa", "trades": 0, "wins": 0, "pnl": 0.0, "accounts": 0, "since": 100,
-                                       "manual": True})
+        self.assertEqual(rows["0xa"], {"wallet": "0xa", "trades": 0, "wins": 0, "pnl": 0.0, "accounts": 0, "since": 100})
         self.assertEqual(lv.stamps(os.path.join(self.dir, "нет.json")), {})
 
     def test_profiles_for_saved_first_and_again_when_rules_change(self) -> None:
