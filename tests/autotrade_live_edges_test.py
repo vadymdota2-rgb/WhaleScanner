@@ -1274,6 +1274,218 @@ class FuzzFindingsTest(base.Base):
         self.assertEqual(add["sz"], "24.57", "ордер — кратный шагу: 36,84 − 12,27")
 
 
+class MakerExitTest(base.Base):
+    """Выход вслед за трейдером (правило владельца 06.12.2026): копия в плюсе —
+    сначала лимитом мейкера по своей стороне стакана (только на закрытие), не
+    дольше MAKER_WAIT_MS, неисполненное — по рынку; в минусе (его стоп,
+    ликвидация) и по стоп-крану — сразу по рынку. Вход не менялся."""
+
+    BTC = "BTC-USDT-SWAP"
+
+    def exits(self) -> list[dict]:
+        return [o for o in self.ex.orders if str(o.get("clOrdId", "")).startswith(("wtex", "wtxm"))]
+
+    def closes(self, tr: lv.Trader, upl: str, ask: float = 100_100.0, bid: float = 99_900.0) -> None:
+        """Открыта копия 50 контрактов BTC; итог позиции OKX — upl; трейдер закрыл всё."""
+        self.opened(tr)
+        self.assertEqual(self.open()["size"], 50.0)
+        self.ex.pos[0]["upl"] = upl
+        self.ex.ask[self.BTC], self.ex.bid[self.BTC] = ask, bid
+        self.his("0xt", "BTC", 0.5, 0.5, "A", 100_000.0)
+
+    def test_in_profit_exit_by_maker_limit(self) -> None:
+        tr = self.go()
+        self.closes(tr, "500")
+        self.step(tr)
+        [x] = self.exits()
+        self.assertEqual((x["ordType"], x["side"], x["px"], x["sz"], x.get("reduceOnly"), x["clOrdId"][:4]),
+                         ("post_only", "sell", "100100", "50", True, "wtxm"), "продажа — по лучшей цене продавца, только на закрытие")
+        self.assertIsNone(self.open(), "исполнился — вышли без рыночного ордера")
+        self.assertEqual(self.trades()[-1]["why"], "трейдер вышел")
+        self.assertTrue(any("лимитом мейкера (копия в плюсе)" in e for e in self.state()["events"]))
+
+    def test_short_in_profit_buys_at_best_bid(self) -> None:
+        tr = self.go()
+        self.opened(tr, side="A")
+        self.ex.pos[0]["upl"] = "300"
+        self.ex.ask[self.BTC], self.ex.bid[self.BTC] = 100_100.0, 99_900.0
+        self.his("0xt", "BTC", -0.5, 0.5, "B", 100_000.0)
+        self.step(tr)
+        [x] = self.exits()
+        self.assertEqual((x["ordType"], x["side"], x["px"]), ("post_only", "buy", "99900"), "закрытие шорта — покупка по цене покупателя")
+        self.assertIsNone(self.open())
+
+    def test_not_filled_in_20_seconds_rest_by_market(self) -> None:
+        tr = self.go()
+        self.ex.rest = True
+        self.closes(tr, "500")
+        self.step(tr)
+        [x] = self.exits()
+        self.assertEqual(x["state"], "live")
+        self.assertTrue(self.open()["exit"]["maker"]["until"] > 0)
+        self.step(tr, 10_000)
+        self.assertEqual(len(self.exits()), 1, "меньше 20 с — ждём лимит")
+        # Исполнилось 20 из 50 — позиция на бирже 30.
+        x.update(state="partially_filled", accFillSz="20", avgPx="100100", pnl="20", fee="-0.4")
+        self.ex.pos[0]["pos"] = "30.0"
+        self.step(tr, 10_000)
+        self.assertEqual(x["state"], "canceled", "20 с прошло — лимит снят")
+        mkt = [o for o in self.exits() if o["ordType"] == "market"]
+        self.assertEqual([(o["sz"], o.get("reduceOnly")) for o in mkt], [("30", True)], "остаток — по рынку, не больше своего")
+        self.assertIsNone(self.open())
+
+    def test_loss_or_brake_exit_by_market_at_once(self) -> None:
+        tr = self.go()
+        self.closes(tr, "-500")
+        self.step(tr)
+        self.assertEqual([o["ordType"] for o in self.exits()], ["market"], "в минусе (его стоп, ликвидация) — сразу рынок")
+        self.assertIsNone(self.open())
+        self.assertTrue(any("закрываю позицию бота по рынку" in e for e in self.state()["events"]))
+
+    def test_flat_copy_exit_by_market(self) -> None:
+        tr = self.go()
+        self.closes(tr, "0")
+        self.step(tr)
+        self.assertEqual([o["ordType"] for o in self.exits()], ["market"], "в нуле — не в плюсе: рынок")
+
+    def test_brake_exit_by_market_even_in_profit(self) -> None:
+        # Стоп-кран — всегда рынок (без лимита), даже если позиция вдруг в плюсе.
+        tr = self.go()
+        self.opened(tr)
+        self.ex.pos[0]["upl"] = "500"
+        with mock.patch.object(lv.Trader, "_brake", return_value="стоп-кран: проверка"):
+            self.step(tr)
+        self.assertEqual([o["ordType"] for o in self.exits()][-1:], ["market"])
+
+    def test_no_book_or_late_goes_to_market(self) -> None:
+        tr = self.go()
+        self.closes(tr, "500", ask=0.0)
+        self.ex.ask[self.BTC] = -1.0   # стакан без цены продавца — лимит не ставим
+        self.step(tr)
+        self.assertEqual([o["ordType"] for o in self.exits()], ["market"])
+        self.assertIsNone(self.open())
+
+    def test_late_maker_goes_to_market(self) -> None:
+        # Служба стояла дольше 20 с между записью выхода и лимитом — сразу рынок.
+        tr = self.go()
+        self.closes(tr, "500")
+        with mock.patch.object(lv.Trader, "_exit_maker", return_value=False):
+            self.step(tr)
+        self.open()  # запись выхода с лимитом — есть
+        tr.st["opens"][0]["exit"]["maker"]["until"] = 0
+        self.step(tr)
+        self.assertEqual([o["ordType"] for o in self.exits()], ["market"])
+
+    def test_exchange_errors_fall_back_to_market(self) -> None:
+        # Отказ биржи на лимит — дальше рынок в тот же шаг.
+        tr = self.go()
+        self.closes(tr, "500")
+        real = tr.okx.order
+
+        def refuse(body: dict) -> Any:
+            if body["ordType"] == "post_only":
+                raise lv.OkxError("51000", "отказ")
+            return real(body)
+        with mock.patch.object(tr.okx, "order", side_effect=refuse):
+            self.step(tr)
+        self.assertEqual([o["ordType"] for o in self.exits()], ["market"])
+        self.assertIsNone(self.open())
+        self.assertTrue(any("биржа не приняла выход лимитом" in e for e in self.state()["events"]))
+
+    def test_maker_not_found_waits_then_market(self) -> None:
+        # Лимит не найден (не дошёл): до 20 с ждём, потом рынок; «ордера нет» (51603) — так же.
+        tr = self.go()
+        real = tr.okx.order
+        self.ex.rest = True
+        self.closes(tr, "500")
+        with mock.patch.object(tr.okx, "order", side_effect=lambda body: real(body) if body["ordType"] != "post_only" else None):
+            self.step(tr)
+        self.assertEqual(self.exits(), [])
+        self.step(tr, 10_000)
+        self.assertEqual(self.exits(), [], "не найден, 20 с не прошло — ждём")
+        with mock.patch.object(tr.okx, "get_order", side_effect=lv.OkxError("51603", "нет ордера")):
+            self.assertTrue(tr._exit_maker(tr.st["opens"][0], {"cl": "wtxm1", "until": 0}))
+        self.step(tr, 15_000)
+        self.assertEqual([o["ordType"] for o in self.exits()], ["market"])
+        self.assertIsNone(self.open())
+
+    def test_long_short_mode_closes_by_pos_side(self) -> None:
+        self.ex = base.FakeOkx("long_short_mode")
+        tr = self.go()
+        self.closes(tr, "500")
+        self.step(tr)
+        [x] = self.exits()
+        self.assertEqual((x["ordType"], x["side"], x["posSide"], "reduceOnly" in x), ("post_only", "sell", "long", False),
+                         "режим лонг/шорт: закрытие — по своей стороне позиции")
+        self.assertIsNone(self.open())
+
+    def test_maker_check_failure_retried(self) -> None:
+        tr = self.go()
+        self.ex.rest = True
+        self.closes(tr, "500")
+        self.step(tr)
+        [x] = self.exits()
+        with mock.patch.object(tr.okx, "get_order", side_effect=lv.OkxError("50001", "сбой")):
+            self.step(tr, 25_000)
+        self.assertTrue(any("выход лимитом — сбой" in e for e in self.state()["events"]))
+        self.assertEqual((x["state"], len(self.exits())), ("live", 1), "итог лимита не узнан — рынок не ставим")
+        self.step(tr, 1_000)
+        self.assertEqual(x["state"], "canceled", "следующий шаг — лимит снят, остаток по рынку")
+        self.assertEqual([o["ordType"] for o in self.exits()], ["post_only", "market"])
+        self.assertIsNone(self.open())
+
+    def test_maker_order_without_answer_is_checked_next_step(self) -> None:
+        # Ответа на лимит нет (обрыв): ордер мог встать — не рынок, а проверка на следующем шаге.
+        tr = self.go()
+        self.ex.rest = True
+        self.closes(tr, "500")
+        real = tr.okx.order
+
+        def lost(body: dict) -> Any:
+            got = real(body)
+            if body["ordType"] == "post_only":
+                raise lv.OkxError("net", "обрыв")
+            return got
+        with mock.patch.object(tr.okx, "order", side_effect=lost):
+            self.step(tr)
+        [x] = self.exits()
+        self.step(tr, 1_000)
+        self.assertEqual((x["state"], len(self.exits())), ("live", 1), "висит — ждём, рынок не ставим")
+        self.step(tr, 25_000)
+        self.assertEqual(x["state"], "canceled", "20 с — снят, хоть ответа на него и не было")
+        self.assertEqual([o["ordType"] for o in self.exits()], ["post_only", "market"])
+        self.assertIsNone(self.open())
+
+    def test_cancel_not_confirmed_waits(self) -> None:
+        tr = self.go()
+        self.ex.rest = True
+        self.closes(tr, "500")
+        self.step(tr)
+        [x] = self.exits()
+        with mock.patch.object(tr.okx, "cancel"):   # снять не вышло — лимит висит: рынок не ставим
+            self.step(tr, 25_000)
+        self.assertEqual((x["state"], len(self.exits())), ("live", 1))
+        self.step(tr, 1_000)
+        self.assertEqual(x["state"], "canceled")
+        self.assertIsNone(self.open())
+
+    def test_pending_resize_cancelled_before_maker_exit(self) -> None:
+        tr = self.go()
+        self.ex.rest = True
+        self.opened(tr)
+        self.his("0xt", "BTC", 0.5, 0.5, "B", 100_000.0)   # долил — лимит долива висит
+        self.step(tr)
+        [add] = [o for o in self.ex.orders if str(o.get("clOrdId", "")).startswith("wtad")]
+        self.ex.pos[0]["upl"] = "500"
+        self.his("0xt", "BTC", 1.0, 1.0, "A", 100_000.0)   # и закрыл всё
+        with mock.patch.object(lv.Trader, "_resize_pending", return_value=False):
+            self.step(tr)
+        self.assertEqual(self.exits(), [], "лимит долива не снят — выход после")
+        self.step(tr, 5_000)
+        self.assertEqual(add["state"], "canceled")
+        self.assertEqual([o["ordType"] for o in self.exits()], ["post_only"])
+
+
 class OkxBudgetTest(unittest.TestCase):
     """Публичные запросы OKX с адреса сервера (правило владельца 05.12.2026:
     «в приоритете запросы на OKX для автоторговли»): служба не ждёт и только

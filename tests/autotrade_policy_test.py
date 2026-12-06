@@ -50,8 +50,8 @@ OKX_PATHS = {"/api/v5/account/balance", "/api/v5/account/config", "/api/v5/accou
              "/api/v5/account/trade-fee", "/api/v5/market/ticker", "/api/v5/public/instruments", "/api/v5/trade/cancel-order",
              "/api/v5/trade/order", "/api/v5/trade/orders-history"}
 # Куда уходят действия со счётом — поимённо.
-ACTIONS = {"order": {"Trader.try_enter", "Trader._copy_resize", "Trader._follow_one"},
-           "add_margin": {"Trader._copy_margin"}, "cancel": {"Trader._resize_pending"},
+ACTIONS = {"order": {"Trader.try_enter", "Trader._copy_resize", "Trader._follow_one", "Trader._exit_maker"},
+           "add_margin": {"Trader._copy_margin"}, "cancel": {"Trader._resize_pending", "Trader._exit_maker"},
            "set_leverage": {"Trader.try_enter"}}
 # Журналы и вывод: сюда — ни ключа, ни секрета, ни Passphrase.
 LOG_CALLS = {"print", "event", "_log", "_log_once", "_fail", "_log_acc", "note", "refuse", "write"}
@@ -231,12 +231,17 @@ class AccountActionsTest(unittest.TestCase):
         resize = inspect.getsource(lv.Trader._copy_resize)
         self.assertIn('if not add and self.pos_mode != "long_short_mode":\n            body["reduceOnly"] = True', resize)
         self.assertIn("min(size_of(live[0].get(\"pos\")), remaining)", follow, "выход — не больше своего остатка")
+        maker = inspect.getsource(lv.Trader._exit_maker)
+        self.assertIn('if self.pos_mode != "long_short_mode":\n                body["reduceOnly"] = True', maker)
+        self.assertIn('"ordType": "post_only"', maker, "выход лимитом — только мейкером, не берёт с рынка")
+        self.assertIn('min(size_of(live[0].get("pos")), size_of(op.get("size")))', maker, "не больше своего объёма")
 
     def test_order_tag_is_saved_before_the_order(self) -> None:
         # Метка ордера — в состояние ДО отправки: ответ не дошёл — ордер найдётся, второго не будет.
         for fn, tag, order in ((lv.Trader.try_enter, 'self.st["entering"] =', "self.okx.order("),
                                (lv.Trader._copy_resize, 'cp["pending"] =', "self.okx.order(body)"),
-                               (lv.Trader._follow_one, 'op["exit"].setdefault("ids", []).append(cl)', "self.okx.order(body)")):
+                               (lv.Trader._follow_one, 'op["exit"].setdefault("ids", []).append(cl)', "self.okx.order(body)"),
+                               (lv.Trader._exit_maker, 'ex.setdefault("ids", []).append(cl)', "self.okx.order(body)")):
             src = inspect.getsource(fn)
             self.assertLess(src.index(tag), src.index(order), fn.__name__)
             self.assertLess(src.index("self.save()", src.index(tag)), src.index(order), f"{fn.__name__}: записано на диск")

@@ -70,7 +70,10 @@
   MAKER_WAIT_MS — снимаем и ставим заново по новой цене, пока не исполнится
   (правило владельца 29.11.2026); закрыл 90 % позиции и больше (от самой
   большой за копию, core.COPY_CLOSE_PCT), закрыл всё или развернул —
-  закрываем всё по рынку (только на закрытие);
+  закрываем всё (только на закрытие): копия в плюсе — сначала лимитом
+  мейкера по своей стороне стакана до MAKER_WAIT_MS, неисполненное — по
+  рынку; в минусе (его стоп, ликвидация) и по стоп-крану — сразу по рынку
+  (правило владельца 06.12.2026, _exit_maker);
 - зеркало — по времени, а не по цене: раз в 30 секунд (COPY_POLL_SEC) его
   позиция по бумаге прямо с Hyperliquid (один кошелёк, только пока копия
   открыта) — сработал его тейк или стоп, закрыл руками, долил — мы сразу так
@@ -154,7 +157,8 @@ COPY_CHASE = 0.006       # вход по рынку, когда цена не х
 COPY_MIN_STEP = 0.05     # подстройка объёма — от 5 % позиции (мелочь не гоняем ордерами)
 MARGIN_ADD_MIN_USD = 1.0   # доложить маржу вслед за трейдером — от 1 $ (и от COPY_MIN_STEP нашей маржи)
 # Доливы и частичные закрытия — лимитом мейкера по своей стороне стакана; не
-# исполнился за это время — снять и выставить заново по новой цене.
+# исполнился за это время — снять и выставить заново по новой цене. Выход
+# копии в плюсе — тоже сначала лимитом, не дольше этого, остаток — по рынку.
 MAKER_WAIT_MS = 20_000
 # Зеркало по времени («зеркалить будем по времени, а не по цене, опрашивать
 # раз в 30 секунд»): позиция трейдера — прямо с Hyperliquid, один запрос раз в
@@ -1878,16 +1882,38 @@ class Trader:
         now = self.clock()
         if not op.get("exit"):
             # подхвачена без трейдера (запись потеряна) — вести некого: закроет владелец
-            why = (self._brake(op) or self._copy_follow(op)) if isinstance(op.get("copy"), dict) else ""
+            if not isinstance(op.get("copy"), dict):
+                return
+            brake = self._brake(op)
+            why = brake or self._copy_follow(op)
             if not why:
                 return
             op["exit"] = {"at": now, "tried": 0, "why": why}
-            self.event(f"{op['inst']}: {why} — закрываю позицию бота по рынку")
+            # Копия в плюсе (он забирает прибыль, цена спокойная) — сначала лимит
+            # мейкера; в минусе (его стоп, ликвидация) и стоп-кран — сразу рынок.
+            maker = not brake and self._in_profit(op)
+            if maker:
+                op["exit"]["maker"] = {"until": now + MAKER_WAIT_MS}
+            self.event(f"{op['inst']}: {why} — закрываю позицию бота "
+                       + ("лимитом мейкера (копия в плюсе), не исполнится за "
+                          f"{MAKER_WAIT_MS // 1000} с — по рынку" if maker else "по рынку"))
+        cp = op.get("copy")
+        mk = op["exit"].get("maker")
+        if isinstance(mk, dict) and not mk.get("done"):
+            if isinstance(cp, dict) and isinstance(cp.get("pending"), dict) and not self._resize_pending(op, force=True):
+                return   # лимит подстройки ещё не снят — выход после
+            try:
+                if not self._exit_maker(op, mk):
+                    return
+            except OkxError as e:
+                # Лимит мог дойти до биржи — сначала узнать его итог и снять (иначе
+                # он висел бы под рыночным выходом): повтор на следующем шаге.
+                self.event(f"{op['inst']}: выход лимитом — сбой ({e}); повтор на следующем шаге")
+                return
         if now - num(op["exit"].get("tried")) < 60_000:
             return
         op["exit"]["tried"] = now
         self.save()
-        cp = op.get("copy")
         if isinstance(cp, dict) and isinstance(cp.get("pending"), dict) and not self._resize_pending(op, force=True):
             return   # лимит подстройки ещё не снят — выход после (иначе он исполнился бы потом)
         try:
@@ -1929,6 +1955,72 @@ class Trader:
             return
         if got is not None and got[0] >= size_of(op.get("size")):
             self._close_done(op, got[1])
+
+    def _in_profit(self, op: dict[str, Any]) -> bool:
+        """Наша копия сейчас в плюсе: нереализованный итог позиции OKX (доля
+        бота) больше нуля. Позиции нет или итог неизвестен — нет."""
+        return any(num(p.get("upl")) * self.share(op, p) > 0 for p in self.positions
+                   if p.get("instId") == op["inst"] and self._side_of(p) == op["side"])
+
+    def _exit_maker(self, op: dict[str, Any], mk: dict[str, Any]) -> bool:
+        """Выход копии в плюсе — сначала лимитом мейкера (post_only, только на
+        закрытие) по своей стороне стакана: продажа — по лучшей цене продавца,
+        покупка — покупателя; комиссия меньше. Ордер — один, его метка — в
+        запись выхода ДО отправки (exit.ids, как у рыночных: исполненное
+        учтёт _exit_fills). Исполнился целиком или прошло MAKER_WAIT_MS —
+        снять (если висит) и дальше рынком остаток: True. Ждём — False."""
+        now, inst = self.clock(), op["inst"]
+        ex = op["exit"]
+        cl = mk.get("cl")
+        if not isinstance(cl, str):
+            live = [p for p in self.positions if p.get("instId") == inst and self._side_of(p) == op["side"]]
+            ins = self.instruments().get(inst, {})
+            sz = round_step(min(size_of(live[0].get("pos")), size_of(op.get("size"))), ins.get("lotSz", "1"),
+                            ROUND_DOWN) if live else Decimal(0)
+            bid, ask = self.okx.book(inst) if sz > 0 else (0.0, 0.0)
+            px = ask if op["side"] > 0 else bid   # закрытие лонга — продажа по цене продавца
+            if sz <= 0 or px <= 0 or now >= num(mk.get("until")):
+                mk["done"] = True
+                self.save()
+                return True
+            cl = self.cl_id("xm", now)
+            body: dict[str, Any] = {"instId": inst, "tdMode": td_of(op), "side": "sell" if op["side"] > 0 else "buy",
+                                    "ordType": "post_only", "px": fmt_dec(Decimal(repr(px))), "sz": fmt_dec(sz),
+                                    "clOrdId": cl, **self._ps(op["side"])}
+            if self.pos_mode != "long_short_mode":
+                body["reduceOnly"] = True
+            mk["cl"] = cl
+            ex.setdefault("ids", []).append(cl)
+            ex.setdefault("sz", {})[cl] = fmt_dec(sz)
+            self.save()
+            try:
+                self.okx.order(body)
+            except OkxError as e:
+                if not okx_answered(e):
+                    raise   # ответ не от биржи — ордер мог встать: итог — на следующем шаге
+                self.event(f"{inst}: биржа не приняла выход лимитом — {e}; дальше по рынку")
+                mk["done"] = True   # биржа отказала — ордера нет
+                self.save()
+                return True
+        try:
+            o = self.okx.get_order(inst, cl_id=cl)
+        except OkxError as e:
+            if e.code != "51603":
+                raise
+            o = {}   # до биржи не дошёл — исполнения нет
+        state = o.get("state")
+        if state in ("live", "partially_filled"):
+            if now < num(mk.get("until")):
+                return False
+            with contextlib.suppress(OkxError):   # уже исполнен или снят — решит повторный запрос
+                self.okx.cancel(inst, str(o.get("ordId")))
+            if self.okx.get_order(inst, cl_id=cl).get("state") in ("live", "partially_filled"):
+                return False
+        elif not state and now < num(mk.get("until")):
+            return False
+        mk["done"] = True
+        self.save()
+        return True
 
     def _brake(self, op: dict[str, Any]) -> str:
         """Стоп-кран (правило владельца 05.12.2026): убыток всех наших
@@ -2174,7 +2266,7 @@ class Trader:
 
     def cl_id(self, kind: str, now: int) -> str:
         """Метка ордера (clOrdId, до 32 знаков): приставка, вид (in — вход, ad/rd —
-        долив/убавка, ex — выход), миллисекунды и номер ордера процесса: два
+        долив/убавка, ex — выход по рынку, xm — выход лимитом), миллисекунды и номер ордера процесса: два
         ордера в одну миллисекунду (выход по двум копиям сразу) — разные метки,
         иначе проверка исполнения второго нашла бы первый."""
         self._cl_n = (self._cl_n + 1) % 1000
