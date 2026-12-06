@@ -1743,6 +1743,34 @@ class SavedTradersTest(base.Base):
     (kept_removed.json), других правил нет; забаненных (kept_banned.json) не
     показываем и не опрашиваем — и при смене фильтров."""
 
+    def test_candidates_and_profiles_while_stopped(self) -> None:
+        """«Стоп» — кандидаты, бан и профили всё равно обновляются: сохранённых
+        владелец отбирает, пока бот не торгует; входов при этом нет."""
+        tr = self.go(on=False)
+        tr.snap = True
+        asked: list[str] = []
+
+        def hl(payload: dict) -> Any:
+            if payload["type"] == "userFills":
+                asked.append(payload["user"])
+            return HL_SAMPLE["xyz" if payload.get("dex") else payload["type"]]
+        tr.hl = hl
+        self.picked("0xu", save=False)
+        tr.leaders_day = -1
+        self.step(tr)
+        self.assertEqual(sorted(r["wallet"] for r in self.state()["leaders"]["top"]), ["0xt", "0xu"])
+        self.assertEqual(asked, ["0xt"], "профиль — и при «Стопе» (сохранённый первым)")
+        self.his("0xt", "STX", 0, 1000.0, "B", 0.5)
+        self.step(tr)
+        self.assertEqual(self.market_orders(), [], "«Стоп» — входов нет")
+
+    def test_wallets_with_closes_only(self) -> None:
+        """«Из N трейдеров с закрытиями» — без кошельков с одними открытиями за окно."""
+        sig = lv.Signals(self.db)
+        row = [0.0] * 13
+        with mock.patch.object(sig, "leader_results", return_value={"a": [1.0, *row[1:]], "b": row}):
+            self.assertEqual(sig.leaders(0)[2], 1)
+
     def test_candidates_up_to_top_max_without_saved(self) -> None:
         """Кандидатов во вкладку — до TOP_MAX, не считая сохранённых: те — сверх
         (их карточка — в развороте сохранённого), кандидатов они не вытесняют."""

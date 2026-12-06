@@ -27,8 +27,8 @@
   3 сделок в плюс — сохранён сам» снято 06.12); забаненных владельцем
   кандидатов (kept_banned.json) не опрашиваем и не показываем — и при смене
   фильтров (06.12);
-- сигнал — новая позиция отобранного трейдера только с Hyperliquid:
-  отобранные опрашиваются по кругу, пять кошельков в минуту (SCAN_SEC = 12,
+- сигнал — новая позиция сохранённого трейдера только с Hyperliquid:
+  сохранённые опрашиваются по кругу, пять кошельков в минуту (SCAN_SEC = 12,
   05.12; было два в минуту;
   основная площадка и xyz). База бота (только чтение) — лишь для отбора
   трейдеров и бэктеста;
@@ -41,7 +41,7 @@
 - вход — в его сторону рыночным ордером, когда цена OKX не хуже 0,6 % от
   его цены входа (COPY_CHASE, 05.12, было 0,8 %, потом 0,5 %: лонг — не выше его входа
   × 1,006, шорт — не ниже × 0,994); цена хуже — ждём до 10 минут с тех пор, как
-  увидели его позицию (COPY_WAIT_MS, 03.12), за всеми отобранными сразу;
+  увидели его позицию (COPY_WAIT_MS, 03.12), за всеми сохранёнными сразу;
   трейдер вышел (или закрыл 90 %), пока ждали, — его сигнал снят;
 - неликвидную крипту не берём (04.12): оборот монеты на OKX за 24 часа
   меньше core.MIN_VOLUME_USD (3 млн $, 06.12; было 10) — пропуск «illiquid»,
@@ -101,7 +101,7 @@ AUTOTRADE_VAULT_KEY из /etc/whale-autotrade.env — он есть только
 (accounts/<id>/live). Ключ с правом вывода — не принимается.
 
 Состояние — в каталоге модуля (WT_AUTOTRADE_DIR/live): state.json (для
-вкладки; там же позиции отобранных с прошлого опроса), trades.jsonl
+вкладки; там же позиции сохранённых с прошлого опроса), trades.jsonl
 (закрытые сделки), live.log.
 Ключи туда не пишутся.
 
@@ -183,7 +183,7 @@ MATCH_TOL = 0.10
 MARGIN_FRAC = 0.05
 LEVERAGE = core.COPY_MAX_LEV   # плечо — его, но не выше 10×
 MAX_OPEN = 3     # стойл — 3 по трети капитала (правило владельца 29.11.2026), в каждом одна позиция, по одной на бумагу
-SCAN_SEC = 12    # отобранные трейдеры — с Hyperliquid по кругу, пять кошельков в минуту (правило владельца 05.12.2026; было два)
+SCAN_SEC = 12    # сохранённые трейдеры — с Hyperliquid по кругу, пять кошельков в минуту (правило владельца 05.12.2026; было два)
 SCAN_DEXES = ("", "xyz")   # площадки кошелька за один опрос: основная и HIP-3 xyz (акции, золото…)
 OPENS_KEEP = 12  # записей своих позиций при загрузке — не больше (порча файла — не больше)
 FEE_TTL = 86_400             # комиссии счёта OKX — раз в сутки
@@ -846,14 +846,15 @@ class Signals:
 
     def leaders(self, start: int) -> tuple[dict[str, list[float]], dict[str, list[list[Any]]], int]:
         """Отбор на сутки с началом start: (отобранные core.pick_traders, отбор
-        по шагам core.trader_funnel, сколько кошельков с закрытиями) — один на
+        по шагам core.trader_funnel, сколько кошельков с закрытиями — без одних
+        открытий) — один на
         все счета: те же итоги — из памяти. Отобранные — только для чтения."""
         res = self.leader_results(start - core.LEADER_DAYS * core.DAY_MS, start)
         with self._lock:
             if self._picked is None or self._picked[0] is not res or self._picked[1] != start:
                 self._picked = (res, start, (core.pick_traders(res, start), core.trader_funnel(res, start)))
             picked, funnel = self._picked[2]
-        return picked, funnel, len(res)
+        return picked, funnel, sum(1 for r in res.values() if r[0] > 0)
 
     def _leader_results(self, since: int, until: int) -> dict[str, list[float]]:
         if self._leaders is not None and self._leaders[0] == (since, until) \
@@ -863,8 +864,8 @@ class Signals:
         if self.keep:
             self._kept = con
         try:
-            banned = con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'hl_banned'").fetchone()
-            sql = LEADER_SQL_BAN if banned else LEADER_SQL
+            bots = con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'hl_banned'").fetchone()
+            sql = LEADER_SQL_BAN if bots else LEADER_SQL
             got = core.trader_results(con.execute(sql, (since, until)), until, since)
         finally:
             if not self.keep:
@@ -1534,7 +1535,7 @@ class Trader:
         self.hl_down_at = 0                         # Hyperliquid не отвечает с (мс; 0 — отвечает)
         self.hl_down_said = False                   # и об этом уже сказано во вкладке
         # Снимки опроса трейдеров для вкладки (st["hl_snap"]: капитал и позиции
-        # отобранных с Hyperliquid — из того же ответа, без своих запросов) —
+        # сохранённых с Hyperliquid — из того же ответа, без своих запросов) —
         # только свой счёт (owner_trader): вкладка показывает его отбор.
         self.hl_more: dict[tuple[str, str], tuple[float, dict[str, tuple[float, float, float]]]] = {}
         self._profiles: dict[str, Any] | None = None   # профили трейдеров (profiles.json), загрузка — при первом
@@ -2253,10 +2254,10 @@ class Trader:
         return (p[0], p[2], p[3], got[1], p[4], p[1]) if p is not None else (Decimal(0), 0.0, 0.0, got[1], False, 0.0)
 
     def scan(self) -> list[dict[str, Any]]:
-        """Отобранные трейдеры — прямо с Hyperliquid по кругу: один кошелёк
+        """Сохранённые трейдеры — прямо с Hyperliquid по кругу: один кошелёк
         раз в SCAN_SEC (пять в минуту — правило владельца 05.12.2026), по
         порядку (круг — N × SCAN_SEC секунд, без ускорения); по часам: в
-        отрезок m (SCAN_SEC секунд) — отобранный номер m mod N (перезапуск не сдвигает круг). Это единственный источник
+        отрезок m (SCAN_SEC секунд) — сохранённый номер m mod N (перезапуск не сдвигает круг). Это единственный источник
         входов: база бота — только для отбора и бэктеста. Кошелёк — основная
         площадка и HIP-3 (SCAN_DEXES: акции, золото… — xyz:…). Позиция, которой
         с его прошлого опроса не было (или она развернулась), — сигнал: точка
@@ -2289,7 +2290,7 @@ class Trader:
         if m == self.scan_m:
             return out
         self.scan_m = m
-        if not wallets:   # все отобранные — с открытыми копиями: круга нет
+        if not wallets:   # все сохранённые — с открытыми копиями: круга нет
             self.st["scan"] = {"at": now, "wallet": "", "wallets": 0, "hot": len(hot), "ok": True}
             return out
         w = wallets[m % len(wallets)]
@@ -2391,7 +2392,7 @@ class Trader:
         """Снимок трейдера для вкладки (разворот трейдера): когда опрошен,
         капитал (все площадки опроса) и позиции — размер со знаком, его вход,
         плечо, маржа, кросс ли, итог позиции, цена ликвидации, стоимость.
-        Только отобранные сейчас; не больше SNAP_MAX кошельков и SNAP_POS
+        Только сохранённые сейчас (их опрашиваем); не больше SNAP_MAX кошельков и SNAP_POS
         позиций у каждого."""
         acct, rows = 0.0, list[list[Any]]()
         for dex in SCAN_DEXES:
@@ -3000,12 +3001,14 @@ class Trader:
         now = self.clock()
         self.watch = {k: s for k, s in self.watch.items() if now - s["ts"] <= COPY_WAIT_MS}
         self.miss_wait = {k: t for k, t in self.miss_wait.items() if t > now}
-        if not self.is_on():
-            self.save()
-            return
+        # Кандидаты, бан и профили — и при «Стопе» (правило владельца 06.12.2026:
+        # сохранённых он отбирает из кандидатов, пока бот не торгует).
         self.refresh_leaders()
         if self.snap:
             self.profiles_step()
+        if not self.is_on():
+            self.save()
+            return
         new = self.scan()
         for k in self.scan_out:
             gone = self.watch.pop(k, None)
@@ -3406,7 +3409,7 @@ class Accounts:
 # ордера и стопы (frontendOpenOrders), стейкинг (delegatorSummary). Один
 # трейдер раз в PROFILE_GAP_SEC (≈ 190 веса — бюджет сервера не страдает);
 # итог — profiles.json в каталоге модуля (его читает вкладка). Только свой
-# счёт (Trader.snap), только пока модуль включён.
+# счёт (Trader.snap); и при «Стопе» — кандидатов владелец смотрит до «Старта».
 PROFILE_GAP_SEC = 60
 PROFILE_FILE = "profiles.json"
 PROFILE_KEEP = 200         # трейдеров в файле — свежие (отобранные до TOP_MAX и сохранённые)
@@ -3523,7 +3526,7 @@ def trader_card(r: list[float]) -> dict[str, Any]:
 
 
 def scan_base(raw: object) -> dict[str, dict[str, str]]:
-    """Позиции отобранных с прошлого опроса из state.json: {кошелёк: {бумага:
+    """Позиции сохранённых с прошлого опроса из state.json: {кошелёк: {бумага:
     размер}}; порча (не те типы, размер не число или абсурд) — без неё."""
     out: dict[str, dict[str, str]] = {}
     for w, p in raw.items() if isinstance(raw, dict) else ():

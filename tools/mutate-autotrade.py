@@ -284,6 +284,9 @@ MUTS = [
     ('now - s["ts"] > COPY_WAIT_MS or s.get("wallet") not in self.leaders:', 'now - s["ts"] > COPY_WAIT_MS or s.get("wallet") not in self.leaders | dict.fromkeys(self.copy_wallets()):',
      "удалён из сохранённых, копия открыта — новых его позиций не берём"),
     ('    if until is not None:   # бэктест: удалённые и забаненные позже этих суток — тогда ещё сохранены', '    if False:', "бэктест: удалён позже суток — тогда ещё сохранён"),
+    ('        self.refresh_leaders()\n        if self.snap:\n            self.profiles_step()\n        if not self.is_on():\n            self.save()\n            return\n', '        if not self.is_on():\n            self.save()\n            return\n        self.refresh_leaders()\n        if self.snap:\n            self.profiles_step()\n', "кандидаты и бан — и при «Стопе»"),
+    ('        if self.snap:\n            self.profiles_step()\n        if not self.is_on():\n            self.save()\n            return\n', '        if not self.is_on():\n            self.save()\n            return\n        if self.snap:\n            self.profiles_step()\n', "профили кандидатов — и при «Стопе»"),
+    ('        return picked, funnel, sum(1 for r in res.values() if r[0] > 0)', '        return picked, funnel, len(res)', "кошельков с закрытиями — без одних открытий"),
     ('            top = [kv for kv in order if kv[0] not in keys][:TOP_MAX] + [kv for kv in order if kv[0] in keys]', '            top = order[:TOP_MAX]',
      "кандидаты — до TOP_MAX, сохранённые — сверх"),
     ('        return (s["coin"], s["side"], s.get("wallet", ""))', '        return (s["coin"], s["side"], "")', "ждём за каждым трейдером отдельно"),
@@ -530,6 +533,8 @@ RP_MUTS = [
 ]
 
 CORE_MUTS = [
+    ("    rows = [r for r in res.values() if r[0] > 0]   # кошельки с одними открытиями за окно — не «с закрытиями»", "    rows = list(res.values())",
+     "отбор по шагам: «с закрытиями» — без одних открытий"),
     ("    ctx.minimum_version = max(ctx.minimum_version, ssl.TLSVersion.TLSv1_2)", "    pass", "транспорт: TLS не старше 1.2"),
     ("    ctx.verify_mode = ssl.CERT_REQUIRED", "    ctx.verify_mode = ssl.CERT_OPTIONAL", "транспорт: сертификат обязателен"),
     ("    return urllib.request.build_opener(urllib.request.ProxyHandler({}), no_redirect,",

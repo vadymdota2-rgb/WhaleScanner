@@ -277,7 +277,7 @@ def trader_funnel(res: dict[str, list[float]], start: int) -> dict[str, list[lis
     кошельки, последняя — отобранные; without — [правило «залётных»,
     сколько было бы отобрано без него одного]."""
     rules = trader_rules(start)
-    rows = list(res.values())
+    rows = [r for r in res.values() if r[0] > 0]   # кошельки с одними открытиями за окно — не «с закрытиями»
     steps: list[list[Any]] = [["все кошельки с закрытиями", len(rows)]]
     for name, _, ok in rules:
         rows = [r for r in rows if ok(r)]
