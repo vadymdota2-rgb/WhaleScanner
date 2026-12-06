@@ -331,12 +331,15 @@ class Replay:
         core.LEADER_DAYS до начала этих суток (core.pick_traders) — только
         прошлое: отбор по тому же отрезку, что повторяем, — взгляд в будущее
         (трейдер попал бы в отбор именно этими сделками, итог — хороший по
-        построению). Сохранённые (больше 3 сделок в плюс с нами) — тоже, по
-        сделкам, закрытым до этих суток."""
+        построению). Забаненные владельцем до этих суток — нет; сохранённые
+        владельцем до этих суток — тоже, мимо фильтров."""
         start = now // core.DAY_MS * core.DAY_MS
         self.leaders = core.pick_traders(self.sig.leader_results(start - core.LEADER_DAYS * core.DAY_MS, start), start)
-        if self.a.live_dir:   # сохранённые трейдеры бота — тоже, мимо фильтров
-            for w, r in lv.kept_rows(os.path.dirname(os.path.abspath(self.a.live_dir)), until=start).items():
+        if self.a.live_dir:   # забаненные — нет; сохранённые трейдеры бота — тоже, мимо фильтров
+            home = os.path.dirname(os.path.abspath(self.a.live_dir))
+            ban = lv.banned(home, until=start)
+            self.leaders = {w: r for w, r in self.leaders.items() if w not in ban}
+            for w, r in lv.kept_rows(home, until=start).items():
                 self.leaders.setdefault(w, [float(r["trades"]), float(r["wins"]), r["pnl"], 0.0])
         self.leaders_at = start
         self.days.append([start, len(self.leaders)])

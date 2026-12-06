@@ -363,12 +363,20 @@ class TraderEdgeTest(base.Base):
         счётчика сохранённых в нём нет."""
         tr = self.go()
         w = "0x" + "a" * 40
-        tr.kept = mock.Mock(get=lambda: {w: {"trades": 4, "wins": 4, "pnl": 9.0}})
+        ban: set[str] = set()
+        tr.kept = mock.Mock(get=lambda: {w: {"trades": 4, "wins": 4, "pnl": 9.0}}, banned=lambda: frozenset(ban))
         with mock.patch.object(tr.sig, "leaders", side_effect=lv.sqlite3.OperationalError("занята")):
             tr.refresh_leaders()
         self.assertIn(w, tr.leaders)
         self.assertNotIn("leaders", tr.st)
         self.assertTrue(any("сохранённые трейдеры" in e for e in tr.st["events"]))
+        row = [5.0, 5.0, 1.0, 0.0, 0.0, 2.0, 0.0, 1.0, 0.0, 0.0, 100.0, 0.0, 5.0]
+        tr._pick = (0, {"0xu": row, "0xv": row}, {"steps": [], "without": []}, 9)
+        ban.add("0xu")
+        with mock.patch.object(tr.sig, "leaders", side_effect=lv.sqlite3.OperationalError("занята")):
+            tr.refresh_leaders()
+        self.assertEqual(([r["wallet"] for r in tr.st["leaders"]["top"]], tr.st["leaders"]["banned"]), (["0xv"], 1),
+                         "база не ответила, а бан изменился — прежний отбор без забаненного")
 
     def test_find_own_when_full_and_gone_signal(self) -> None:
         tr = self.go()
@@ -1733,7 +1741,43 @@ class ProfileTest(base.Base):
 class SavedTradersTest(base.Base):
     """Торгуем только с сохранёнными (правило владельца 06.12.2026): отобранные
     фильтром — кандидаты; владелец сохраняет лучших (kept_added.json) и удаляет
-    (kept_removed.json); больше 3 сделок в плюс с нами — сохранён и так."""
+    (kept_removed.json), других правил нет; забаненных (kept_banned.json) не
+    показываем и не опрашиваем — и при смене фильтров."""
+
+    def test_banned_candidate_hidden_not_polled_not_profiled(self) -> None:
+        tr = self.go()
+        tr.snap = True
+        asked: list[str] = []
+
+        def hl(payload: dict) -> Any:
+            if payload["type"] == "userFills":
+                asked.append(payload["user"])
+            return HL_SAMPLE["xyz" if payload.get("dex") else payload["type"]]
+        tr.hl = hl
+        self.picked("0xu", save=False)
+        tr.leaders_day = -1
+        self.step(tr)
+        self.assertEqual(sorted(r["wallet"] for r in self.state()["leaders"]["top"]), ["0xt", "0xu"])
+        path = os.path.join(self.dir, "kept_banned.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"0xu": self.now, "0xt": self.now}, f)
+        self.step(tr)
+        ld = self.state()["leaders"]
+        self.assertEqual((ld["top"], ld["count"], ld["banned"], ld["kept"]), ([], 0, 2, 0), "бан — сразу, без нового отбора")
+        self.assertEqual((tr.picked, tr.leaders), ({}, {}), "сохранённый, но забаненный позже — не торгуем")
+        self.assertTrue(any("в бане владельца: 2" in e for e in self.state()["events"]))
+        tr.leaders_day = -1   # новые сутки (или новые фильтры) — забаненные снова не появляются
+        self.step(tr)
+        self.assertEqual(tr.picked, {})
+        asked.clear()
+        self.now += 61_000
+        tr.profiles_step()
+        self.assertEqual(asked, [], "забаненных не опрашиваем: профиль не снимаем")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({}, f)   # разбан
+        self.step(tr)
+        self.assertEqual(sorted(tr.picked), ["0xt", "0xu"])
+        self.assertEqual(self.state()["leaders"]["banned"], 0)
 
     def test_picked_but_not_saved_is_not_traded(self) -> None:
         tr = self.go()

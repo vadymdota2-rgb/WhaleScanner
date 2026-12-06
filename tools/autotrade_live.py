@@ -23,8 +23,10 @@
   (core.trader_rules);
 - торгуем ТОЛЬКО с сохранёнными (06.12, Kept): отобранные фильтром — кандидаты
   (вкладка: всё о каждом, профиль Hyperliquid раз в сутки), владелец сохраняет
-  лучших и удаляет их во вкладке; с кем у счёта больше 3 сделок в плюс — сохранён
-  и так (03.12);
+  лучших и удаляет их во вкладке; других правил сохранения нет (прежнее «больше
+  3 сделок в плюс — сохранён сам» снято 06.12); забаненных владельцем
+  кандидатов (kept_banned.json) не опрашиваем и не показываем — и при смене
+  фильтров (06.12);
 - сигнал — новая позиция отобранного трейдера только с Hyperliquid:
   отобранные опрашиваются по кругу, пять кошельков в минуту (SCAN_SEC = 12,
   05.12; было два в минуту;
@@ -878,10 +880,11 @@ class Signals:
 
 # ── сохранённые трейдеры ─────────────────────────────────────────────────────
 
-# Правило владельца 03.12.2026: «трейдер, с которым мы сделали больше 3
-# сделок в плюс, — сохраняем навсегда: фильтры убрать его не могут; ведём
-# статистику с ним; удалить могу только я вручную».
-KEPT_MIN_WINS = 4          # больше 3 сделок в плюс с трейдером — на одном счёте (свой или друга)
+# Сохранённые — только те, кого владелец добавил из отобранных (правило
+# владельца 06.12.2026: «я только сохраняю тех, кто мне подходит, других
+# правил быть не должно»; прежнее «больше 3 сделок в плюс — сохраняем сами»
+# снято). Забаненные (kept_banned.json) — не кандидаты, не опрашиваем, не
+# сохранены: при смене фильтров снова не появляются.
 KEPT_SEC = 60              # список — пересчёт не чаще раза в минуту (и только когда сделки изменились)
 WALLET = re.compile(r"0x[0-9a-fA-F]{40}")
 ADDED = re.compile(r"0x[0-9A-Za-z]{1,64}")   # кошелёк, добавленный владельцем (kept_added.json пишет API)
@@ -913,21 +916,20 @@ def trade_files(data_dir: str) -> list[str]:
 
 
 def kept_rows(data_dir: str, until: float | None = None) -> dict[str, dict[str, Any]]:
-    """Сохранённые трейдеры по сделкам всех счетов (свой — live/trades.jsonl,
-    друзей — accounts/<id>/live/trades.jsonl, удалённых друзей —
-    kept_history/*.jsonl): {кошелёк: {trades, wins,
-    pnl $, accounts, since мс}} — у кого на каком-то счёте не меньше
-    KEPT_MIN_WINS сделок в плюс, и добавленные владельцем из отобранных
-    (kept_added.json: {кошелёк: когда мс}, пишет API; «manual»). Владелец удалил трейдера
-    (kept_removed.json: {кошелёк: когда мс}, пишет API) — считаются только
-    сделки, открытые после удаления. Статистика — по всем счетам. until (мс,
-    бэктест) — только сделки, закрытые раньше (нет времени закрытия — открытые
-    раньше): на прошлые сутки — без будущего."""
-    removed, added = (stamps(os.path.join(data_dir, n)) for n in ("kept_removed.json", "kept_added.json"))
-    paths = trade_files(data_dir)
+    """Сохранённые трейдеры — добавленные владельцем из отобранных
+    (kept_added.json: {кошелёк: когда мс}, пишет API) после последнего
+    удаления или бана (kept_removed.json, kept_banned.json — тоже API):
+    {кошелёк: {trades, wins, pnl $, accounts, since мс, manual}}. Статистика —
+    наши сделки с ним на всех счетах (свой — live/trades.jsonl, друзей —
+    accounts/<id>/live/trades.jsonl, удалённых друзей — kept_history/*.jsonl),
+    открытые после удаления. until (мс, бэктест) — добавленные раньше и
+    сделки, закрытые раньше (нет времени закрытия — открытые раньше): на
+    прошлые сутки — без будущего."""
+    removed, added, ban = (stamps(os.path.join(data_dir, n)) for n in ("kept_removed.json", "kept_added.json", "kept_banned.json"))
+    removed = {w: max(removed.get(w, -1.0), ban.get(w, -1.0)) for w in {*removed, *ban}}
+    keep = {w: t for w, t in added.items() if ADDED.fullmatch(w) and t > removed.get(w, -1.0) and (until is None or t < until)}
     total: dict[str, dict[str, Any]] = {}
-    best: dict[str, int] = {}
-    for path in paths:
+    for path in trade_files(data_dir) if keep else []:
         mine: dict[str, list[float]] = {}   # кошелёк → [сделок, в плюс, итог, первая]
         try:
             with open(path, encoding="utf-8") as f:
@@ -937,7 +939,7 @@ def kept_rows(data_dir: str, until: float | None = None) -> dict[str, dict[str, 
                     except ValueError:
                         continue
                     w = t.get("wallet") if isinstance(t, dict) else None
-                    if not (isinstance(w, str) and WALLET.fullmatch(w)) or num(t.get("opened")) <= removed.get(w, -1.0):
+                    if not (isinstance(w, str) and w in keep) or num(t.get("opened")) <= removed.get(w, -1.0):
                         continue
                     if until is not None and num(t.get("closed"), num(t.get("opened"))) >= until:
                         continue
@@ -947,22 +949,26 @@ def kept_rows(data_dir: str, until: float | None = None) -> dict[str, dict[str, 
         except OSError:
             continue
         for w, r in mine.items():
-            best[w] = max(best.get(w, 0), int(r[1]))
             row = total.setdefault(w, {"wallet": w, "trades": 0, "wins": 0, "pnl": 0.0, "accounts": 0, "since": r[3]})
             row.update(trades=row["trades"] + int(r[0]), wins=row["wins"] + int(r[1]), pnl=row["pnl"] + r[2],
                        accounts=row["accounts"] + 1, since=min(row["since"], r[3]))
-    out = {w: {**row, "pnl": round(row["pnl"], 2), "since": int(row["since"])}
-           for w, row in total.items() if best.get(w, 0) >= KEPT_MIN_WINS}
-    # Добавленные владельцем из отобранных (06.12.2026) — после последнего удаления.
-    for w, t in added.items():
-        if ADDED.fullmatch(w) and t > removed.get(w, -1.0) and (until is None or t < until):
-            row = total.get(w) or {"wallet": w, "trades": 0, "wins": 0, "pnl": 0.0, "accounts": 0, "since": t}
-            out[w] = {**row, "pnl": round(row["pnl"], 2), "since": int(row["since"]), "manual": True}
+    out: dict[str, dict[str, Any]] = {}
+    for w, t in keep.items():
+        row = total.get(w) or {"wallet": w, "trades": 0, "wins": 0, "pnl": 0.0, "accounts": 0, "since": t}
+        out[w] = {**row, "pnl": round(row["pnl"], 2), "since": int(row["since"]), "manual": True}
     return out
 
 
+def banned(data_dir: str, until: float | None = None) -> frozenset[str]:
+    """Забаненные владельцем кандидаты (kept_banned.json: {кошелёк: когда мс},
+    пишет API; разбан — API убирает кошелёк из файла): не в отборе, не
+    опрашиваем, профиль не снимаем. until (мс, бэктест) — забаненные раньше."""
+    return frozenset(w for w, t in stamps(os.path.join(data_dir, "kept_banned.json")).items()
+                     if until is None or t < until)
+
+
 def stamps(path: str) -> dict[str, float]:
-    """Файл {кошелёк: когда мс} (kept_removed.json, kept_added.json — пишет API); нет или порча — пусто."""
+    """Файл {кошелёк: когда мс} (kept_removed.json, kept_added.json, kept_banned.json — пишет API); нет или порча — пусто."""
     try:
         with open(path, encoding="utf-8") as f:
             got = json.load(f)
@@ -982,6 +988,7 @@ class Kept:
         self._at = -math.inf
         self._sig: object = None
         self._rows: dict[str, dict[str, Any]] = {}
+        self._banned: frozenset[str] = frozenset()
 
     def _signature(self) -> object:
         def stamp(p: str) -> tuple[str, int, int] | None:
@@ -990,7 +997,7 @@ class Kept:
             except OSError:
                 return None
             return (p, st.st_mtime_ns, st.st_size)
-        return tuple(stamp(p) for p in [os.path.join(self.dir, "kept_removed.json"), os.path.join(self.dir, "kept_added.json"),
+        return tuple(stamp(p) for p in [*(os.path.join(self.dir, n) for n in ("kept_removed.json", "kept_added.json", "kept_banned.json")),
                                         *trade_files(self.dir)])
 
     def get(self) -> dict[str, dict[str, Any]]:
@@ -1003,12 +1010,17 @@ class Kept:
             sig = self._signature()
             if sig == self._sig:
                 return self._rows
-            self._sig, self._rows = sig, kept_rows(self.dir)
+            self._sig, self._rows, self._banned = sig, kept_rows(self.dir), banned(self.dir)
             with contextlib.suppress(OSError):
                 write_private(os.path.join(self.dir, "kept.json"), json.dumps(
                     {"at": int(now * 1000), "kept": sorted(self._rows.values(), key=lambda r: -r["pnl"])},
                     ensure_ascii=False).encode())
             return self._rows
+
+    def banned(self) -> frozenset[str]:
+        """Забаненные кандидаты сейчас (banned; пересчёт — вместе с get)."""
+        self.get()
+        return self._banned
 
 
 # ── бэктест: ночью и по кнопке, в этой службе (не в API) ─────────────────────
@@ -1513,6 +1525,8 @@ class Trader:
         self.picked: dict[str, list[float]] = {}    # отобранные фильтрами на эти сутки
         self.kept: Kept | None = None               # сохранённые трейдеры (общие на все счета службы)
         self._kept_keys: frozenset[str] = frozenset()
+        self._ban: frozenset[str] = frozenset()     # забаненные владельцем (Kept.banned) — не кандидаты
+        self._pick: tuple[int, dict[str, list[float]], dict[str, list[list[Any]]], int] | None = None   # отбор суток: начало, отобранные, шаги, кошельков
         self._logged: dict[str, float] = {}         # повторяющийся сбой → когда последний раз в журнал службы
         self._cl_n = 0                              # номер ордера процесса — в метке (cl_id)
         self.hl_down_at = 0                         # Hyperliquid не отвечает с (мс; 0 — отвечает)
@@ -2586,16 +2600,17 @@ class Trader:
     def refresh_leaders(self) -> None:
         """Трейдеры: отобранные на сутки — раз в сутки (UTC), по их сделкам за
         core.LEADER_DAYS до начала суток (core.pick_traders) — кандидаты (во
-        вкладку, до TOP_MAX, с профилем); торгуем — только с сохранёнными
-        (Kept: добавленные владельцем из отобранных и больше 3 сделок в плюс
-        с нами — правила владельца 06.12 и 03.12.2026) — как только список
-        сохранённых изменился. База не ответила — прежний отбор, повтор на
-        следующем шаге."""
+        вкладку, до TOP_MAX, с профилем), кроме забаненных владельцем (их не
+        опрашиваем и не показываем — правило владельца 06.12.2026); торгуем —
+        только с сохранёнными (Kept: добавленные владельцем из отобранных) —
+        как только список сохранённых или бан изменился. База не ответила —
+        прежний отбор, повтор на следующем шаге."""
         now = self.clock()
         day = now // core.DAY_MS
         kept = self.kept.get() if self.kept is not None else {}
+        ban = self.kept.banned() if self.kept is not None else frozenset()
         keys = frozenset(kept)
-        if day == self.leaders_day and keys == self._kept_keys:
+        if day == self.leaders_day and keys == self._kept_keys and ban == self._ban:
             return
         if day != self.leaders_day:
             start = day * core.DAY_MS
@@ -2603,23 +2618,29 @@ class Trader:
                 picked, funnel, wallets = self.sig.leaders(start)
             except (OSError, sqlite3.Error) as e:
                 self._log_once("leaders", f"[AUTO-LIVE] трейдеры не отобраны — {e}; повтор")
-                if keys == self._kept_keys:
+                if keys == self._kept_keys and ban == self._ban:
                     return
             else:
-                self.picked, self.leaders_day = picked, day
-                top = sorted(picked.items(), key=lambda kv: (-kv[1][1] / kv[1][0], -kv[1][0]))[:TOP_MAX]
-                self.st["leaders"] = {"day": start, "count": len(picked), "wallets": wallets, "funnel": funnel,
-                                      "top": [{"wallet": w, "trades": int(r[0]), "wins": int(r[1]), "pnl": round(r[2], 2),
-                                               "hold_h": round(r[3] / core.HOUR_MS, 1), **trader_card(r)} for w, r in top]}
+                self._pick, self.leaders_day = (start, picked, funnel, wallets), day
                 self.event(f"трейдеры на сутки: {len(picked)} из {wallets} кошельков (за {core.LEADER_DAYS} дней: "
                            + "; ".join(name for name, _, _ in core.trader_rules(start)) + ")")
                 self.event("отбор по шагам: " + " → ".join(f"{n} {k}" for n, k in funnel["steps"])
                            + "; если снять одно правило «залётных»: "
                            + ", ".join(f"без «{n}» — {k}" for n, k in funnel["without"]))
+        if self._pick is not None:
+            start, picked, funnel, wallets = self._pick
+            self.picked = {w: r for w, r in picked.items() if w not in ban}
+            top = sorted(self.picked.items(), key=lambda kv: (-kv[1][1] / kv[1][0], -kv[1][0]))[:TOP_MAX]
+            self.st["leaders"] = {"day": start, "count": len(self.picked), "banned": len(picked) - len(self.picked),
+                                  "wallets": wallets, "funnel": funnel,
+                                  "top": [{"wallet": w, "trades": int(r[0]), "wins": int(r[1]), "pnl": round(r[2], 2),
+                                           "hold_h": round(r[3] / core.HOUR_MS, 1), **trader_card(r)} for w, r in top]}
+        if ban != self._ban:
+            self.event(f"в бане владельца: {len(ban)} — не кандидаты, не опрашиваем")
         if keys != self._kept_keys:
             self.event("сохранённые трейдеры — торгуем только с ними: "
                        + (", ".join(f"{w[:10]}…" for w in sorted(keys)) or "нет — бот не входит, добавьте из отобранных"))
-        self._kept_keys = keys
+        self._kept_keys, self._ban = keys, ban
         # Торгуем только с сохранёнными (правило владельца 06.12.2026): отобранные
         # фильтром — кандидаты, владелец сохраняет лучших вручную. Порядок
         # сигналов — по его итогам за 30 дней, если он в отборе, иначе — по нашим с ним.

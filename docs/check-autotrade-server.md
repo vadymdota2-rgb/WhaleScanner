@@ -123,9 +123,9 @@ cd - >/dev/null
 import autotrade_live as lv
 want = {"SHORT_CONFIRM_MS": 60_000, "HL_DOWN_ALERT_MS": 180_000, "HOT_TTL_MS": 600_000, "SYNC_SEC": 15, "MATCH_TOL": 0.10, "COPY_WAIT_MS": 600_000, "SCAN_DEXES": ("", "xyz"), "MARGIN_FRAC": 0.05, "LEVERAGE": 10,
         "MAX_OPEN": 3, "SCAN_SEC": 12, "OPENS_KEEP": 12, "FEE_TTL": 86_400, "MAKER_WAIT_MS": 20_000, "COPY_CHASE": 0.006,
-        "COPY_MIN_STEP": 0.05, "COPY_POLL_SEC": 30, "KEPT_MIN_WINS": 4}
+        "COPY_MIN_STEP": 0.05, "COPY_POLL_SEC": 30}
 gone = [k for k in ("ON_LOG_KEEP", "DOWN_MS", "FRESH_MS", "ENTRY_WAIT_MS", "MAX_SLIP", "COPY_MAX_MARGIN", "COPY_MAX_HOLD_MS", "HOLD_WHY", "FILTERS", "LEADERS_ONLY", "WHALE_EXIT", "COPY", "TP", "CHASE", "MA_REQUIRED", "MIN_WHALE_USD",
-                    "COIN_PAUSE_MS", "LOSS_STREAK", "SIGNAL_MS", "WINDOW_MS") if hasattr(lv, k)]
+                    "COIN_PAUSE_MS", "LOSS_STREAK", "SIGNAL_MS", "WINDOW_MS", "KEPT_MIN_WINS") if hasattr(lv, k)]
 gone += [k for k in ("COPY_RISK", "copy_notional", "his_leverage", "STOP_PCT", "Rating", "Window", "ma_ok", "fixed_stop", "MA_BARS", "margin_share", "FLIP", "CLOSE_SHORT", "LIQ_SHORT", "liq_price", "COPY_MMR") if hasattr(lv.core, k)]
 assert not gone, f"прежних стратегий в коде быть не должно: {gone}"
 bad = {k: (getattr(lv, k), v) for k, v in want.items() if getattr(lv, k) != v}
@@ -158,7 +158,7 @@ EOF
 Ожидается «правила — как у владельца» (28.11.2026, ночь — копирование
 трейдеров; 29.11, 30.11, 03.12): трейдеры — как рейтинг Hyperliquid во вкладке,
 за 30 дней до начала суток (UTC), список раз в сутки: 5–200 закрытий (больше —
-бот), винрейт от 95 % (точно, без округления; 06.12, было 98), не забанен, не «залётный»
+бот), винрейт от 95 % (точно, без округления; 06.12, было 98), не забанен как бот, не «залётный»
 (торгует от 14 дней, полностью закрыл от 3 позиций — заходы, а не
 строки закрытий, — минимум в 2 разных днях, без ликвидаций, плюсы ≥ 2 ×
 минусы), не спасает позиции деньгами (доливы в убыток — не фильтр, 06.12),
@@ -166,8 +166,8 @@ ROI за 30 дней — от 10 % капитала, и
 каждую позицию закрывает полностью в течение 14 дней (06.12; было 7, потом
 10; сейчас нет открытой старше 14 дней); торгуем ТОЛЬКО с сохранёнными (06.12):
 отобранные — кандидаты, владелец сохраняет их во вкладке (kept_added.json) и
-удаляет (kept_removed.json); с кем у счёта больше 3 сделок в плюс — сохранён и
-так; сохранённые —
+удаляет (kept_removed.json), других правил сохранения нет; забаненных им
+кандидатов (kept_banned.json) не опрашиваем и не показываем; сохранённые —
 с Hyperliquid по кругу, пять кошельков в минуту (трейдеры с открытыми копиями
 на любом счёте — мимо круга, каждые 30 с: этот же ответ ведёт и копии);
 трейдер выпал из отбора, а его копия у счёта открыта — ведём до конца, его
@@ -221,13 +221,13 @@ try:
     kept = json.load(open(os.path.join(d, "kept.json"), encoding="utf-8")).get("kept", [])
 except (OSError, ValueError):
     kept = []
-print("сохранённые трейдеры (больше 3 сделок в плюс, мимо фильтров):",
+print("сохранённые трейдеры (добавил владелец, мимо фильтров):",
       [(k.get("wallet"), k.get("wins"), k.get("pnl")) for k in kept] or "нет")
 jan = st.get("janitor") or {}
 print("память службы:", jan.get("rss_mb"), "МБ (предел 550 — перезапуск), очистка",
       round((now - jan.get("at", now)) / 60000), "мин назад")
 lead = st.get("leaders") or {}
-print("трейдеров на сутки:", lead.get("count"), "из", lead.get("wallets"))
+print("трейдеров на сутки:", lead.get("count"), "из", lead.get("wallets"), "; в бане владельца:", lead.get("banned", 0))
 print("позиции бота (бумага, сторона, вход, объём, трейдер, его позиция, ликвидация OKX, выход):",
       [(o.get("inst"), "лонг" if o.get("side") == 1 else "шорт", o.get("px"), o.get("size"), o.get("wallet"),
         (o.get("copy") or {}).get("his_now"), o.get("liq"), (o.get("exit") or {}).get("why")) for o in st.get("opens", [])])

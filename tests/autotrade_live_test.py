@@ -3310,9 +3310,10 @@ class AccountsTest(Base):
 
 
 class KeptTest(Base):
-    """Сохранённые трейдеры (правило владельца 03.12.2026): больше 3 сделок в
-    плюс с трейдером на одном счёте — в списке навсегда, мимо фильтров;
-    статистика — по всем счетам; удалить — только владелец (kept_removed.json
+    """Сохранённые трейдеры — только добавленные владельцем (правило
+    владельца 06.12.2026: «других правил быть не должно»; прежнее «больше 3
+    сделок в плюс — сохраняем сами» снято): мимо фильтров; статистика — наши
+    сделки с ним по всем счетам; удалить — только владелец (kept_removed.json
     от API): после удаления считаются только новые сделки."""
 
     W, V = "0x" + "a" * 40, "0x" + "b" * 40
@@ -3322,31 +3323,51 @@ class KeptTest(Base):
         with open(os.path.join(home, "live", "trades.jsonl"), "a", encoding="utf-8") as f:
             f.write(json.dumps({"wallet": wallet, "pnl": pnl, "opened": opened, "coin": "BTC"}) + "\n")
 
+    def stamp(self, name: str, got: dict[str, int]) -> None:
+        with open(os.path.join(self.dir, name), "w", encoding="utf-8") as f:
+            json.dump(got, f)
+
     def test_kept_rows_by_account_and_manual_removal(self) -> None:
         friend = os.path.join(self.dir, "accounts", "0a1b2c3d")
         for i in range(4):
-            self.trade(self.dir, self.W, 5.0, 100 + i)     # свой счёт: 4 в плюс — сохранён
+            self.trade(self.dir, self.W, 5.0, 100 + i)     # свой счёт
             self.trade(friend, self.W, 1.0, 100 + i)       # и у друга — статистика по всем счетам
-        for i in range(3):
-            self.trade(self.dir, self.V, 5.0, 200 + i)     # 3 в плюс — мало
-            self.trade(friend, self.V, 5.0, 200 + i)       # и у друга 3: на одном счёте больше 3 — нет
-        self.trade(self.dir, self.V, -2.0, 300)
+            self.trade(self.dir, self.V, 5.0, 200 + i)     # 4 в плюс, но не сохранён владельцем — нет
         with open(os.path.join(self.dir, "live", "trades.jsonl"), "a", encoding="utf-8") as f:
             f.write("{мусор\n" + json.dumps({"wallet": "../x", "pnl": 9, "opened": 1}) + "\n")
+        self.assertEqual(lv.kept_rows(self.dir), {}, "сами не сохраняем — только владелец")
+        self.stamp("kept_added.json", {self.W: 50})
         got = lv.kept_rows(self.dir)
-        self.assertEqual(list(got), [self.W], "больше 3 сделок в плюс — на одном счёте")
-        self.assertEqual(got[self.W], {"wallet": self.W, "trades": 8, "wins": 8, "pnl": 24.0, "accounts": 2, "since": 100})
-        with open(os.path.join(self.dir, "kept_removed.json"), "w", encoding="utf-8") as f:
-            json.dump({self.W: 102}, f)
-        self.assertEqual(lv.kept_rows(self.dir), {}, "удалён владельцем — старые сделки не в счёт")
-        for i in range(3):
-            self.trade(self.dir, self.W, 5.0, 500 + i)
-        self.assertEqual(list(lv.kept_rows(self.dir)), [self.W], "после удаления — снова 4 новых в плюс (103 и 500–502)")
+        self.assertEqual(list(got), [self.W], "сохранил владелец")
+        self.assertEqual(got[self.W], {"wallet": self.W, "trades": 8, "wins": 8, "pnl": 24.0, "accounts": 2, "since": 100,
+                                       "manual": True})
+        self.stamp("kept_removed.json", {self.W: 102})
+        self.assertEqual(lv.kept_rows(self.dir), {}, "удалён владельцем")
+        self.stamp("kept_added.json", {self.W: 400})
+        self.trade(self.dir, self.W, -2.0, 500)
+        got = lv.kept_rows(self.dir)
+        self.assertEqual((got[self.W]["trades"], got[self.W]["wins"], got[self.W]["pnl"]), (3, 2, 4.0),
+                         "добавлен снова — сделки после удаления (103 свой и друга, 500)")
+
+    def test_ban_beats_saved_and_unban(self) -> None:
+        """Забаненный (kept_banned.json) — не сохранён, хоть и добавлен раньше;
+        разбан (API убрал из файла) — бан не действует."""
+        self.trade(self.dir, self.W, 5.0, 100)
+        self.stamp("kept_added.json", {self.W: 50, self.V: 50})
+        self.stamp("kept_banned.json", {self.W: 60})
+        self.assertEqual(list(lv.kept_rows(self.dir)), [self.V])
+        self.assertEqual(lv.banned(self.dir), {self.W})
+        self.assertEqual(lv.banned(self.dir, until=60), set(), "бэктест: забанен позже суток — ещё нет")
+        self.assertEqual(lv.banned(self.dir, until=61), {self.W})
+        self.stamp("kept_banned.json", {})
+        self.assertEqual(sorted(lv.kept_rows(self.dir)), [self.W, self.V])
+        self.assertEqual(lv.kept_rows(self.dir)[self.W]["trades"], 1)
 
     def test_kept_survives_friend_removal(self) -> None:
-        """Сохранён по сделкам друга, друга удалили — трейдер остаётся (его
-        сделки — в kept_history, их тоже считаем); пустой файл — не переносим."""
+        """Сохранённый, сделки с ним — у друга, друга удалили — статистика
+        остаётся (его сделки — в kept_history, их тоже считаем); пустой файл — не переносим."""
         friend = os.path.join(self.dir, "accounts", "0a1b2c3d")
+        self.stamp("kept_added.json", {self.W: 50, self.V: 50})
         for i in range(4):
             self.trade(friend, self.W, 2.0, 100 + i)
         empty = os.path.join(self.dir, "accounts", "1b2c3d4e")
@@ -3362,18 +3383,21 @@ class KeptTest(Base):
         with open(os.path.join(self.dir, lv.KEPT_HISTORY, "notes.txt"), "w", encoding="utf-8") as f:
             f.write("".join(json.dumps({"wallet": self.V, "pnl": 1, "opened": i}) + "\n" for i in range(5)))   # не .jsonl — не сделки
         got = lv.kept_rows(self.dir)
-        self.assertEqual(got, {self.W: {"wallet": self.W, "trades": 4, "wins": 4, "pnl": 8.0, "accounts": 1, "since": 100}})
+        self.assertEqual(got[self.W], {"wallet": self.W, "trades": 4, "wins": 4, "pnl": 8.0, "accounts": 1, "since": 100,
+                                       "manual": True})
+        self.assertEqual(got[self.V]["trades"], 0)
         self.assertNotEqual(kept._signature(), before, "история — в подписи: пересчёт")
 
     def test_kept_trader_bypasses_filters_and_kept_json(self) -> None:
         """Сохранённый — в трейдерах счёта, хоть фильтры его и не отобрали
         (сегодня у него нет сделок в базе); список — общий (Kept: раз в
-        минуту и только когда сделки изменились), в kept.json — для вкладки."""
+        минуту и только когда сделки или списки владельца изменились), в kept.json — для вкладки."""
         for i in range(4):
             self.trade(self.dir, self.W, 5.0, 100 + i)
         t = {"now": 1000.0}
         kept = lv.Kept(self.dir, clock=lambda: t["now"])
         tr = self.go()
+        self.save_trader(self.W)
         tr.kept = kept
         tr.step()
         self.assertIn(self.W, tr.leaders, "мимо фильтров")
@@ -3394,8 +3418,13 @@ class KeptTest(Base):
             t["now"] += lv.KEPT_SEC
             self.assertEqual(list(kept.get()), ["0xt"], "удалённый — без него; сохранённый владельцем — на месте")
             self.assertEqual(rows.call_count, 1)
+            self.stamp("kept_banned.json", {"0xt": 10**15})
+            t["now"] += lv.KEPT_SEC
+            self.assertEqual(kept.banned(), {"0xt"}, "бан — в подписи: пересчёт")
+            self.assertEqual(rows.call_count, 2)
         self.step(tr)
         self.assertNotIn(self.W, tr.leaders, "владелец удалил — с ним не торгуем")
+        self.assertNotIn("0xt", tr.leaders, "забанен — не торгуем")
 
     def test_new_kept_same_day_no_new_pick(self) -> None:
         """Сохранённый появился в те же сутки — в трейдерах сразу, а отбор на
@@ -3406,8 +3435,7 @@ class KeptTest(Base):
         tr.kept = kept
         tr.step()
         self.assertNotIn(self.W, tr.leaders)
-        for i in range(4):
-            self.trade(self.dir, self.W, 5.0, 100 + i)
+        self.save_trader(self.W)
         t["now"] += lv.KEPT_SEC
         with mock.patch.object(tr.sig, "leader_results", wraps=tr.sig.leader_results) as got:
             tr.step()
@@ -3415,24 +3443,32 @@ class KeptTest(Base):
             self.assertEqual(got.call_count, 0, "в те же сутки — без нового отбора")
 
     def test_backtest_takes_kept_traders_too(self) -> None:
-        """Бэктест — те же трейдеры, что у бота: и сохранённые."""
+        """Бэктест — те же трейдеры, что у бота: и сохранённые, без забаненных."""
         import autotrade_replay as rp
         for i in range(4):
             self.trade(self.dir, self.W, 5.0, 100 + i)
+        self.stamp("kept_added.json", {self.W: 50})
         make_db(self.db, [])
         a = rp.parser().parse_args(["--db", self.db, "--out", os.path.join(self.dir, "out"), "--live-dir",
                                     os.path.join(self.dir, "live")])
         r = rp.Replay(a, lambda _p: None)
-        r.pick(self.now)
-        self.assertIn(self.W, r.leaders)
+        with mock.patch.object(rp.core, "pick_traders", return_value={self.V: [5.0, 5.0, 1.0, 0.0]}):
+            r.pick(self.now)
+            self.assertEqual(sorted(r.leaders), [self.W, self.V])
+            day = self.now // lv.core.DAY_MS * lv.core.DAY_MS
+            self.stamp("kept_banned.json", {self.V: day})
+            r.pick(self.now)
+            self.assertEqual(sorted(r.leaders), [self.W, self.V], "забанен в эти сутки — в бэктесте этих суток ещё нет")
+            r.pick(day + lv.core.DAY_MS)
+            self.assertEqual(sorted(r.leaders), [self.W], "забанен до суток — не в отборе бэктеста")
         # Только прошлое: сделки, закрытые в эти сутки или позже, — не в счёт сохранённых.
         with open(os.path.join(self.dir, "live", "trades.jsonl"), "w", encoding="utf-8") as f:
             for i in range(4):
                 f.write(json.dumps({"wallet": self.W, "pnl": 5.0, "opened": self.now - 10, "closed": self.now + i,
                                     "coin": "BTC"}) + "\n")
-        self.assertEqual(lv.kept_rows(self.dir, until=self.now), {})
-        self.assertIn(self.W, lv.kept_rows(self.dir, until=self.now + 4))
-        self.assertIn(self.W, lv.kept_rows(self.dir), "без until — все (служба)")
+        self.assertEqual(lv.kept_rows(self.dir, until=self.now)[self.W]["trades"], 0)
+        self.assertEqual(lv.kept_rows(self.dir, until=self.now + 4)[self.W]["trades"], 4)
+        self.assertEqual(lv.kept_rows(self.dir)[self.W]["trades"], 4, "без until — все (служба)")
 
 
 class BacktestServiceTest(unittest.TestCase):
