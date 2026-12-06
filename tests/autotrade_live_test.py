@@ -356,7 +356,10 @@ class Base(unittest.TestCase):
     def save_trader(self, wallet: str) -> None:
         """Владелец сохранил трейдера (kept_added.json — как пишет API)."""
         path = os.path.join(self.dir, "kept_added.json")
-        added = json.load(open(path, encoding="utf-8")) if os.path.exists(path) else {}
+        added = {}
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                added = json.load(f)
         added[wallet] = self.now - 1
         with open(path, "w", encoding="utf-8") as f:
             json.dump(added, f)
