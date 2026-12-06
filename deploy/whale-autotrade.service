@@ -38,9 +38,9 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 SystemCallArchitectures=native
 CapabilityBoundingSet=
 LockPersonality=yes
-# Служба торгует (~100 МБ) и считает бэктест ночью (до 1200 МБ, сам себя
-# останавливает) — у неё свой предел, API это не задевает.
-MemoryMax=1792M
+# Служба торгует (~100 МБ; с 500 счетами друзей — до RSS_MAX_MB 550, дальше
+# сама перезапускается); бэктест удалён (06.12.2026) — свой предел, API это не задевает.
+MemoryMax=768M
 
 [Install]
 WantedBy=multi-user.target

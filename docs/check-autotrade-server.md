@@ -11,19 +11,15 @@
   он удаляется.
 
 В модуле — реальная торговля на OKX (служба `whale-autotrade`, ключи — только
-в `/etc/whale-autotrade.env`, root 600), бэктест-повтор по тем же правилам и
-закрытая вкладка владельца.
+в `/etc/whale-autotrade.env`, root 600) и закрытая вкладка владельца. Бэктеста
+нет — удалён 06.12.2026 (правило владельца: «с него толку 0»).
 
 Части модуля:
-- `~/WhaleScanner/tools/autotrade_replay.py` — бэктест: сделки отобранных трейдеров, наложенные на бота —
-  по их ценам; трейдеры — на каждые сутки периода по 30 дням до них, без
-  будущего (его запускает служба ночью и по кнопке);
-- `~/WhaleScanner/tools/autotrade_core.py` — общее торговли и бэктеста (база только на чтение, отбор трейдеров, размер копии);
+- `~/WhaleScanner/tools/autotrade_core.py` — правила (база только на чтение, отбор трейдеров, размер копии, учёт OKX);
 - `~/WhaleScanner/tools/autotrade_live.py` — служба `whale-autotrade`:
-  реальная торговля на OKX и пересчёт бэктеста (ночью и по кнопке) — со
-  своим пределом памяти, не в API;
+  реальная торговля на OKX — со своим пределом памяти, не в API;
 - `~/WalletTracker/wt_autotrade.py` — в API только кнопки «Старт», «Стоп»,
-  «Пересчитать» (файлы-запросы) и показ состояния; процессов не запускает;
+  сохранённые и бан (файлы-запросы) и показ состояния; процессов не запускает;
 - `~/WalletTracker/whale_api.py` — маршруты `/api/owner/autotrade…`;
 - `~/WalletTracker/wt_hl_budget.py`, `wt_okx_budget.py` — общий учёт запросов
   Hyperliquid и OKX сервера (автоторговля — в первую очередь);
@@ -43,10 +39,10 @@ export PYTHONDONTWRITEBYTECODE=1        # никакого __pycache__ в кат
 ## 1. Версии — дошёл ли автодеплой
 
 ```bash
-git -C ~/WhaleScanner log --oneline -1     # ожидается «Жёсткая ревизия: бэктест отбирает трейдеров на каждые сутки, без будущего» или новее
-git -C ~/WalletTracker log --oneline -1    # ожидается «Бэктест: отбор трейдеров — на каждые сутки, без будущего (вкладка)» или новее
+git -C ~/WhaleScanner log --oneline -1     # ожидается «Бэктест удалён …» или новее
+git -C ~/WalletTracker log --oneline -1    # ожидается «Автоторговля: бэктест удалён …» или новее
 systemctl show whale-autotrade -p ActiveEnterTimestamp   # служба перезапускается сама, когда меняется её код
-git -C ~/WhaleScanner log -1 --format=%ci -- tools/autotrade_live.py tools/autotrade_core.py tools/autotrade_replay.py
+git -C ~/WhaleScanner log -1 --format=%ci -- tools/autotrade_live.py tools/autotrade_core.py
 git -C ~/WhaleScanner status --short | head; git -C ~/WalletTracker status --short | head   # изменённых файлов нет (?? — данные бота, это нормально)
 systemctl is-active whale-api; systemctl show whale-api -p ActiveEnterTimestamp
 git -C ~/WalletTracker log -1 --format=%ci
@@ -68,25 +64,25 @@ systemctl show whale-autotrade -p ActiveState -p MemoryMax -p MemoryCurrent -p N
 ```
 
 Ожидается: у `whale-api` — `ProtectHome=read-only`, в `ReadWritePaths` есть
-`/home/<пользователь>/WalletTracker`, `MemoryMax` ≈ 1,5 ГБ, и бэктест в ней
-больше не идёт. У `whale-autotrade` — `MemoryMax` ≈ 1,75 ГБ (1 879 048 192);
-если 384 МБ — служба поставлена старой установкой, бэктест в ней не
-запустится (вкладка скажет «переустановите»), владельцу —
-`sudo bash /home/vadymdota2/WhaleScanner/tools/autotrade-install.sh` (ключ не спросит —
-он уже есть).
+`/home/<пользователь>/WalletTracker`, `MemoryMax` ≈ 1,5 ГБ. У
+`whale-autotrade` — `MemoryMax` 768 МБ (805 306 368) после переустановки; старая
+установка — 1,75 ГБ (запас бэктеста, больше не нужен): это не ошибка, служба
+работает и так; уменьшить — владельцу `sudo bash
+/home/vadymdota2/WhaleScanner/tools/autotrade-install.sh` (ключ не спросит — он уже
+есть). `MemoryCurrent` — обычно 100–300 МБ.
 
 ## 3. Тесты — во временной копии
 
-Торговля, бэктест, правила кода и фаззинг (без сети, ключей и денег; база —
+Торговля, правила кода и фаззинг (без сети, ключей и денег; база —
 синтетическая; всё — во временной копии, каталоги бота не трогаются):
 
 ```bash
 mkdir -p "$T/ws/tools" "$T/ws/tests"
-cp ~/WhaleScanner/tools/autotrade_live.py ~/WhaleScanner/tools/autotrade_core.py ~/WhaleScanner/tools/autotrade_replay.py "$T/ws/tools/"
+cp ~/WhaleScanner/tools/autotrade_live.py ~/WhaleScanner/tools/autotrade_core.py "$T/ws/tools/"
 cp ~/WhaleScanner/tests/autotrade_*_test.py ~/WhaleScanner/tests/hl_budget_cases.json ~/WhaleScanner/tests/okx_budget_cases.json "$T/ws/tests/"
 cp -r ~/WhaleScanner/deploy "$T/ws/"
 cd "$T/ws"
-for t in live live_security live_props replay core live_edges policy fuzz; do
+for t in live live_security live_props core live_edges policy fuzz; do
   echo "== $t"; nice -n 19 python3 "tests/autotrade_${t}_test.py" 2>&1 | tail -n 3
 done
 cd - >/dev/null
@@ -122,10 +118,11 @@ cd - >/dev/null
 (cd "$T/ws/tools" && python3 - <<'EOF'
 import autotrade_live as lv
 want = {"SHORT_CONFIRM_MS": 60_000, "HL_DOWN_ALERT_MS": 180_000, "HOT_TTL_MS": 600_000, "SYNC_SEC": 15, "MATCH_TOL": 0.10, "COPY_WAIT_MS": 600_000, "SCAN_DEXES": ("", "xyz"), "MARGIN_FRAC": 0.05, "LEVERAGE": 10,
-        "MAX_OPEN": 3, "SCAN_SEC": 12, "OPENS_KEEP": 12, "FEE_TTL": 86_400, "MAKER_WAIT_MS": 20_000, "COPY_CHASE": 0.006,
+        "MAX_OPEN": 3, "SCAN_SEC": 12, "OPENS_KEEP": 12, "MAKER_WAIT_MS": 20_000, "COPY_CHASE": 0.006,
         "COPY_MIN_STEP": 0.05, "COPY_POLL_SEC": 30}
 gone = [k for k in ("ON_LOG_KEEP", "DOWN_MS", "FRESH_MS", "ENTRY_WAIT_MS", "MAX_SLIP", "COPY_MAX_MARGIN", "COPY_MAX_HOLD_MS", "HOLD_WHY", "FILTERS", "LEADERS_ONLY", "WHALE_EXIT", "COPY", "TP", "CHASE", "MA_REQUIRED", "MIN_WHALE_USD",
-                    "COIN_PAUSE_MS", "LOSS_STREAK", "SIGNAL_MS", "WINDOW_MS", "KEPT_MIN_WINS") if hasattr(lv, k)]
+                    "COIN_PAUSE_MS", "LOSS_STREAK", "SIGNAL_MS", "WINDOW_MS", "KEPT_MIN_WINS",
+                    "Backtests", "BT_MEM_MB", "next_run", "FEE_TTL") if hasattr(lv, k)]
 gone += [k for k in ("COPY_RISK", "copy_notional", "his_leverage", "STOP_PCT", "Rating", "Window", "ma_ok", "fixed_stop", "MA_BARS", "margin_share", "FLIP", "CLOSE_SHORT", "LIQ_SHORT", "liq_price", "COPY_MMR") if hasattr(lv.core, k)]
 assert not gone, f"прежних стратегий в коде быть не должно: {gone}"
 bad = {k: (getattr(lv, k), v) for k, v in want.items() if getattr(lv, k) != v}
@@ -290,8 +287,7 @@ PY
 уже закрыл, развернулся или закрыл 90 %; `own_open` — все 3 стойла заняты другими трейдерами; `slot_full` — стойло трейдера
 занято его позициями целиком; `own_same` — на бумаге уже позиция бота;
 `illiquid` — неликвидная крипта (оборот OKX за сутки меньше 3 млн $);
-`manual_same` — на бумаге ваша позиция; в бэктесте `missed_exit` — его
-выход не попал в базу (вышли на его следующей сделке); `market` —
+`manual_same` — на бумаге ваша позиция; `market` —
 ключу закрыт рынок; `blocked` — OKX не даёт торговать бумагой; `unverified`,
 `own_unknown`, `entering`, `unconfirmed` — бот ждёт сверку счёта;
 `limit_miss` — рыночный ордер входа не исполнился (биржа сняла без сделки); `net` — OKX не ответил (сеть, перегрузка, частота) до ордера или отказал по частоте: сигнал ждёт, повтор на следующем шаге, бумага не исключается; `no_inst`, `other_asset`,
@@ -399,74 +395,27 @@ PY
 отобранных (новые сутки — за ~минуту на трейдера). Кошельки — только
 первые 10 знаков.
 
-## 5. Бэктест руками — не запускать
+## 5. Бэктеста нет — его файлы убраны
 
-Его считает служба ночью и по кнопке «Пересчитать сейчас» (шаг 6); второй
-прогон рядом — лишняя память и запросы к OKX.
-
-## 6. Ночной пересчёт, кнопки и итог во вкладке
+Бэктест удалён (06.12.2026). Служба сама убирает его прежние файлы раз в 10
+минут (`BACKTEST_LEFTOVERS`) и процессов не запускает:
 
 ```bash
 D=~/WalletTracker/autotrade_data
-ls -la "$D" "$D/latest" 2>/dev/null
+ls -d "$D/latest" "$D/prev" "$D/run" "$D/cache" "$D/last_run.log" "$D/backtest_status.json" "$D/run.request" 2>/dev/null \
+  || echo "файлов бэктеста нет"   # через 10 минут после обновления — ожидается это
+pgrep -af 'autotrade_(replay|backtest)' || echo "процессов бэктеста нет"
 cat "$D/switch.json" 2>/dev/null || echo "switch.json нет — модуль выключен («Старт» не нажимали)"
-tail -n 20 "$D/last_run.log" 2>/dev/null
-cat "$D/backtest_status.json" 2>/dev/null           # running, started, finished, error, next, progress
-cat "$D/run/progress.json" 2>/dev/null              # ход идущего пересчёта: stage, done/total, trades, requests
 journalctl -u whale-api --since "-2 day" --no-pager | grep '\[AUTO\]' | tail -n 20
 journalctl -u whale-autotrade --since "-1 day" --no-pager | grep -v -iE 'key|secret|pass' | tail -n 30
 journalctl -k --since "-1 day" --no-pager | grep -iE 'oom|killed process' | tail -n 5   # ожидается пусто
-pgrep -af 'autotrade_(replay|backtest)' || echo "пересчёт сейчас не идёт"
-for p in $(pgrep -f 'autotrade_(replay|backtest)'); do ps -o pid,ni,rss,etime,cmd -p "$p"; done   # NI 19, RSS < 1 ГБ
 ```
 
 Что искать в журнале:
 - после «Старт» — `[AUTO] старт (владелец)` и `switch.json` с `"on": true`;
 - `[AUTO] старт: не записать …` — каталог закрыт на запись — **доложить сразу**;
-- `[AUTO] бэктест: …` — сбой прогона, причина — в строке и в `last_run.log`;
 - `[AUTO] чужой запрос` — кто-то, кроме владельца, стучался во вкладку
   (номер чата — доложить).
-
-Итог, который видит вкладка:
-
-```bash
-python3 - <<'EOF'
-import json, os, time
-p = os.path.expanduser("~/WalletTracker/autotrade_data/latest/summary.json")
-if not os.path.exists(p):
-    raise SystemExit("итога ещё нет")
-s = json.load(open(p, encoding="utf-8"))
-if "last" not in s:
-    raise SystemExit("итог прежней сетки — нужен «Пересчитать сейчас» во вкладке (это делает владелец)")
-f, z = s["full"], s["sizing"]
-print("посчитан:", time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(s["generated_at"])))
-print("вердикт:", "правила окупаются" if s["verdict"] else "пока не окупаются")
-print("капитал:", z["deposit"], "→", z["deposit_end"], "$, плечо", z["leverage"], "×, маржа не больше", z["max_margin_pct"], "%")
-print("сигналы:", s["skips"], "| запросов к OKX (ставки фандинга):", s["data"]["requests"],
-      "| сбоев:", s["data"]["errors"])
-print("весь период: сделок", f["trades"], "| винрейт", f["win_pct"], "% | итог", f["net"], "$ | PF", f["pf"],
-      "| просадка", f["max_dd"], "$ | сделок в день", s["per_day"])
-print("последняя четверть:", s["last"])
-print("выходы:", [(g["key"], g["trades"], g["net"]) for g in s["by_exit"]])
-print("трейдеры:", [(g["key"][:10], g["trades"], g["net"]) for g in s["by_wallet"][:10]])
-print("открытые позиции модели:", s["active"] or "нет")
-days = (s.get("leaders") or {}).get("days") or []
-print("отбор трейдеров: суток", len(days), "| в среднем за сутки", round(sum(d[1] for d in days) / max(1, len(days)), 1))
-if len(days) <= 1:
-    print("ИТОГ ПРЕЖНЕГО ОТБОРА («как у бота сегодня» — завышен: отбор по тому же отрезку) — нужен «Пересчитать сейчас»")
-try:
-    b = json.load(open(os.path.expanduser("~/WalletTracker/autotrade_data/backtest_status.json"), encoding="utf-8"))
-    if b.get("finished") and b.get("started"):
-        print("последний пересчёт шёл", round((b["finished"] - b["started"]) / 60), "мин (предел — 6 ч)")
-except (OSError, ValueError):
-    pass
-print("фандинг:", s.get("funding"), "$ | комиссия тейкера:", z["fee_taker_pct"], "% | режим маржи:", z.get("margin_mode"))
-if "venue" in s or "fee_maker_pct" in z:
-    print("итог прежней версии (свечи OKX, наша ликвидация) — нужен «Пересчитать сейчас»")
-EOF
-```
-
-Отчёт целиком — `cat "$D/latest/report.txt"`.
 
 ## 7. Закрытость вкладки
 
@@ -485,8 +434,8 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8090/api/owner
 cd ~/WhaleScanner
 grep -rnE 'OKX_(API_KEY|SECRET|PASSPHRASE)' --include=*.cpp --include=*.h --include=*.py . ~/WalletTracker/wt_autotrade.py | grep -v 'tools/autotrade_live.py' || echo "ключи читает только служба торговли (из окружения)"
 grep -nE '/api/v5/(trade|account)' tools/autotrade_live.py | head -3   # торговые адреса OKX — только здесь
-grep -noE 'https://[a-z0-9./-]+' tools/autotrade_core.py tools/autotrade_replay.py | sort -u   # только www.okx.com (публичное)
-grep -nE '/api/v5/(trade|account|asset)' tools/autotrade_core.py tools/autotrade_replay.py || echo "у бэктеста торговых и счётных адресов OKX нет"
+grep -noE 'https://[a-z0-9./-]+' tools/autotrade_core.py | sort -u   # только www.okx.com (адрес по умолчанию)
+grep -nE '/api/v5/(trade|account|asset)' tools/autotrade_core.py || echo "в ядре торговых и счётных адресов OKX нет"
 stat -c '%U %a' /etc/whale-autotrade.env 2>/dev/null || echo "/etc/whale-autotrade.env нет"   # если есть — root 600, не открывать
 ```
 
@@ -508,10 +457,10 @@ find "$D/accounts" -name key.inbox -mmin +1 2>/dev/null | head   # ожидае�
 журнале строка «общий учёт … недоступен»: доложить). Содержимое ключей не
 открывать.
 
-## 9. Отчёт и кеш — не в каталоге бота
+## 9. В каталоге бота — ничего от модуля
 
 ```bash
-ls -la ~/WhaleScanner | grep -iE 'autotrade|report\.txt|summary\.json|candles_' || echo "в каталоге бота файлов бэктеста нет"
+ls -la ~/WhaleScanner | grep -iE 'autotrade|report\.txt|summary\.json|candles_' || echo "в каталоге бота файлов модуля нет"
 ```
 
 ## 10. Уборка
@@ -527,8 +476,7 @@ rm -rf "$T"
 1. Версии обоих репозиториев и время перезапуска API; дошёл ли автодеплой.
 2. Ограничения службы (ProtectHome, ReadWritePaths, MemoryMax) — хватает ли
    модулю прав на запись и памяти.
-3. Тесты: торговля, атаки, свойства, повтор, общее и объём (время и пик
-   памяти), крайние случаи, правила кода, фаззинг; модуль API, учёт HL и
+3. Тесты: торговля, атаки, свойства, общее, крайние случаи, правила кода, фаззинг; модуль API, учёт HL и
    OKX, правила кода API, договор с вкладкой (или «node нет») — прошли ли.
 4. Правила в коде — «как у владельца» или расхождения.
 5. Служба торговли (шаг 4а): жива ли, ошибка, ключ OKX, капитал; сколько
@@ -542,18 +490,11 @@ rm -rf "$T"
    Заходы (шаг 4г) — все строки вывода; профили трейдеров (шаг 4д).
    Счета друзей: у каждого — жив ли, ошибка, капитал, позиции, ликвидация
    ближе 10 %.
-6. Ночной пересчёт: включён ли модуль, когда был последний, идёт ли сейчас
-   (память, приоритет), сбои из `last_run.log` и строки `[AUTO]`.
-7. Итог во вкладке: отбор — на каждые сутки (суток в отборе, в среднем
-   трейдеров) или итог прежнего отбора (завышен — нужен пересчёт); сколько
-   шёл последний пересчёт; вердикт; капитал на начало и конец; общая статистика
-   (сделок, винрейт, итог, PF, просадка, сделок в день); последняя четверть;
-   пропуски сигналов (в т. ч. `illiquid`); выходы по причинам (трейдер вышел,
-   трейдер ликвидирован, стоп-кран; своей ликвидации в бэктесте нет); итог
-   по трейдерам; открытая позиция модели.
-8. Вкладка закрыта (коды ответа без подписи); чужие запросы — есть или нет.
-9. Ключи — только у службы торговли (root 600), в коде их нет; у бэктеста —
-   только публичное API OKX; в каталоге бота файлов бэктеста нет.
+6. Бэктеста нет (шаг 5): его файлов и процессов нет (через 10 минут после
+   обновления); строки `[AUTO]` журнала API.
+7. Вкладка закрыта (коды ответа без подписи); чужие запросы — есть или нет.
+8. Ключи — только у службы торговли (root 600), в коде их нет; в каталоге
+   бота файлов модуля нет.
    Счета друзей: `accounts.json` (только id и имена), у каждого
    `accounts/<id>/key.vault` (600, зашифрован), `key.inbox` — нет (служба
    стирает сразу; висит дольше минуты — сообщить), `key.next` (600,
@@ -562,6 +503,6 @@ rm -rf "$T"
    ошибка и капитал (нет ключа хранилища — там ошибка «нет
    AUTOTRADE_VAULT_KEY»; /etc/whale-autotrade.env не открывать, sudo — нет);
    сами ключи и содержимое хранилища не открывать и не выводить.
-10. Права на файлы модуля (шаг 8а): состояние и ключи — 600, входящий ключ
+9. Права на файлы модуля (шаг 8а): состояние и ключи — 600, входящий ключ
    не висит; учёт бюджетов открывается API.
-11. Что не так — отдельным списком, с точной строкой из журнала.
+10. Что не так — отдельным списком, с точной строкой из журнала.

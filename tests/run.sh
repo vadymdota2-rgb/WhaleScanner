@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Проверки бота, которым не нужна сеть: транзакции базы биткоина, кнопки по
-# типу чата, оплата Премиума и бэктест автокопирования. Журнал бота во время
+# типу чата, оплата Премиума и автокопирование. Журнал бота во время
 # проверки — в файл: на экран он выходит, только если проверка провалилась.
 #
 #   bash tests/run.sh                  # быстрые проверки
@@ -56,7 +56,6 @@ run premium_test
 python3 tests/premium_policy.py
 python3 tests/safe_http_test.py
 python3 tests/autotrade_core_test.py
-python3 tests/autotrade_replay_test.py
 python3 tests/autotrade_live_test.py
 python3 tests/autotrade_live_security_test.py
 python3 tests/autotrade_live_props_test.py

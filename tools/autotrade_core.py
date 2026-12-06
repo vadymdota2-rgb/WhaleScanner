@@ -1,7 +1,8 @@
 # © 2026 Wallet Tracker. Все права защищены — см. LICENSE.
-"""Общее для торговли (autotrade_live.py) и бэктеста (autotrade_replay.py):
-база бота только на чтение, коды сделок, имя бумаги на OKX, отбор
-трейдеров, размер копии, публичный запрос к OKX, предел памяти.
+"""Правила торговли (autotrade_live.py) отдельно от службы: база бота только
+на чтение, коды сделок, имя бумаги на OKX, отбор трейдеров, размер копии,
+общий учёт публичных запросов OKX, транспорт к биржам. Бэктест удалён
+(правило владельца 06.12.2026: «с него толку 0»).
 """
 from __future__ import annotations
 
@@ -13,8 +14,6 @@ import re
 import sqlite3
 import ssl
 import time
-import urllib.error
-import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterable
 from decimal import Decimal, InvalidOperation
@@ -57,7 +56,6 @@ def is_perp(coin: str) -> bool:
 # неликвидные монеты на крипте»): крипта — основная площадка Hyperliquid (не
 # HIP-3: акции, золото — xyz:…); новую позицию открываем, только если оборот
 # монеты на OKX ({монета}-USDT-SWAP) за 24 часа — от MIN_VOLUME_USD.
-# Бэктест — оборот прошлых суток UTC по дневным свечам OKX.
 # Правило владельца 06.12.2026: порог ниже (было 10 млн $), но разумно —
 # вход по рынку не больше MAX_VOLUME_SHARE суточного оборота монеты (больше —
 # позиция урезается до него): на 3 млн $ — до 3 000 $, на 100 млн $ — до 100 000 $.
@@ -85,8 +83,8 @@ def okx_candidate(coin: str) -> tuple[str, float]:
     return (OKX_ALIASES.get(base, base) if ":" in coin else base), 1.0
 
 
-# Трейдеры для копирования (правила владельца 29.11.2026) — торговля и
-# бэктест. Отбор — как рейтинг Hyperliquid во вкладке
+# Трейдеры для копирования (правила владельца 29.11.2026) — кандидаты
+# торговли (торгуем только с сохранёнными владельцем, 06.12.2026). Отбор — как рейтинг Hyperliquid во вкладке
 # (Wallet-Tracker whale_api.load_perp_rank): сделка — каждая строка закрытия
 # (closed_pnl не 0, flat или код 3–7), плюсовая — closed_pnl > 0;
 # от TRADER_MIN_TRADES до TRADER_MAX_TRADES сделок (больше — бот), винрейт
@@ -363,14 +361,10 @@ def copy_size(avail: float, notional: float, lev: float, acct: float, margin: fl
     return avail * min(ISO_MAX_SHARE, m / acct), ours
 
 
-def safe_name(name: str) -> str:
-    return re.sub(r"[^A-Za-z0-9_-]", "_", name)
-
-
 # ── публичные запросы OKX с сервера: торговле — в первую очередь ───────────
 # Правило владельца 05.12.2026: «так же в приоритете запросы на OKX для
 # автоторговли». Публичный API OKX ограничен на адрес сервера и на каждый
-# путь отдельно (за 2 секунды); его делят служба торговли, ночной бэктест и
+# путь отдельно (за 2 секунды); его делят служба торговли и
 # API Wallet-Tracker (цены токенов, каталоги, фандинг). Приватные запросы
 # (ордера, позиции) ограничены на ключ — их делить не с кем. Учёт — общий
 # файл okx_budget.json в каталоге модуля под flock:
@@ -394,7 +388,7 @@ OKX_TRADE_PATHS = frozenset({"/api/v5/market/ticker", "/api/v5/public/instrument
 OKX_ALIVE_MS = 120_000
 OKX_BUDGET_FILE = "okx_budget.json"
 OKX_PATH = re.compile(r"/api/v5/[a-z0-9/-]{1,64}")
-okx_budget_path: str | None = None   # файл учёта (служба и бэктест — в каталоге модуля); None — без учёта
+okx_budget_path: str | None = None   # файл учёта (служба — в каталоге модуля); None — без учёта
 
 
 def _cnt(v: object) -> int | None:
@@ -475,21 +469,6 @@ def okx_take(path: str, ep: str, trade: bool, now_ms: int | None = None) -> bool
     return ledger_update(path, fn)
 
 
-def okx_wait(ep: str, tries: int = 40, pause: float = 0.25) -> bool:
-    """Бэктест (не торговля): ждать места по пути ep в общем учёте — до
-    tries × pause секунд (окно — 2 с, место освобождается быстро). → можно
-    ли запрос; учёта нет — можно (как до общего учёта); не дождался —
-    нельзя: запроса нет, бэктест берёт кеш (как при сбое сети), а
-    торговле её место остаётся."""
-    if okx_budget_path is None:
-        return True
-    for _ in range(tries):
-        if okx_take(okx_budget_path, ep, False) is not False:
-            return True
-        time.sleep(pause)
-    return False
-
-
 # ── транспорт: напрямую, без перенаправлений, TLS не старше 1.2 ──────────────
 
 def tls_context() -> ssl.SSLContext:
@@ -503,62 +482,8 @@ def tls_context() -> ssl.SSLContext:
     return ctx
 
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Перенаправление — отказ (взломанный или подменённый ответ не уведёт
-    запрос на чужой или внутренний адрес)."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
-        raise urllib.error.URLError(f"перенаправление на {urllib.parse.urlsplit(newurl).netloc} — отказ")
-
-
 def direct_opener(no_redirect: urllib.request.HTTPRedirectHandler) -> urllib.request.OpenerDirector:
     """«Открывалка» к биржам: прокси из окружения не берётся (пустой
     ProxyHandler), перенаправления — отказ (no_redirect), TLS — tls_context."""
     return urllib.request.build_opener(urllib.request.ProxyHandler({}), no_redirect,
                                        urllib.request.HTTPSHandler(context=tls_context()))
-
-
-OPENER = direct_opener(NoRedirect())
-
-
-def okx_public(path: str, params: dict[str, Any]) -> object:
-    """GET публичного API OKX (ключ не нужен) → data; ошибка OKX — None.
-    Сначала — общий учёт OKX сервера (торговле — в первую очередь): места
-    не дождались — тоже None, без запроса."""
-    if not okx_wait(path):
-        return None
-    url = OKX_API + path + "?" + urllib.parse.urlencode(params)
-    # Без своего User-Agent OKX отвечает 403 стандартному urllib.
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; backtest)"})
-    with OPENER.open(req, timeout=20) as r:
-        try:
-            got = json.loads(r.read(16 << 20))
-        except (ValueError, RecursionError):   # не JSON или сверхглубокая вложенность — как ошибка OKX
-            return None
-    return got.get("data") if isinstance(got, dict) and str(got.get("code")) == "0" else None
-
-
-def limit_memory(mb: int) -> None:
-    """Жёсткий предел памяти процесса (RLIMIT_AS): дальше — MemoryError и
-    понятный выход, а не съеденная память сервера, где живут бот и API."""
-    if mb <= 0:
-        return
-    import resource  # noqa: PLC0415 — только Unix; нужен лишь при пределе памяти
-    cap = mb * 1024 * 1024
-    _soft, hard = resource.getrlimit(resource.RLIMIT_AS)
-    if hard != resource.RLIM_INFINITY:
-        cap = min(cap, hard)
-    resource.setrlimit(resource.RLIMIT_AS, (cap, hard))
-
-
-def out_of_memory(e: BaseException, capped: bool) -> bool:
-    """Упёрлись в предел памяти? Python говорит MemoryError, но SQLite на
-    нехватке памяти — по-разному в разных сборках: sqlite3.Error «out of
-    memory» или SystemError (функция вернула ошибку без исключения — так
-    падает модуль sqlite3, когда malloc отказал). SystemError считаем
-    нехваткой только под пределом памяти: без него это настоящая ошибка."""
-    if isinstance(e, MemoryError):
-        return True
-    if isinstance(e, sqlite3.Error) and "memory" in str(e).lower():
-        return True
-    return capped and isinstance(e, SystemError)

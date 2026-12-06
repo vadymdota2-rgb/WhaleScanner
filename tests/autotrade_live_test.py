@@ -512,15 +512,6 @@ class TradeTest(Base):
         self.assertEqual((last["side"], last["ordType"], last.get("reduceOnly")), ("sell", "market", True))
         self.assertEqual(self.trades()[-1]["why"], "трейдер вышел")
 
-    def test_account_fees_for_backtest(self) -> None:
-        """Комиссии счёта OKX — в state.fee_rate, % (плюс — платим): бэктест
-        считает затраты как у счёта."""
-        tr = self.go()
-        self.opened(tr)
-        st = self.state()
-        self.assertEqual((st["fee_rate"]["taker"], st["fee_rate"]["maker"]), (0.05, 0.02))
-        self.assertEqual({c[2]["instType"] for c in self.ex.calls if c[1] == "/api/v5/account/trade-fee"}, {"SWAP"})
-
     def test_same_instrument_as_manual_is_skipped(self) -> None:
         """Ручная позиция на той же бумаге: сделка бота смешалась бы с ней
         (в режиме net — вычлась бы)."""
@@ -1005,13 +996,14 @@ class EeaTest(Base):
             self.assertEqual(self.trades()[-1]["why"], "ликвидация", kind)
 
     def test_catalog_before_fees_even_when_module_is_off(self) -> None:
-        """Каталог бумаг — при сверке счёта, и когда модуль выключен «Стопом»,
-        до комиссий: у европейского счёта (XPERP) комиссии — рынка FUTURES;
-        OKX не отдал каталог — запись в журнал, шаг идёт."""
+        """Каталог бумаг — при сверке счёта, и когда модуль выключен «Стопом»:
+        у европейского счёта — XPERP; OKX не отдал каталог — запись в журнал,
+        шаг идёт. Комиссий счёта служба не спрашивает (были для бэктеста)."""
         self.xperp()
         tr = self.go(on=False)
         self.step(tr)
-        self.assertEqual([c[2]["instType"] for c in self.ex.calls if c[1] == "/api/v5/account/trade-fee"], ["FUTURES"])
+        self.assertTrue(tr.xperp, "каталог — и при «Стопе»")
+        self.assertFalse(any(c[1] == "/api/v5/account/trade-fee" for c in self.ex.calls))
         tr.instr = {}
         with mock.patch.object(tr.okx, "instruments", side_effect=lv.OkxError("50001", "сбой")):
             self.step(tr)
@@ -1021,7 +1013,6 @@ class EeaTest(Base):
         tr = self.go()
         self.step(tr)
         self.assertEqual(tr.inst_for("BTC"), "BTC-USDT-SWAP")
-        self.assertEqual([c[2]["instType"] for c in self.ex.calls if c[1] == "/api/v5/account/trade-fee"], ["SWAP"])
 
 
 class RejectTest(Base):
@@ -1405,70 +1396,51 @@ class ReviewTest(Base):
                             "B": {"at": now_ms - 20 * MIN, "permanent": True},
                             "C": {"at": now_ms - 8 * 86_400_000, "permanent": True}, "D": "мусор"}
         tr.st["market_block"] = {"SWAP": {"at": now_ms - 31 * MIN}, "FUTURES": {"at": now_ms}, "X": 1}
-        lv.Janitor(self.dir, rss=lambda: 10.0).run(tr, None, now_ms / 1000)
+        lv.Janitor(self.dir, rss=lambda: 10.0).run(tr, now_ms / 1000)
         self.assertEqual((sorted(tr.st["blocked"]), sorted(tr.st["market_block"])), (["B"], ["FUTURES"]))
         tr.st["blocked"], tr.st["market_block"] = "мусор", None
-        lv.Janitor(self.dir, rss=lambda: 10.0).run(tr, None, now_ms / 1000)
+        lv.Janitor(self.dir, rss=lambda: 10.0).run(tr, now_ms / 1000)
         self.assertEqual((tr.st["blocked"], tr.st["market_block"]), ({}, {}))
 
 
 class JanitorTest(Base):
-    def test_cleans_logs_cache_and_asks_restart_when_fat(self) -> None:
+    def test_cleans_logs_and_backtest_leftovers_and_asks_restart_when_fat(self) -> None:
+        """Журнал — с ротацией; файлы удалённого бэктеста (06.12.2026) — вон;
+        разрослась — просит перезапуск, но не посреди входа."""
         tr = self.go()
         live_log = os.path.join(tr.dir, "live.log")
         with open(live_log, "wb") as f:
             f.write(b"x" * (lv.LOG_MAX_BYTES + 1))
         os.utime(live_log, (self.now / 1000, self.now / 1000))   # свежий: его копия .1 — не «старше 30 дней»
-        cache = os.path.join(self.dir, "cache")
-        os.makedirs(cache)
+        for name in lv.BACKTEST_LEFTOVERS:
+            path = os.path.join(self.dir, name)
+            if "." in name:
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write("{}")
+            else:
+                os.makedirs(os.path.join(path, "sub"))
+        link = os.path.join(self.dir, "latest")
+        shutil.rmtree(link)
+        os.symlink(tr.dir, link)   # ссылка — убрать саму ссылку, не каталог, куда она ведёт
         now = self.now / 1000
-        for name, age_days, size in (("replay_funding_OLD.json", 40, 10), ("replay_funding_A.json", 3, 300 << 20),
-                                     ("replay_funding_B.json", 1, 300 << 20)):
-            path = os.path.join(cache, name)
-            with open(path, "wb") as f:
-                f.truncate(size)
-            os.utime(path, (now - age_days * 86400, now - age_days * 86400))
         jan = lv.Janitor(self.dir, rss=lambda: 120.0)
         self.assertTrue(jan.due(now))
-        self.assertFalse(jan.run(tr, None, now))
+        self.assertFalse(jan.run(tr, now))
         self.assertFalse(jan.due(now + 1))
         self.assertTrue(os.path.exists(live_log + ".1"))
         self.assertFalse(os.path.exists(live_log))
-        self.assertEqual(sorted(os.listdir(cache)), ["replay_funding_B.json"])  # старше 30 дней и сверх 500 МБ — убраны, старые первыми
+        self.assertEqual([n for n in lv.BACKTEST_LEFTOVERS if os.path.lexists(os.path.join(self.dir, n))], [],
+                         "файлы бэктеста — убраны")
+        self.assertTrue(os.path.isdir(tr.dir), "по ссылке — не стёрто")
         self.assertEqual(tr.st["janitor"]["rss_mb"], 120.0)
-        # Разрослась — просит перезапуск; но не посреди пересчёта и не посреди входа.
         fat = lv.Janitor(self.dir, rss=lambda: lv.RSS_MAX_MB + 1)
-        self.assertTrue(fat.run(tr, None, now))
-
-        class Busy:
-            proc = object()
-
-        os.utime(os.path.join(cache, "replay_funding_B.json"), (now - 40 * 86400, now - 40 * 86400))
-        self.assertFalse(fat.run(tr, Busy(), now))
-        self.assertTrue(os.path.exists(os.path.join(cache, "replay_funding_B.json")), "кеш во время пересчёта не трогаем")
+        self.assertTrue(fat.run(tr, now))
         tr.st["entering"] = {"inst": "X"}
-        self.assertFalse(fat.run(tr, None, now))
-
-    def test_old_cache_removed_even_when_small(self) -> None:
-        cache = os.path.join(self.dir, "cache")
-        os.makedirs(cache)
-        now = self.now / 1000
-        for name, age in (("replay_funding_OLD.json", 31), ("replay_instruments.json", 29), ("replay_funding_NEW.json", 0),
-                          ("replay_BTC-USDT-SWAP_5m.json", 0), ("replay_ETH_1m_mark.json", 1),
-                          ("replay_volume_BTC-USDT-SWAP.json", 2)):
-            path = os.path.join(cache, name)
-            with open(path, "w") as f:
-                f.write("{}")
-            os.utime(path, (now - age * 86400, now - age * 86400))
-        self.assertEqual(lv.Janitor.clean_cache(cache, now), 6, "три файла по 2 байта")
-        self.assertEqual(sorted(os.listdir(cache)), ["replay_funding_NEW.json", "replay_instruments.json",
-                                                     "replay_volume_BTC-USDT-SWAP.json"],
-                         "старше 30 дней и не свои (свечи прежних версий бэктеста) — убраны")
+        self.assertFalse(fat.run(tr, now), "посреди входа — не перезапускаемся")
 
     def test_old_data_of_the_module_pruned(self) -> None:
         """Автоочистка: обрывки записи *.tmp старше часа (свежий — нет: запись идёт),
-        старая копия журнала старше 30 дней, обрывок пересчёта без процесса
-        старше суток; сделки и состояние — не трогаются; журнал друга
+        старая копия журнала старше 30 дней; сделки и состояние — не трогаются; журнал друга
         ротируется раньше (1 МБ)."""
         tr = self.go()
         now = self.now / 1000
@@ -1485,20 +1457,16 @@ class JanitorTest(Base):
                  put(os.path.join(self.dir, "switch.json"), 90 * 86400)]
         gone = [put(os.path.join(live, "catalog.json.tmp"), 2 * 3600),
                 put(os.path.join(self.dir, "accounts.json.tmp"), 2 * 3600),
-                 put(os.path.join(self.dir, "last_run.log.1"), 31 * 86400)]
-        run = os.path.join(self.dir, "run")
-        put(os.path.join(run, "progress.json"), 0)
-        os.utime(run, (now - 2 * 86400, now - 2 * 86400))
-        lv.Janitor(self.dir, rss=lambda: 1.0).run(tr, None, now)
+                put(os.path.join(self.dir, "old.log.1"), 31 * 86400)]
+        lv.Janitor(self.dir, rss=lambda: 1.0).run(tr, now)
         self.assertEqual([p for p in keep if not os.path.exists(p)], [], "сделки, состояние, свежий обрывок — на месте")
         self.assertEqual([p for p in gone if os.path.exists(p)], [])
-        self.assertFalse(os.path.exists(run), "обрывок пересчёта без процесса — убран")
         friend_log = put(os.path.join(live, "live.log"), 0, lv.FRIEND_LOG_MAX_BYTES + 1)
         lv.Janitor(self.dir).tidy(tr, now)
         self.assertTrue(os.path.exists(friend_log), "свой журнал — до 5 МБ")
         lv.Janitor(self.dir).tidy(tr, now, log_max=lv.FRIEND_LOG_MAX_BYTES)
         self.assertTrue(os.path.exists(friend_log + ".1") and not os.path.exists(friend_log), "журнал друга — до 1 МБ")
-        lv.Janitor(self.dir, rss=lambda: 1.0).run(None, None, now)   # своего трейдера нет — его каталог всё равно чистится
+        lv.Janitor(self.dir, rss=lambda: 1.0).run(None, now)   # своего трейдера нет — его каталог всё равно чистится
 
     def test_rss_is_measured(self) -> None:
         self.assertGreater(lv.rss_mb(), 1)
@@ -2636,25 +2604,6 @@ class CopyTest(Base):
         self.assertEqual((self.market_orders(), self.state().get("last_skip")), ([], None))
 
 
-FAKE_BT = """
-import json, os, sys, time
-out = sys.argv[sys.argv.index("--out") + 1]
-mode = open(os.path.join(os.path.dirname(out), "mode")).read().strip()
-if mode == "sleep":
-    time.sleep(60)
-if mode == "progress":
-    os.makedirs(out, exist_ok=True)
-    json.dump({"stage": "повтор", "done": 250, "total": 1000, "trades": 3, "requests": 17},
-              open(os.path.join(out, "progress.json"), "w"))
-    time.sleep(60)
-code = int(mode)
-if code == 0:
-    os.makedirs(out, exist_ok=True)
-    json.dump({"verdict": True, "args": sys.argv[1:]}, open(os.path.join(out, "summary.json"), "w"))
-sys.exit(code)
-"""
-
-
 class AccountsTest(Base):
     """Счета друзей (правило владельца 01.12.2026): ключ — во входящем от API,
     служба сразу шифрует его в хранилище и стирает входящий; на каждый счёт —
@@ -3242,12 +3191,7 @@ class AccountsTest(Base):
         lv.write_beat(self.dir, self.accounts(vault=None))
         with open(path, encoding="utf-8") as f:
             self.assertIs(json.load(f)["vault"], False, "ключа хранилища нет — API не возьмёт ключ друга (no_vault)")
-        self.on(True)
-        self.assertTrue(lv.switch_on(self.dir))
-        self.on(False)
-        self.assertFalse(lv.switch_on(self.dir))
-        self.assertFalse(lv.switch_on(os.path.join(self.dir, "нет")))
-        self.assertFalse(lv.Janitor(self.dir, rss=lambda: 1.0).run(None, None, 0.0), "без своего счёта — очистка идёт")
+        self.assertFalse(lv.Janitor(self.dir, rss=lambda: 1.0).run(None, 0.0), "без своего счёта — очистка идёт")
 
     def test_service_loop_runs_friends_without_waiting_and_closes_pool(self) -> None:
         """Цикл службы: свой счёт — шаг; счета друзей — refresh и step (с
@@ -3358,8 +3302,6 @@ class KeptTest(Base):
         self.stamp("kept_banned.json", {self.W: 60})
         self.assertEqual(list(lv.kept_rows(self.dir)), [self.V])
         self.assertEqual(lv.banned(self.dir), {self.W})
-        self.assertEqual(lv.banned(self.dir, until=60), set(), "бэктест: забанен позже суток — ещё нет")
-        self.assertEqual(lv.banned(self.dir, until=61), {self.W})
         self.stamp("kept_banned.json", {})
         self.assertEqual(sorted(lv.kept_rows(self.dir)), [self.W, self.V])
         self.assertEqual(lv.kept_rows(self.dir)[self.W]["trades"], 1)
@@ -3443,305 +3385,17 @@ class KeptTest(Base):
             self.assertIn(self.W, tr.leaders, "сохранённый — сразу")
             self.assertEqual(got.call_count, 0, "в те же сутки — без нового отбора")
 
-    def test_backtest_takes_kept_traders_too(self) -> None:
-        """Бэктест — те же трейдеры, что у бота: и сохранённые, без забаненных."""
-        import autotrade_replay as rp
-        for i in range(4):
-            self.trade(self.dir, self.W, 5.0, 100 + i)
-        self.stamp("kept_added.json", {self.W: 50})
-        make_db(self.db, [])
-        a = rp.parser().parse_args(["--db", self.db, "--out", os.path.join(self.dir, "out"), "--live-dir",
-                                    os.path.join(self.dir, "live")])
-        r = rp.Replay(a, lambda _p: None)
-        with mock.patch.object(rp.core, "pick_traders", return_value={self.V: [5.0, 5.0, 1.0, 0.0]}):
-            r.pick(self.now)
-            self.assertEqual(sorted(r.leaders), [self.W, self.V])
-            day = self.now // lv.core.DAY_MS * lv.core.DAY_MS
-            self.stamp("kept_banned.json", {self.V: day})
-            r.pick(self.now)
-            self.assertEqual(sorted(r.leaders), [self.W, self.V], "забанен в эти сутки — в бэктесте этих суток ещё нет")
-            r.pick(day + lv.core.DAY_MS)
-            self.assertEqual(sorted(r.leaders), [self.W], "забанен до суток — не в отборе бэктеста")
-        # Только прошлое: сделки, закрытые в эти сутки или позже, — не в счёт сохранённых.
-        with open(os.path.join(self.dir, "live", "trades.jsonl"), "w", encoding="utf-8") as f:
-            for i in range(4):
-                f.write(json.dumps({"wallet": self.W, "pnl": 5.0, "opened": self.now - 10, "closed": self.now + i,
-                                    "coin": "BTC"}) + "\n")
-        self.assertEqual(lv.kept_rows(self.dir, until=self.now)[self.W]["trades"], 0)
-        self.assertEqual(lv.kept_rows(self.dir, until=self.now + 4)[self.W]["trades"], 4)
-        self.assertEqual(lv.kept_rows(self.dir)[self.W]["trades"], 4, "без until — все (служба)")
-
-
-class BacktestServiceTest(unittest.TestCase):
-    """Бэктест — в службе торговли, не в API: по запросу и ночью, пока
-    модуль включён; итог — latest/prev; «Стоп» прерывает; предел памяти
-    службы меньше нужного — не запускается и говорит, что делать."""
-
-    def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.dir = self.tmp.name
-        self.script = os.path.join(self.dir, "fake_bt.py")
-        with open(self.script, "w") as f:
-            f.write(FAKE_BT)
-
-    def bts(self, mode: str, limit: float = 4096) -> lv.Backtests:
-        with open(os.path.join(self.dir, "mode"), "w") as f:
-            f.write(mode)
-        b = lv.Backtests(self.dir, "/db/hyperliquid.db", self.script, limit_mb=lambda: limit)
-        b.st["next"] = 2**40  # ночь далеко — только по запросу
-        return b
-
-    def request(self) -> None:
-        with open(os.path.join(self.dir, "run.request"), "w") as f:
-            f.write("{}")
-
-    def status(self) -> dict:
-        with open(os.path.join(self.dir, "backtest_status.json")) as f:
-            return json.load(f)
-
-    def finish(self, b: lv.Backtests) -> None:
-        b.proc.wait(timeout=30)
-        b.tick(True)
-
-    def test_request_runs_and_success_becomes_latest(self) -> None:
-        b = self.bts("0")
-        b.tick(True)
-        self.assertIsNone(b.proc, "без запроса и не ночью — не запускается")
-        self.request()
-        b.tick(True)
-        self.assertIsNotNone(b.proc)
-        self.assertFalse(os.path.exists(os.path.join(self.dir, "run.request")))
-        self.assertTrue(self.status()["running"])
-        self.finish(b)
-        with open(os.path.join(self.dir, "latest", "summary.json")) as f:
-            args = json.load(f)["args"]
-        self.assertEqual(args[args.index("--pause") + 1], str(lv.BT_PAUSE_SEC))
-        self.assertEqual(args[args.index("--max-mem-mb") + 1], str(lv.BT_MEM_MB))
-        self.assertEqual((self.status()["running"], self.status()["error"]), (False, ""))
-        # Следующий — с ошибкой: прежний итог на месте; ещё удачный — прежний в prev.
-        with open(os.path.join(self.dir, "mode"), "w") as f:
-            f.write("2")
-        self.request()
-        b.tick(True)
-        self.finish(b)
-        self.assertIn("кодом 2", self.status()["error"])
-        self.assertTrue(os.path.isfile(os.path.join(self.dir, "latest", "summary.json")))
-        with open(os.path.join(self.dir, "mode"), "w") as f:
-            f.write("3")
-        self.request()
-        b.tick(True)
-        self.finish(b)
-        self.assertIn("предела памяти", self.status()["error"])
-        with open(os.path.join(self.dir, "mode"), "w") as f:
-            f.write("0")
-        self.request()
-        b.tick(True)
-        self.finish(b)
-        self.assertTrue(os.path.isfile(os.path.join(self.dir, "prev", "summary.json")))
-
-    def test_recalc_works_when_stopped_and_stop_does_not_interrupt(self) -> None:
-        """«Пересчитать сейчас» — и при «Стопе» (оценить правила до «Старта»);
-        «Стоп» идущий пересчёт не прерывает (он не торгует); ночной при
-        «Стопе» — пропущен, а не отложен до «Старта»."""
-        b = self.bts("sleep")
-        self.request()
-        b.tick(False)
-        proc = b.proc
-        self.assertIsNotNone(proc, "заказан при «Стопе» — идёт")
-        self.assertFalse(os.path.exists(os.path.join(self.dir, "run.request")))
-        b.tick(False)
-        self.assertIs(b.proc, proc)
-        self.assertIsNone(proc.poll(), "«Стоп» не прерывает пересчёт")
-        b._stop(proc, terminate=True)
-        b._done(None, "тест")
-        b.st["next"] = 1000
-        b.tick(False, now=2000.0)
-        self.assertIsNone(b.proc, "ночной при «Стопе» — нет")
-        self.assertGreater(b.st["next"], 2000, "ночной пропущен — следующий завтра")
-        b.tick(True, now=2001.0)
-        self.assertIsNone(b.proc, "после «Старта» — не сразу, а в свою ночь")
-
-    def test_nightly_and_memory_guard(self) -> None:
-        b = self.bts("0", limit=1792)
-        b.st["next"] = 1
-        b.tick(True, now=1000.0)
-        self.assertIsNotNone(b.proc, "ночь наступила — пересчёт")
-        self.assertEqual(b.st["next"], lv.next_run(1000.0))
-        self.finish(b)
-        small = self.bts("0", limit=384)  # старая служба: MemoryMax=384M
-        self.request()
-        small.tick(True)
-        self.assertIsNone(small.proc)
-        self.assertIn("переустановите", self.status()["error"])
-
-    def test_corrupted_status_file_is_sanitized(self) -> None:
-        with open(os.path.join(self.dir, "backtest_status.json"), "w") as f:
-            json.dump({"next": "завтра", "started": [1], "finished": None, "error": 5}, f)
-        b = lv.Backtests(self.dir, "/db/hyperliquid.db", self.script, limit_mb=lambda: 4096)
-        self.assertIsInstance(b.st["next"], int)
-        self.assertGreater(b.st["next"], 0)
-        self.assertEqual((b.st["started"], b.st["finished"], b.st["error"]), (0, 0, ""))
-        b.tick(True, now=1000.0)  # не падает на сравнении строки с числом
-
-    def test_stubborn_process_is_killed(self) -> None:
-        """Пересчёт не вышел по terminate за 30 с — kill, а не исключение из службы."""
-        calls = []
-
-        class P:
-            def terminate(self) -> None:
-                calls.append("term")
-
-            def kill(self) -> None:
-                calls.append("kill")
-
-            def wait(self, timeout: float) -> int:
-                calls.append("wait")
-                if calls.count("wait") == 1:
-                    raise lv.subprocess.TimeoutExpired("bt", timeout)
-                return -9
-
-        lv.Backtests._stop(P(), terminate=True)  # type: ignore[arg-type]
-        self.assertEqual(calls, ["term", "wait", "kill", "wait"])
-
-    def test_low_priority_by_flag_not_preexec(self) -> None:
-        """Низкий приоритет пересчёта — флагом самого бэктеста (--nice 19), а не
-        preexec_fn: служба многопоточная (счета друзей), preexec_fn при
-        потоках небезопасен. Бэктест с --nice понижает себе приоритет."""
-        b = self.bts("0")
-        self.request()
-        with mock.patch.object(lv.subprocess, "Popen") as popen:
-            popen.return_value.poll.return_value = None
-            b.tick(False)
-        args, kw = popen.call_args
-        self.assertNotIn("preexec_fn", kw)
-        self.assertEqual(args[0][args[0].index("--nice") + 1], "19")
-        self.assertEqual(args[0][args[0].index("--live-dir") + 1], os.path.join(self.dir, "live"), "комиссии — как у счёта")
-        self.assertEqual(args[0][args[0].index("--okx-budget") + 1], os.path.join(self.dir, "okx_budget.json"),
-                         "запросы OKX бэктеста — в общем учёте (торговле — в первую очередь)")
-        if b.log is not None:
-            b.log.close()
-        import autotrade_replay as rp
-        with mock.patch.object(rp.os, "nice") as nice, mock.patch.object(rp, "run", side_effect=KeyboardInterrupt), \
-                mock.patch.object(rp.core, "limit_memory"):
-            for flag, calls in ((["--nice", "19"], [mock.call(19)]), ([], [])):
-                nice.reset_mock()
-                with self.assertRaises(KeyboardInterrupt):
-                    rp.main(["--out", self.dir, *flag])
-                self.assertEqual(nice.call_args_list, calls)
-
-    def test_cgroup_garbage_is_no_limit(self) -> None:
-        import io
-        files = [io.StringIO("0::/system.slice/x\n"), io.StringIO("мусор\n")]
-        with mock.patch("builtins.open", side_effect=lambda *a, **k: files.pop(0)):
-            self.assertEqual(lv.cgroup_limit_mb(), float("inf"))
-
-    def test_progress_shown_and_runs_replay_with_live_rules(self) -> None:
-        """Ход пересчёта — строкой во вкладку (раньше — только «считается»
-        часами); бэктест — копия всех сделок отобранных трейдеров, капитал —
-        как у счёта сейчас, последние 30 дней."""
-        os.makedirs(os.path.join(self.dir, "live"))
-        with open(os.path.join(self.dir, "live", "state.json"), "w") as f:
-            json.dump({"equity": 124.83}, f)
-        b = self.bts("progress")
-        self.request()
-        b.tick(True)
-        args = b.proc.args
-        self.assertEqual((args[args.index("--since-days") + 1], args[args.index("--deposit") + 1]), ("30", "124.83"))
-        self.assertEqual(args[args.index("--live-dir") + 1], os.path.join(self.dir, "live"), "комиссия счёта")
-        self.assertNotIn("--variants", args, "вариантов нет — один расчёт по текущим правилам")
-        for _ in range(100):
-            b.tick(True)
-            if "25 %" in self.status().get("progress", ""):
-                break
-            lv.time.sleep(0.05)
-        self.assertEqual(self.status()["progress"], "повтор: 25 % (250 из 1 000 сделок), сделок 3, запросов к OKX 17")
-        b.st["started"] -= 120   # 2 минуты на четверть — осталось ≈ 6
-        b._progress()
-        self.assertEqual(self.status()["progress"],
-                         "повтор: 25 % (250 из 1 000 сделок), осталось ≈ 6 мин, сделок 3, запросов к OKX 17")
-        b._stop(b.proc, terminate=True)
-        b._done(None, "тест")
-        self.assertEqual(self.status()["progress"], "", "пересчёт окончен — хода нет")
-        self.assertTrue(lv.Backtests(self.dir, "/db").script.endswith("autotrade_replay.py"))
-        self.assertTrue(os.path.isfile(lv.Backtests(self.dir, "/db").script))
-
-    def test_code_update_restarts_running_backtest(self) -> None:
-        """Код обновился посреди пересчёта: пересчёт остановлен и заказан
-        заново — новая служба сразу начнёт его новым кодом."""
-        b = self.bts("sleep")
-        self.request()
-        b.tick(True)
-        proc = b.proc
-        self.assertIsNotNone(proc)
-        b.restart_for_update()
-        self.assertIsNone(b.proc)
-        self.assertIsNotNone(proc.poll(), "старый пересчёт остановлен")
-        self.assertIn("код обновился", self.status()["error"])
-        self.assertTrue(os.path.exists(os.path.join(self.dir, "run.request")))
-        b2 = self.bts("sleep")
-        b2.tick(True)
-        self.assertIsNotNone(b2.proc, "новая служба начинает заново")
-        b2.restart_for_update()
-        b.restart_for_update()   # пересчёта нет — ничего
-
-    def test_code_updated_restarts_service_and_backtest(self) -> None:
-        """Файл кода изменился — служба выходит (systemd поднимет новую), идущий
-        пересчёт остановлен и заказан заново; не изменился — работаем дальше."""
-        src = os.path.join(self.dir, "code.py")
-        with open(src, "w") as f:
-            f.write("1")
-        me = [src, os.path.join(self.dir, "нет.py")]
-        stamp = lv.mtimes(me)
-        b = self.bts("sleep")
-        self.request()
-        b.tick(True)
-        logs: list[str] = []
-        tr = lv.Trader(lv.Okx("K", "S", "P", False, FakeOkx()), lv.Signals(os.path.join(self.dir, "db")), self.dir,
-                       log=logs.append)
-        self.assertFalse(lv.code_updated(me, stamp, b, tr))
-        self.assertIsNotNone(b.proc)
-        os.utime(src, (1, 1))
-        self.assertTrue(lv.code_updated(me, stamp, b, tr))
-        self.assertIsNone(b.proc, "пересчёт остановлен")
-        self.assertTrue(os.path.exists(os.path.join(self.dir, "run.request")), "и заказан заново")
-        self.assertTrue(any("код обновился" in x for x in logs))
-
-    def test_deposit_unknown_is_1000(self) -> None:
-        self.assertEqual(lv.Backtests(self.dir, "/db").deposit(), 1000.0)
-        os.makedirs(os.path.join(self.dir, "live"), exist_ok=True)
-        for eq, want in ((0.84, 1000.0), (99.99, 1000.0), (100.0, 100.0), (121.614, 121.61)):
-            with open(os.path.join(self.dir, "live", "state.json"), "w", encoding="utf-8") as f:
-                json.dump({"equity": eq}, f)
-            self.assertEqual(lv.Backtests(self.dir, "/db").deposit(), want, "почти пустой счёт — бэктест от 1000 $")
-
-    def test_next_run_nightly_utc(self) -> None:
-        day = 1_800_000_000 // 86400 * 86400
-        at = day + 3 * 3600 + 17 * 60
-        self.assertEqual((lv.next_run(day), lv.next_run(at), lv.next_run(at - 1)), (at, at + 86400, at))
-
-    def test_unit_gives_room_for_backtest(self) -> None:
-        with open(os.path.join(ROOT, "deploy", "whale-autotrade.service"), encoding="utf-8") as f:
-            unit = f.read()
-        mem = int(next(ln for ln in unit.splitlines() if ln.startswith("MemoryMax=")).split("=")[1].rstrip("M"))
-        self.assertGreaterEqual(mem, lv.BT_NEED_MB)
-        self.assertGreater(lv.BT_NEED_MB, lv.BT_MEM_MB)
-
 
 class SignalsDbTest(Base):
-    def test_backtest_keeps_one_connection_service_opens_each_time(self) -> None:
-        """База бота — только для отбора (и бэктеста): keep — одно соединение на
-        все запросы; без keep (служба) — своё на каждый запрос (тот же отрезок —
-        из памяти, AccountsTest)."""
+    def test_service_opens_db_each_time(self) -> None:
+        """База бота — только для отбора: своё соединение на каждый запрос (бот
+        мог пересоздать базу; тот же отрезок — из памяти, AccountsTest)."""
         make_db(self.db, [])
-        for keep, want in ((True, 1), (False, 3)):
-            sig = lv.Signals(self.db, keep=keep)
-            with mock.patch.object(lv.core, "open_ro", wraps=lv.core.open_ro) as opened:
-                for i in range(3):
-                    sig.leader_results(0, self.now + i)
-            self.assertEqual(opened.call_count, want, keep)
-            sig.close()
-            sig.close()   # повторно — без ошибки
+        sig = lv.Signals(self.db)
+        with mock.patch.object(lv.core, "open_ro", wraps=lv.core.open_ro) as opened:
+            for i in range(3):
+                sig.leader_results(0, self.now + i)
+        self.assertEqual(opened.call_count, 3)
         self.assertFalse(hasattr(lv.Signals, "copy_poll") or hasattr(lv.Signals, "wallet_fills"),
                          "сигналы и ведение копий — только с Hyperliquid")
 

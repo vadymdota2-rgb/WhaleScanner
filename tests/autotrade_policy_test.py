@@ -26,16 +26,14 @@ sys.path.insert(0, os.path.join(ROOT, "tools"))
 import autotrade_core as core  # noqa: E402
 import autotrade_live as lv  # noqa: E402
 
-FILES = {"live": "tools/autotrade_live.py", "core": "tools/autotrade_core.py", "replay": "tools/autotrade_replay.py"}
+FILES = {"live": "tools/autotrade_live.py", "core": "tools/autotrade_core.py"}
 STD = {"__future__", "collections.abc", "contextlib", "decimal", "json", "math", "os", "re", "time", "typing"}
 # Только стандартная библиотека и только то, что нужно каждому файлу.
 IMPORTS = {
     "live": STD | {"argparse", "autotrade_core", "base64", "concurrent.futures", "datetime", "functools", "gc",
-                   "hashlib", "hmac", "http.client", "shutil", "sqlite3", "subprocess", "sys", "threading", "urllib.error",
+                   "hashlib", "hmac", "http.client", "shutil", "sqlite3", "sys", "threading", "urllib.error",
                    "urllib.parse", "urllib.request"},
-    "core": STD | {"fcntl", "resource", "sqlite3", "ssl", "urllib.error", "urllib.parse", "urllib.request"},
-    "replay": STD | {"argparse", "autotrade_core", "autotrade_live", "bisect", "collections", "dataclasses", "datetime",
-                     "sqlite3", "sys", "tempfile", "threading"},
+    "core": STD | {"fcntl", "sqlite3", "ssl", "urllib.request"},
 }
 BANNED_CALLS = {"eval", "exec", "compile", "__import__", "input", "breakpoint", "globals", "locals", "vars", "setattr",
                 "delattr"}
@@ -47,7 +45,7 @@ HOSTS = {"www.okx.com", "eea.okx.com", "us.okx.com", "api.hyperliquid.xyz"}
 # займов — нет; новый путь — только правкой этого списка.
 OKX_PATHS = {"/api/v5/account/balance", "/api/v5/account/config", "/api/v5/account/position/margin-balance",
              "/api/v5/account/positions", "/api/v5/account/positions-history", "/api/v5/account/set-leverage",
-             "/api/v5/account/trade-fee", "/api/v5/market/ticker", "/api/v5/public/instruments", "/api/v5/trade/cancel-order",
+             "/api/v5/market/ticker", "/api/v5/public/instruments", "/api/v5/trade/cancel-order",
              "/api/v5/trade/order", "/api/v5/trade/orders-history"}
 # Куда уходят действия со счётом — поимённо.
 ACTIONS = {"order": {"Trader.try_enter", "Trader._copy_resize", "Trader._follow_one", "Trader._exit_maker"},
@@ -117,17 +115,14 @@ class ImportsAndBuiltinsTest(unittest.TestCase):
                     and isinstance(n.value, ast.Name) and (n.value.id, n.attr) in BANNED_ATTRS]
             self.assertEqual(bad, [], name)
 
-    def test_processes_only_for_the_backtest_without_shell(self) -> None:
-        # Отдельный процесс — только бэктест (Backtests: запуск, остановка); без оболочки.
-        t = tree("live")
-        users = {w for n, w in owned(t) if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name)
-                 and n.value.id == "subprocess"}
-        self.assertEqual({u.split(".")[0] for u in users}, {"Backtests"})
+    def test_no_processes(self) -> None:
+        # Бэктест удалён (06.12.2026) — служба не запускает никаких процессов и оболочки.
         for name in FILES:
-            shell = [n.lineno for n in ast.walk(tree(name)) if isinstance(n, ast.keyword) and n.arg == "shell"]
+            t = tree(name)
+            users = [n.lineno for n in ast.walk(t) if isinstance(n, ast.Name) and n.id == "subprocess"]
+            self.assertEqual(users, [], f"{name}: subprocess")
+            shell = [n.lineno for n in ast.walk(t) if isinstance(n, ast.keyword) and n.arg == "shell"]
             self.assertEqual(shell, [], f"{name}: shell=")
-        popen = inspect.getsource(lv.Backtests.tick)
-        self.assertIn("[sys.executable, \"-I\", self.script", popen, "свой скрипт, изолированный Python, аргументы списком")
 
 
 class NetworkTest(unittest.TestCase):
@@ -141,13 +136,13 @@ class NetworkTest(unittest.TestCase):
 
     def test_network_goes_through_known_doors(self) -> None:
         # В сеть — только через «открывалку» без прокси и перенаправлений:
-        # служба — http_transport (OKX) и hl_info (Hyperliquid), бэктест — okx_public.
+        # служба — http_transport (OKX) и hl_info (Hyperliquid); у ядра своей нет.
         live = {(w, n.attr) for n, w in owned(tree("live")) if isinstance(n, ast.Attribute)
                 and isinstance(n.value, ast.Name) and n.value.id == "_OPENER"}
         self.assertEqual(live, {("http_transport", "open"), ("hl_info", "open")})
-        core_doors = {(w, n.attr) for n, w in owned(tree("core")) if isinstance(n, ast.Attribute)
-                      and isinstance(n.value, ast.Name) and n.value.id == "OPENER"}
-        self.assertEqual(core_doors, {("okx_public", "open")})
+        core_doors = [n.lineno for n in ast.walk(tree("core")) if isinstance(n, ast.Attribute) and n.attr == "open"
+                      and not (isinstance(n.value, ast.Name) and n.value.id == "os")]   # os.open — файл учёта
+        self.assertEqual(core_doors, [], "ядро в сеть не ходит")
         for name in FILES:
             raw = [(w, n.attr) for n, w in owned(tree(name)) if isinstance(n, ast.Attribute)
                    and n.attr in ("urlopen", "urlretrieve", "create_connection", "getaddrinfo", "socket")]
@@ -156,7 +151,6 @@ class NetworkTest(unittest.TestCase):
         self.assertLess(body.index("if not url.startswith("), body.index("_OPENER.open("), "адрес — до запроса")
         self.assertEqual(inspect.getsource(lv.hl_info).count("_OPENER.open(req"), 1)
         self.assertIn("urllib.request.Request(HL_INFO,", inspect.getsource(lv.hl_info), "Hyperliquid — только свой адрес")
-        self.assertIn("url = OKX_API + path", inspect.getsource(core.okx_public), "бэктест — только OKX")
 
     def test_openers_are_direct_and_strict(self) -> None:
         # Прокси из окружения не берётся: «открывалка» собрана заново с
@@ -164,9 +158,9 @@ class NetworkTest(unittest.TestCase):
         evil = {"HTTPS_PROXY": "http://evil.example:1", "https_proxy": "http://evil.example:1", "NO_PROXY": "", "no_proxy": ""}
         with mock.patch.dict(os.environ, evil):
             default = urllib.request.build_opener()
-            poisoned = core.direct_opener(core.NoRedirect())
+            poisoned = core.direct_opener(lv._NoRedirect())
         self.assertTrue(any(getattr(h, "proxies", None) for h in default.handlers), "без защиты прокси был бы")
-        for opener, redirect in ((poisoned, core.NoRedirect), (core.OPENER, core.NoRedirect), (lv._OPENER, lv._NoRedirect)):
+        for opener, redirect in ((poisoned, lv._NoRedirect), (lv._OPENER, lv._NoRedirect)):
             self.assertFalse(any(getattr(h, "proxies", None) for h in opener.handlers))
             self.assertTrue(any(isinstance(h, redirect) for h in opener.handlers), "перенаправления — отказ")
             https = [h for h in opener.handlers if isinstance(h, urllib.request.HTTPSHandler)]
@@ -197,8 +191,8 @@ class NetworkTest(unittest.TestCase):
             self.assertEqual(core.tls_context().minimum_version, ssl.TLSVersion.TLSv1_3, "строже системы — не ослабляем")
 
     def test_redirect_is_refused(self) -> None:
-        with self.assertRaises(urllib.error.URLError) as e:
-            core.NoRedirect().redirect_request(None, None, 302, "", {}, "https://evil.example/x")
+        with self.assertRaises(lv.OkxError) as e:
+            lv._NoRedirect().redirect_request(None, None, 302, "", {}, "https://evil.example/x")
         self.assertIn("evil.example", str(e.exception))
 
 
@@ -219,9 +213,8 @@ class AccountActionsTest(unittest.TestCase):
         t = tree("live")
         for attr, where in ACTIONS.items():
             self.assertEqual(calls_to(t, attr), where, f"{attr}: новое место действий со счётом")
-        for name in ("core", "replay"):
-            for attr in ACTIONS:
-                self.assertEqual(calls_to(tree(name), attr) - {""}, set(), f"{name}.{attr}: бэктест и ядро не торгуют")
+        for attr in ACTIONS:
+            self.assertEqual(calls_to(tree("core"), attr) - {""}, set(), f"core.{attr}: ядро не торгует")
 
     def test_closing_orders_are_reduce_only(self) -> None:
         # Выход и убавка — только на закрытие (не перевернуть позицию, не

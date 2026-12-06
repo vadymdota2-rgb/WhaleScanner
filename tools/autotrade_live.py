@@ -31,7 +31,7 @@
   сохранённые опрашиваются по кругу, пять кошельков в минуту (SCAN_SEC = 12,
   05.12; было два в минуту;
   основная площадка и xyz). База бота (только чтение) — лишь для отбора
-  трейдеров и бэктеста;
+  трейдеров;
 - три «стойла» (MAX_OPEN) по трети капитала, одно стойло — на трейдера:
   его первый сигнал занимает свободное стойло, следующие его позиции,
   пока там есть его открытая, — в том же стойле (03.12), каждая — в той же
@@ -123,7 +123,6 @@ import os
 import re
 import shutil
 import sqlite3
-import subprocess
 import sys
 import threading
 import time
@@ -134,7 +133,7 @@ from collections.abc import Callable, Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
 from decimal import ROUND_DOWN, Decimal
-from typing import Any, TextIO
+from typing import Any
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import autotrade_core as core
@@ -186,7 +185,6 @@ MAX_OPEN = 3     # стойл — 3 по трети капитала (прави
 SCAN_SEC = 12    # сохранённые трейдеры — с Hyperliquid по кругу, пять кошельков в минуту (правило владельца 05.12.2026; было два)
 SCAN_DEXES = ("", "xyz")   # площадки кошелька за один опрос: основная и HIP-3 xyz (акции, золото…)
 OPENS_KEEP = 12  # записей своих позиций при загрузке — не больше (порча файла — не больше)
-FEE_TTL = 86_400             # комиссии счёта OKX — раз в сутки
 SHORT_CONFIRM_MS = 60_000  # позиция на бирже меньше записи бота дольше — объём бота = позиции (_shrink)
 CONTRACT_KEYS = ("ctVal", "ctMult", "ctValCcy")   # размер контракта бумаги — не меняется (instruments)
 CONTRACT_USD_MIN, CONTRACT_USD_MAX = Decimal("0.0001"), Decimal(1_000_000)   # $ за контракт — правдоподобно
@@ -639,7 +637,7 @@ class Okx:
         if self.simulated:
             headers["x-simulated-trading"] = "1"
         if not private and core.okx_budget_path is not None:
-            # Публичный запрос — с адреса сервера (его делят бэктест и API
+            # Публичный запрос — с адреса сервера (его делит с API
             # Wallet-Tracker): в общий учёт OKX. Торговля не ждёт — только запись,
             # по ней остальные оставляют ей место.
             core.okx_take(core.okx_budget_path, path.split("?", 1)[0], True)
@@ -730,22 +728,6 @@ class Okx:
             if not after or pages <= 0:
                 return out
 
-    def trade_fee(self, inst_type: str) -> tuple[float, float] | None:
-        """Комиссии счёта (тейкер, мейкер), % от объёма: плюс — платим,
-        минус — получаем (скидка мейкеру); у USDT-контрактов — поля …U. Нет
-        или мусор — None."""
-        d = self.call("GET", "/api/v5/account/trade-fee", {"instType": inst_type})
-        r = d[0] if d else {}
-
-        def pct(*keys: str) -> float | None:
-            for k in keys:
-                v = r.get(k)
-                if v not in (None, "") and abs(num(v, 1.0)) < 0.01:
-                    return round(-num(v) * 100, 6)   # у OKX минус — плата
-            return None
-        taker, maker = pct("takerU", "taker"), pct("makerU", "maker")
-        return (taker, maker) if taker is not None and maker is not None else None
-
     def closed(self, inst: str) -> list[dict[str, Any]]:
         return self.call("GET", "/api/v5/account/positions-history", {"instType": inst_type(inst), "instId": inst})
 
@@ -822,12 +804,11 @@ LEADER_SQL_BAN = LEADER_SQL.replace(" ORDER BY", " AND NOT EXISTS (SELECT 1 FROM
 
 class Signals:
     """Сделки кошельков из базы бота (только чтение) — только для отбора
-    трейдеров на сутки (и бэктеста); входы и ведение копий — с Hyperliquid."""
+    трейдеров на сутки; входы и ведение копий — с Hyperliquid. Соединение —
+    на запрос (бот мог пересоздать базу)."""
 
-    def __init__(self, db: str, keep: bool = False) -> None:
+    def __init__(self, db: str) -> None:
         self.db = db
-        self.keep = keep   # бэктест: одно соединение на весь проход; служба — на запрос (бот мог пересоздать базу)
-        self._kept: sqlite3.Connection | None = None
         # Отбор на сутки — один на все счета (свой и друзей): тот же отрезок —
         # из памяти (LEADER_CACHE_SEC), а не 30 дней базы заново на каждый счёт.
         self._leaders: tuple[tuple[int, int], float, dict[str, list[float]]] | None = None
@@ -860,23 +841,15 @@ class Signals:
         if self._leaders is not None and self._leaders[0] == (since, until) \
                 and time.monotonic() - self._leaders[1] < LEADER_CACHE_SEC:
             return self._leaders[2]
-        con = self._kept if self.keep and self._kept is not None else core.open_ro(self.db)
-        if self.keep:
-            self._kept = con
+        con = core.open_ro(self.db)
         try:
             bots = con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'hl_banned'").fetchone()
             sql = LEADER_SQL_BAN if bots else LEADER_SQL
             got = core.trader_results(con.execute(sql, (since, until)), until, since)
         finally:
-            if not self.keep:
-                con.close()
+            con.close()
         self._leaders = ((since, until), time.monotonic(), got)
         return got
-
-    def close(self) -> None:
-        if self._kept is not None:
-            self._kept.close()
-            self._kept = None
 
 
 # ── сохранённые трейдеры ─────────────────────────────────────────────────────
@@ -916,21 +889,17 @@ def trade_files(data_dir: str) -> list[str]:
     return paths
 
 
-def kept_rows(data_dir: str, until: float | None = None) -> dict[str, dict[str, Any]]:
+def kept_rows(data_dir: str) -> dict[str, dict[str, Any]]:
     """Сохранённые трейдеры — добавленные владельцем из отобранных
     (kept_added.json: {кошелёк: когда мс}, пишет API) после последнего
     удаления или бана (kept_removed.json, kept_banned.json — тоже API):
     {кошелёк: {trades, wins, pnl $, accounts, since мс, manual}}. Статистика —
     наши сделки с ним на всех счетах (свой — live/trades.jsonl, друзей —
     accounts/<id>/live/trades.jsonl, удалённых друзей — kept_history/*.jsonl),
-    открытые после удаления. until (мс, бэктест) — добавленные, удалённые и
-    забаненные раньше и сделки, закрытые раньше (нет времени закрытия —
-    открытые раньше): на прошлые сутки — без будущего."""
+    открытые после удаления."""
     removed, added, ban = (stamps(os.path.join(data_dir, n)) for n in ("kept_removed.json", "kept_added.json", "kept_banned.json"))
     removed = {w: max(removed.get(w, -1.0), ban.get(w, -1.0)) for w in {*removed, *ban}}
-    if until is not None:   # бэктест: удалённые и забаненные позже этих суток — тогда ещё сохранены
-        removed = {w: x for w, x in removed.items() if x < until}
-    keep = {w: t for w, t in added.items() if ADDED.fullmatch(w) and t > removed.get(w, -1.0) and (until is None or t < until)}
+    keep = {w: t for w, t in added.items() if ADDED.fullmatch(w) and t > removed.get(w, -1.0)}
     total: dict[str, dict[str, Any]] = {}
     for path in trade_files(data_dir) if keep else []:
         mine: dict[str, list[float]] = {}   # кошелёк → [сделок, в плюс, итог, первая]
@@ -943,8 +912,6 @@ def kept_rows(data_dir: str, until: float | None = None) -> dict[str, dict[str, 
                         continue
                     w = t.get("wallet") if isinstance(t, dict) else None
                     if not (isinstance(w, str) and w in keep) or num(t.get("opened")) <= removed.get(w, -1.0):
-                        continue
-                    if until is not None and num(t.get("closed"), num(t.get("opened"))) >= until:
                         continue
                     r = mine.setdefault(w, [0, 0, 0.0, math.inf])
                     pnl = num(t.get("pnl"))
@@ -962,12 +929,11 @@ def kept_rows(data_dir: str, until: float | None = None) -> dict[str, dict[str, 
     return out
 
 
-def banned(data_dir: str, until: float | None = None) -> frozenset[str]:
+def banned(data_dir: str) -> frozenset[str]:
     """Забаненные владельцем кандидаты (kept_banned.json: {кошелёк: когда мс},
     пишет API; разбан — API убирает кошелёк из файла): не в отборе, не
-    опрашиваем, профиль не снимаем. until (мс, бэктест) — забаненные раньше."""
-    return frozenset(w for w, t in stamps(os.path.join(data_dir, "kept_banned.json")).items()
-                     if until is None or t < until)
+    опрашиваем, профиль не снимаем."""
+    return frozenset(stamps(os.path.join(data_dir, "kept_banned.json")))
 
 
 def stamps(path: str) -> dict[str, float]:
@@ -1026,214 +992,21 @@ class Kept:
         return self._banned
 
 
-# ── бэктест: ночью и по кнопке, в этой службе (не в API) ─────────────────────
-
-BT_HOUR_UTC, BT_MINUTE = 3, 17
-# Бэктест — сделки отобранных трейдеров из базы на нашей модели
-# (autotrade_replay.py): с OKX (публичное API) — только каталог и ставки
-# фандинга; комиссия — как у счёта (live/state.json).
-BT_PAUSE_SEC = 0.11               # между запросами к OKX на все потоки (публичное API: до 20 в 2 с)
-BT_DAYS = 30                      # сколько последних дней повторять
-BT_MEM_MB = 1200                  # предел памяти самого бэктеста (RLIMIT_AS)
-BT_NEED_MB = 1600                 # столько должна разрешать служба (MemoryMax) — иначе не запускаем
-BT_TIMEOUT_SEC = 6 * 3600
-BT_MIN_DEPOSIT = 100.0            # капитал счёта меньше — бэктест считается от 1000 $ (Backtests.deposit)
-
-
-def next_run(now: float) -> int:
-    day = int(now) // 86400 * 86400
-    at = day + BT_HOUR_UTC * 3600 + BT_MINUTE * 60
-    return at if at > now else at + 86400
-
-
-def cgroup_limit_mb() -> float:
-    """Предел памяти своей службы (cgroup v2 memory.max), МБ; нет — бесконечность."""
-    try:
-        with open("/proc/self/cgroup", encoding="utf-8") as f:
-            path = next((ln.split("::", 1)[1].strip() for ln in f if ln.startswith("0::")), "")
-        with open(f"/sys/fs/cgroup{path}/memory.max", encoding="utf-8") as f:
-            raw = f.read().strip()
-    except (OSError, StopIteration):
-        return math.inf
-    try:
-        return math.inf if raw == "max" else int(raw) / 2**20
-    except ValueError:
-        return math.inf
-
-
-class Backtests:
-    """Бэктест отдельным процессом с низким приоритетом: по запросу из
-    вкладки (run.request от API) — всегда, и при «Стопе» (оценить правила до
-    «Старта»); ночью в 03:17 UTC — пока модуль включён. «Стоп» пересчёт не
-    прерывает: он не торгует. Удачный итог — latest/ (прежний — prev/),
-    неудачный прежний не портит. Ход — в backtest_status.json (его показывает вкладка).
-    Предел памяти службы меньше BT_NEED_MB — не запускаем, а говорим почему."""
-
-    def __init__(self, data_dir: str, db: str, script: str | None = None,
-                 limit_mb: Callable[[], float] = cgroup_limit_mb) -> None:
-        self.dir, self.db = data_dir, db
-        self.script = script or os.path.join(os.path.dirname(os.path.abspath(__file__)), "autotrade_replay.py")
-        self.limit_mb = limit_mb
-        self.proc: subprocess.Popen[bytes] | None = None
-        self.log: TextIO | None = None
-        self.st = self._read()
-        self.st.update(running=False)
-        # Файл мог быть испорчен руками или обрывом записи: поля — числа и строка.
-        self.st["next"] = int(num(self.st.get("next"))) or next_run(time.time())
-        for k in ("started", "finished"):
-            self.st[k] = int(num(self.st.get(k)))
-        self.st["error"] = self.st["error"] if isinstance(self.st.get("error"), str) else ""
-        self.st["progress"] = ""
-
-    def _read(self) -> dict[str, Any]:
-        try:
-            with open(os.path.join(self.dir, "backtest_status.json"), encoding="utf-8") as f:
-                got = json.load(f)
-                return got if isinstance(got, dict) else {}
-        except (OSError, ValueError):
-            return {}
-
-    def _write(self) -> None:
-        tmp = os.path.join(self.dir, "backtest_status.json.tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self.st, f, ensure_ascii=False)
-        os.replace(tmp, os.path.join(self.dir, "backtest_status.json"))
-
-    def tick(self, on: bool, now: float | None = None) -> None:
-        now = time.time() if now is None else now
-        req = os.path.join(self.dir, "run.request")
-        if self.proc is not None:
-            rc = self.proc.poll()
-            self._progress()
-            if rc is None and now - num(self.st.get("started"), now) > BT_TIMEOUT_SEC:
-                self._stop(self.proc, terminate=False)
-                self._done(None, "бэктест шёл дольше 6 часов — остановлен")
-            elif rc is not None:
-                self._done(rc, "")
-            return
-        nightly = now >= self.st["next"]
-        if nightly:
-            self.st["next"] = next_run(now)   # при «Стопе» ночной пропускается, а не откладывается до «Старта»
-        if not (os.path.exists(req) or (on and nightly)):
-            if nightly:
-                self._write()
-            return
-        if os.path.exists(req):
-            os.remove(req)
-        if self.limit_mb() < BT_NEED_MB:
-            self.st.update(error=f"службе whale-autotrade разрешено {self.limit_mb():.0f} МБ, бэктесту нужно "
-                                 f"{BT_NEED_MB} — переустановите: sudo bash /home/vadymdota2/WhaleScanner/tools/autotrade-install.sh",
-                           finished=int(now))
-            self._write()
-            return
-        out = os.path.join(self.dir, "run")
-        shutil.rmtree(out, ignore_errors=True)
-        self.log = open(os.path.join(self.dir, "last_run.log"), "w", encoding="utf-8")  # noqa: SIM115 — закрывается в _done
-        self.proc = subprocess.Popen(  # свой скрипт, аргументы списком — без оболочки
-            [sys.executable, "-I", self.script, "--db", self.db, "--out", out, "--cache",
-             os.path.join(self.dir, "cache"), "--pause", str(BT_PAUSE_SEC), "--max-mem-mb", str(BT_MEM_MB),
-             "--since-days", str(BT_DAYS), "--deposit", str(self.deposit()), "--live-dir", os.path.join(self.dir, "live"),
-             "--nice", "19", "--okx-budget", os.path.join(self.dir, core.OKX_BUDGET_FILE)],
-            # Низкий приоритет — сам бэктест (--nice), а не preexec_fn: служба
-            # многопоточная (счета друзей), а preexec_fn при потоках небезопасен
-            # (дочерний процесс может зависнуть на замке, взятом другим потоком).
-            stdout=self.log, stderr=subprocess.STDOUT)
-        self.st.update(running=True, started=int(now), error="", progress="запуск")
-        self._write()
-
-    def deposit(self) -> float:
-        """Капитал для бэктеста — как у счёта сейчас (из состояния торговли);
-        неизвестен или меньше BT_MIN_DEPOSIT (счёт почти пуст: итог в центах
-        ничего не говорит, а критерий просадки — 15 % от него) — 1000 $."""
-        try:
-            with open(os.path.join(self.dir, "live", "state.json"), encoding="utf-8") as f:
-                eq = num(json.load(f).get("equity"))
-        except (OSError, ValueError, AttributeError):
-            eq = 0.0
-        return round(eq, 2) if eq >= BT_MIN_DEPOSIT else 1000.0
-
-    def _progress(self) -> None:
-        """Ход пересчёта (progress.json бэктеста) — во вкладку строкой."""
-        try:
-            with open(os.path.join(self.dir, "run", "progress.json"), encoding="utf-8") as f:
-                p = json.load(f)
-        except (OSError, ValueError):
-            return
-        if not isinstance(p, dict):
-            return
-        total, done = num(p.get("total")), num(p.get("done"))
-        text = f"{p.get('stage', '')}".strip()
-        if total > 0:
-            text += f": {done / total * 100:.0f} % ({int(done):,} из {int(total):,} сделок)".replace(",", " ")
-            spent = time.time() - num(self.st.get("started"), time.time())
-            if 0 < done < total and spent > 60:   # осталось — по скорости с начала пересчёта
-                text += f", осталось ≈ {max(1, round(spent * (total - done) / done / 60))} мин"
-        text += f", сделок {int(num(p.get('trades')))}, запросов к OKX {int(num(p.get('requests')))}"
-        if text != self.st.get("progress"):
-            self.st["progress"] = text[:200]
-            self._write()
-
-    def restart_for_update(self) -> None:
-        """Код обновился посреди пересчёта: остановить его и заказать заново —
-        новая служба сразу начнёт пересчёт новым кодом."""
-        if self.proc is None:
-            return
-        self._stop(self.proc, terminate=True)
-        self._done(None, "код обновился — пересчёт начат заново новой версией")
-        with open(os.path.join(self.dir, "run.request"), "w", encoding="utf-8") as f:
-            json.dump({"at": int(time.time()), "why": "update"}, f)
-
-    @staticmethod
-    def _stop(proc: subprocess.Popen[bytes], terminate: bool) -> None:
-        """Остановить пересчёт: вежливо (terminate), не вышел за 30 с — kill."""
-        if terminate:
-            proc.terminate()
-            try:
-                proc.wait(timeout=30)
-                return
-            except subprocess.TimeoutExpired:
-                pass
-        proc.kill()
-        proc.wait(timeout=30)
-
-    def _done(self, rc: int | None, why: str) -> None:
-        self.proc = None
-        if self.log:
-            self.log.close()
-            self.log = None
-        out = os.path.join(self.dir, "run")
-        if not why:
-            if rc == 3:
-                why = f"бэктесту не хватило предела памяти {BT_MEM_MB} МБ — остановлен сам, сервер не тронут"
-            elif rc != 0 or not os.path.isfile(os.path.join(out, "summary.json")):
-                why = f"бэктест завершился с кодом {rc} (last_run.log)"
-        if not why:
-            prev, cur = os.path.join(self.dir, "prev"), os.path.join(self.dir, "latest")
-            shutil.rmtree(prev, ignore_errors=True)
-            if os.path.isdir(cur):
-                os.replace(cur, prev)
-            os.replace(out, cur)
-        self.st.update(running=False, finished=int(time.time()), error=why, progress="")
-        self._write()
-
-
 # ── автоочистка: память и диск не растут ─────────────────────────────────────
 
 CLEAN_SEC = 600                    # раз в 10 минут
 LOG_MAX_BYTES = 5 << 20            # live.log больше — в live.log.1 (одна старая копия)
 FRIEND_LOG_MAX_BYTES = 1 << 20     # журнал счёта друга (их до 500) — 1 МБ и одна старая копия: до 1 ГБ на всех, а не 5
-OLD_LOG_DAYS = 30                  # старая копия журнала (live.log.1, last_run.log.1) — не старше
+OLD_LOG_DAYS = 30                  # старая копия журнала (live.log.1) — не старше
 TMP_MAX_SEC = 3600                 # *.tmp старше часа — обрывок записи после сбоя (служба или API упали посреди)
 ORPHAN_SEC = 3600                  # каталог счёта, которого нет в списке, — стереть, если час не менялся
-RUN_MAX_SEC = 86_400               # недописанный пересчёт (run/) без процесса — убрать через сутки
-# Кеш бэктеста — только каталог, ставки фандинга и обороты OKX; остальное в нём
-# (чужое, обрывки) — удаляется.
-CACHE_KEEP = re.compile(r"replay_instruments\.json|replay_(funding|volume)_[A-Za-z0-9_-]+\.json")
 # Файлы с ключом OKX (открытым или зашифрованным): перед удалением — затереть.
 KEY_FILES = ("key.inbox", "key.inbox.tmp", "key.next", "key.next.tmp", "key.vault", "key.vault.tmp")
-CACHE_MAX_DAYS = 30                # кеш бэктеста (каталог и ставки OKX) — не старше
-CACHE_MAX_BYTES = 500 << 20        # и не больше 500 МБ (старые — первыми)
-RSS_MAX_MB = 550                   # служба (без бэктеста; с 500 счетами друзей) больше — перезапуск через systemd (550 + бэктест 1200 < MemoryMax 1792)
+RSS_MAX_MB = 550                   # служба (с 500 счетами друзей) больше — перезапуск через systemd (MemoryMax 768)
+# Бэктест удалён (правило владельца 06.12.2026: «с него толку 0»): его файлы,
+# оставшиеся в каталоге модуля, — убрать (Janitor).
+BACKTEST_LEFTOVERS = ("latest", "prev", "run", "cache", "last_run.log", "last_run.log.1", "backtest_status.json",
+                      "backtest_status.json.tmp", "run.request")
 
 
 def rss_mb() -> float:
@@ -1258,9 +1031,8 @@ def shred(path: str) -> None:
 class Janitor:
     """Раз в 10 минут: истёкшие запреты бумаг — убрать; журнал — с ротацией
     (старая копия — не старше OLD_LOG_DAYS); обрывки записи (*.tmp старше
-    часа) и недописанный пересчёт — убрать; кеш
-    бэктеста — только свои файлы, не старше 30 дней и не больше 500 МБ
-    (не во время пересчёта); сборка мусора. Сделки (trades.jsonl) не
+    часа) и файлы удалённого бэктеста (BACKTEST_LEFTOVERS) — убрать; сборка
+    мусора. Сделки (trades.jsonl) не
     трогаются — это история счёта. Если служба всё равно разрослась
     больше RSS_MAX_MB — выход: systemd поднимет её заново (позиция — на
     бирже, состояние — в файле, ничего не теряется)."""
@@ -1273,7 +1045,7 @@ class Janitor:
     def due(self, now: float) -> bool:
         return now - self.last >= CLEAN_SEC
 
-    def run(self, tr: Trader | None, bts: Backtests | None, now: float) -> bool:
+    def run(self, tr: Trader | None, now: float) -> bool:
         """Очистка; True — пора перезапуститься (память не вернулась). Своего
         счёта может не быть (ключ не принят) — служба ведёт счета друзей."""
         self.last = now
@@ -1281,20 +1053,19 @@ class Janitor:
             self.tidy(tr, now)
         else:
             self.prune(os.path.join(self.dir, "live"), now)   # своего трейдера нет — его каталог всё равно чистим
-        busy = bts is not None and bts.proc is not None   # идёт пересчёт — его лог и кеш не трогаем
-        if not busy:
-            self.rotate(os.path.join(self.dir, "last_run.log"))
-            self.prune(self.dir, now)
-            self.clean_cache(os.path.join(self.dir, "cache"), now)
-            run = os.path.join(self.dir, "run")
-            with contextlib.suppress(OSError):
-                if now - os.path.getmtime(run) > RUN_MAX_SEC:
-                    shutil.rmtree(run, ignore_errors=True)   # служба упала посреди пересчёта — его обрывок
+        self.prune(self.dir, now)
+        for name in BACKTEST_LEFTOVERS:   # бэктест удалён — его файлы не нужны
+            path = os.path.join(self.dir, name)
+            if os.path.isdir(path) and not os.path.islink(path):
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                with contextlib.suppress(OSError):
+                    os.remove(path)
         gc.collect()
         mb = self.rss()
         if tr is not None:
             tr.st["janitor"] = {"at": int(now * 1000), "rss_mb": round(mb, 1)}
-        return mb > RSS_MAX_MB and not busy and (tr is None or "entering" not in tr.st)
+        return mb > RSS_MAX_MB and (tr is None or "entering" not in tr.st)
 
     def tidy(self, tr: Trader, now: float, log_max: int = LOG_MAX_BYTES) -> None:
         """Счёт (свой и каждого друга): истёкшие запреты бумаг и паузы — убрать,
@@ -1344,39 +1115,6 @@ class Janitor:
                         os.remove(e.path)
                 gone += 1
         return gone
-
-    @staticmethod
-    def clean_cache(cache: str, now: float) -> int:
-        """Кеш бэктеста: не свой файл (CACHE_KEEP) или старше 30 дней —
-        удалить; всё равно больше 500 МБ — удалять самые старые. Сколько байт
-        освобождено."""
-        try:
-            files = [(e.stat().st_mtime, e.stat().st_size, e.path) for e in os.scandir(cache) if e.is_file()]
-        except OSError:
-            return 0
-        freed = 0
-        keep = []
-        for mtime, size, path in sorted(files):
-            # Не свой файл (свечи прежних версий бэктеста) или старше 30 дней — удалить.
-            if now - mtime > CACHE_MAX_DAYS * 86400 or not CACHE_KEEP.fullmatch(os.path.basename(path)):
-                try:
-                    os.remove(path)
-                    freed += size
-                except OSError:
-                    pass
-            else:
-                keep.append((mtime, size, path))
-        total = sum(size for _m, size, _p in keep)
-        for _mtime, size, path in keep:  # старые первыми
-            if total <= CACHE_MAX_BYTES:
-                break
-            try:
-                os.remove(path)
-                freed += size
-                total -= size
-            except OSError:
-                pass
-        return freed
 
 
 # ── хранилище ключей друзей ──────────────────────────────────────────────────
@@ -1522,7 +1260,6 @@ class Trader:
         self.scan_pos: dict[str, dict[str, Decimal]] = {
             w: {c: Decimal(v) for c, v in p.items()} for w, p in self.st["scan_pos"].items()}
         self.scan_out: list[tuple[str, int, str]] = []       # ждущие сигналы, чей трейдер уже вышел (снять)
-        self._fee_at = 0.0                   # комиссии счёта — запрошены (time.time())
         self.leaders: dict[str, list[float]] = {}   # трейдеры на сутки: кошелёк → итоги core.trader_results
         self.leaders_day = -1                       # сутки (UTC), на которые отобраны
         self.picked: dict[str, list[float]] = {}    # отобранные фильтрами на эти сутки
@@ -1591,8 +1328,7 @@ class Trader:
                 used.add(op["slot"])
         if not isinstance(st.get("entering"), dict):
             st.pop("entering", None)
-        if not isinstance(st.get("fee_rate"), dict):
-            st.pop("fee_rate", None)
+        st.pop("fee_rate", None)   # комиссии счёта для бэктеста — бэктест удалён
         st["scan_pos"] = scan_base(st.get("scan_pos"))
         st["error"] = st["error"] if isinstance(st.get("error"), str) else ""
         return st
@@ -1707,19 +1443,9 @@ class Trader:
         self.equity = self.okx.equity()
         self.last_sync = time.time()
         try:
-            self.instruments()   # каталог (XPERP европейского счёта) — до комиссий: их вид рынка от него
+            self.instruments()   # каталог (XPERP европейского счёта)
         except OkxError as e:
             self.event(f"каталог бумаг OKX недоступен — {e}")
-        if time.time() - self._fee_at >= FEE_TTL:
-            self._fee_at = time.time()
-            kind = "FUTURES" if self.xperp else "SWAP"
-            try:
-                fee = self.okx.trade_fee(kind)
-            except OkxError as e:
-                fee = None
-                self.event(f"комиссии счёта OKX не получены — {e}")
-            if fee is not None:   # для бэктеста: те же комиссии, что у счёта
-                self.st["fee_rate"] = {"taker": fee[0], "maker": fee[1], "at": self.clock()}
         held = {str(p.get("instId")) for p in self.positions}
         if self.st.get("own_unknown"):
             self.st["own_unknown"] = {k: v for k, v in self.st["own_unknown"].items() if k in held}
@@ -2258,7 +1984,7 @@ class Trader:
         раз в SCAN_SEC (пять в минуту — правило владельца 05.12.2026), по
         порядку (круг — N × SCAN_SEC секунд, без ускорения); по часам: в
         отрезок m (SCAN_SEC секунд) — сохранённый номер m mod N (перезапуск не сдвигает круг). Это единственный источник
-        входов: база бота — только для отбора и бэктеста. Кошелёк — основная
+        входов: база бота — только для отбора. Кошелёк — основная
         площадка и HIP-3 (SCAN_DEXES: акции, золото… — xyz:…). Позиция, которой
         с его прошлого опроса не было (или она развернулась), — сигнал: точка
         входа — его средняя цена на Hyperliquid. Первый опрос кошелька — только
@@ -3548,14 +3274,10 @@ def mtimes(paths: list[str]) -> list[float]:
     return [os.path.getmtime(p) if os.path.exists(p) else 0.0 for p in paths]
 
 
-def code_updated(me: list[str], stamp: list[float], bts: Backtests, tr: Trader | None) -> bool:
-    """Код обновился (автодеплой) — True: выйти, systemd поднимет с новым.
-    Идущий пересчёт — остановить и заказать заново (новая служба начнёт его
-    новым кодом)."""
+def code_updated(me: list[str], stamp: list[float], tr: Trader | None) -> bool:
+    """Код обновился (автодеплой) — True: выйти, systemd поднимет с новым."""
     if mtimes(me) == stamp:
         return False
-    if bts.proc is not None:
-        bts.restart_for_update()
     if tr is not None:
         tr.event("код обновился — перезапуск")
         tr.save()
@@ -3619,16 +3341,6 @@ def write_beat(data_dir: str, friends: Accounts) -> None:
                       json.dumps({"at": now_ms(), "vault": friends.vault is not None}).encode())
 
 
-def switch_on(data_dir: str) -> bool:
-    """«Старт» своего счёта (switch.json) — и без трейдера (ключ не принят)."""
-    try:
-        with open(os.path.join(data_dir, "switch.json"), encoding="utf-8") as f:
-            got = json.load(f)
-    except (OSError, ValueError):
-        return False
-    return isinstance(got, dict) and got.get("on") is True
-
-
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Копирование трейдеров Hyperliquid — реальная торговля на OKX")
     ap.add_argument("--db", default=os.environ.get("WHALE_HL_DB_FILE", "hyperliquid.db"), help="база бота (только чтение)")
@@ -3666,12 +3378,11 @@ def main(argv: list[str] | None = None) -> int:
     # нельзя, реже — сбой сети при старте оставил бы свои позиции без
     # присмотра на минуты).
     owner_at = time.time()
-    # Код обновился (и торговли, и бэктеста) — перезапуск службы.
-    me = [os.path.abspath(__file__), core.__file__, os.path.join(os.path.dirname(os.path.abspath(__file__)), "autotrade_replay.py")]
+    # Код обновился — перезапуск службы.
+    me = [os.path.abspath(__file__), core.__file__]
     stamp = mtimes(me)
     # Вход, начатый до перезапуска и не записанный, разберёт первая сверка шага
     # (resolve_entering; своя позиция без записи — find_own по метке ордера).
-    bts = Backtests(a.dir, a.db)
     jan = Janitor(a.dir)
     fails, pause_until = 0, 0.0
 
@@ -3695,17 +3406,13 @@ def main(argv: list[str] | None = None) -> int:
             tidy = jan.due(now)
             if tidy:
                 try:
-                    if jan.run(tr, bts, now):
+                    if jan.run(tr, now):
                         note(f"служба заняла больше {RSS_MAX_MB} МБ — перезапуск")
                         if tr is not None:
                             tr.save()
                         return 0
                 except Exception as e:  # noqa: BLE001 — очистка не должна ронять торговлю
                     note(f"очистка: {e}")
-            try:
-                bts.tick(switch_on(a.dir))
-            except Exception as e:  # noqa: BLE001 — сбой бэктеста не должен ронять торговлю
-                note(f"бэктест: {e}")
             if tr is not None and now >= pause_until:
                 try:
                     tr.step()
@@ -3728,7 +3435,7 @@ def main(argv: list[str] | None = None) -> int:
             except Exception as e:  # noqa: BLE001 — счета друзей не должны ронять свой счёт
                 note(f"счета друзей: {e}")
             write_beat(a.dir, friends)
-            if code_updated(me, stamp, bts, tr):
+            if code_updated(me, stamp, tr):
                 return 0
             time.sleep(POLL_SEC)
     finally:

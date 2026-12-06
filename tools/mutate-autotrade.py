@@ -2,7 +2,7 @@
 # © 2026 Wallet Tracker. Все права защищены — см. LICENSE.
 """Мутационная проверка реальной торговли: python3 tools/mutate-autotrade.py
 
-Портим tools/autotrade_live.py, autotrade_replay.py и autotrade_core.py по
+Портим tools/autotrade_live.py и autotrade_core.py по
 одному месту (правило владельца, граница, знак, защита) и гоняем тесты.
 Убитая мутация — тесты заметили порчу; выжившая — дыра в тестах. Файл после каждой мутации возвращается как был.
 Эквивалентные мутации (не меняют ничего наблюдаемого) помечены и в счёт не
@@ -14,23 +14,15 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PATH = os.path.join(ROOT, "tools", "autotrade_live.py")
-CORE_PATH = os.path.join(ROOT, "tools", "autotrade_core.py")  # отбор трейдеров, размер по ликвидации, база — общие с бэктестом
-RP_PATH = os.path.join(ROOT, "tools", "autotrade_replay.py")    # бэктест-повтор по правилам живого бота
+CORE_PATH = os.path.join(ROOT, "tools", "autotrade_core.py")  # отбор трейдеров, размер копии, учёт OKX, транспорт
 TESTS = ["tests/autotrade_live_test.py", "tests/autotrade_live_security_test.py", "tests/autotrade_live_props_test.py",
-         "tests/autotrade_replay_test.py", "tests/autotrade_core_test.py", "tests/autotrade_live_edges_test.py", "tests/autotrade_policy_test.py"]
-ENV = {**os.environ, "AUTOTRADE_PROPS": "400", "AUTOTRADE_FUZZ": "400", "AUTOTRADE_SCALE_ROWS": "20000",
-       "PYTHONDONTWRITEBYTECODE": "1"}
-# Свеча «по началу» в повторе: все запросы свечи — ровно на её начале
-# (решение — открытие свечи), округление ничего не меняет — наблюдаемо то же
-# самое (оставлено как защита).
-EQUIV: set[str] = {"повтор: свеча — по началу"}
+         "tests/autotrade_core_test.py", "tests/autotrade_live_edges_test.py", "tests/autotrade_policy_test.py"]
+ENV = {**os.environ, "AUTOTRADE_PROPS": "400", "AUTOTRADE_FUZZ": "400", "PYTHONDONTWRITEBYTECODE": "1"}
+# Эквивалентные мутации (не меняют ничего наблюдаемого) — сейчас нет.
+EQUIV: set[str] = set()
 
 MUTS = [
     ("        os.chmod(a.dir, 0o700)\n        os.chmod(live_dir, 0o700)\n", "", "каталоги модуля — только владельцу"),
-    ("        return round(eq, 2) if eq >= BT_MIN_DEPOSIT else 1000.0", "        return round(eq, 2) if eq > 0 else 1000.0",
-     "бэктест: почти пустой счёт — от 1000 $"),
-    ('                    if until is not None and num(t.get("closed"), num(t.get("opened"))) >= until:', '                    if False:',
-     "сохранённые для бэктеста — только по прошлому"),
     ("    except (ValueError, RecursionError):\n        # RecursionError", "    except ValueError:\n        # RecursionError",
      "фаззинг: сверхглубокий JSON — ошибка ответа, не падение"),
     ("    return one if CONTRACT_USD_MIN <= one <= CONTRACT_USD_MAX else None", "    return one",
@@ -108,7 +100,6 @@ MUTS = [
     ('            core.okx_take(core.okx_budget_path, path.split("?", 1)[0], True)', '            pass', "учёт OKX: запросы торговли — в учёт"),
     ('        if not private and core.okx_budget_path is not None:', '        if core.okx_budget_path is not None:', "учёт OKX: подписанные — не в учёт"),
     ('            core.okx_take(okx_budget, "", True)', '            pass', "учёт OKX: признак жизни службы"),
-    ('"--okx-budget", os.path.join(self.dir, core.OKX_BUDGET_FILE)]', '"--okx-budget", ""]', "учёт OKX: бэктест — в учёте службы"),
     ('        if got is False:\n            raise OkxError("hl_budget"', '        if False:\n            raise OkxError("hl_budget"', "бюджет HL: выбран целиком — запроса нет"),
     ('        if got is None and hl_budget_path not in _hl_warned:', '        if got is None:', "бюджет HL: учёт недоступен — одна строка в журнал"),
     ('    reserve = min(HL_RESERVE_MAX, max(HL_RESERVE_MIN, 2 * auto_used)) if alive else 0', '    reserve = 0', "бюджет HL: резерв автоторговли"),
@@ -128,7 +119,6 @@ MUTS = [
     ('            if vol < core.MIN_VOLUME_USD:\n                return self._skip("illiquid"', '            if False:\n                return self._skip("illiquid"', "неликвидная крипта — не входим"),
     ('                    vol = max(vol, self.okx.quote(swap)[1])', '                    pass', "неликвидная: европейский контракт — по обороту монеты на USDT-SWAP"),
     ('        return last, max(0.0, num(r.get("volCcy24h")) * last)', '        return last, max(0.0, num(r.get("volCcy24h")))', "оборот OKX — в $ (монеты × цена)"),
-    ('replay_(funding|volume)_', 'replay_funding_', "кеш бэктеста: обороты — свои, не стираем"),
     ('        if repeated(self.st.get("events"), text):\n            return', '        if False:\n            return', "журнал: повтор строки — одной"),
     ('    return 0 <= time.time() - at < EVENT_REPEAT_SEC', '    return True', "журнал: повтор — снова через 10 минут"),
     ('    if not repeated(ev, msg):', '    if True:', "ключ не принят снова — строка не множится"),
@@ -145,7 +135,6 @@ MUTS = [
     ('            if uid and uid in friends.uids.values():', '            if False:', "свой счёт: уже подключён как счёт друга — нет"),
     ('            friends.owner_uid = uid', '            pass', "свой счёт: его uid — для проверки друзей"),
     ('                      json.dumps({"at": now_ms(), "vault": friends.vault is not None}).encode())', '                      json.dumps({"at": now_ms(), "vault": True}).encode())', "служба: сигнал жизни — есть ли ключ хранилища"),
-    ('    return isinstance(got, dict) and got.get("on") is True\n\n\ndef main(', '    return isinstance(got, dict)\n\n\ndef main(', "свой «Старт» — из switch.json"),
     ('        if tr is not None:\n            self.tidy(tr, now)', '        self.tidy(tr, now)  # type: ignore[arg-type]', "очистка — и без своего счёта"),
     ('        if "withdraw" in perm:', '        if False:', "друзья: ключ с правом вывода — не берём"),
     ('                      seal(self.vault, json.dumps({k: got[k] for k in fields}).encode()))', '                      json.dumps({k: got[k] for k in fields}).encode())', "друзья: ключ — в хранилище зашифрованным"),
@@ -197,12 +186,7 @@ MUTS = [
     # Правила владельца
     ('        st["opens"] = opens[:OPENS_KEEP]', '        st["opens"] = opens[:MAX_OPEN]', "записи позиций — не по MAX_OPEN"),
     ('OPENS_KEEP = 12 ', 'OPENS_KEEP = 13 ', "записей позиций — не больше 12"),
-    ("    if bts.proc is not None:\n        bts.restart_for_update()", "    if False:\n        bts.restart_for_update()", "код обновился — пересчёт заново новым кодом"),
     ("    if mtimes(me) == stamp:\n        return False", "    if True:\n        return False", "код обновился — служба перезапускается"),
-    ("        self._done(None, \"код обновился — пересчёт начат заново новой версией\")\n        with open(", "        self._done(None, \"код обновился — пересчёт начат заново новой версией\")\n        if False:\n          with open(", "код обновился — пересчёт заказан заново"),
-    ("            if 0 < done < total and spent > 60:", "            if False:", "ход пересчёта — сколько осталось"),
-    ("max(1, round(spent * (total - done) / done / 60))", "max(1, round(spent * total / done / 60))", "осталось — по оставшимся сделкам"),
-    ('        con = self._kept if self.keep and self._kept is not None else core.open_ro(self.db)', '        con = core.open_ro(self.db)', "бэктест — одно соединение с базой"),
     ("        if (his is None and len(slots) >= MAX_OPEN) or len(self.st[\"opens\"]) >= OPENS_KEEP:", "        if (his is None and len(slots) > MAX_OPEN) or len(self.st[\"opens\"]) >= OPENS_KEEP:", "больше MAX_OPEN стойл — не открываем"),
     ("        if (his is None and len(slots) >= MAX_OPEN) or len(self.st[\"opens\"]) >= OPENS_KEEP:", "        if len(slots) >= MAX_OPEN or len(self.st[\"opens\"]) >= OPENS_KEEP:", "у трейдера своё стойло — в него и когда все заняты"),
     ("                    or any(o[\"inst\"] == op[\"inst\"] for o in opens):", "                    or False:", "состояние: повтор бумаги — одна запись"),
@@ -240,16 +224,16 @@ MUTS = [
     ('                if (num(profiles.get(w, {}).get("at")) < day or profiles.get(w, {}).get("rules") != rules)', '                if (num(profiles.get(w, {}).get("at")) < day)', "профиль: правила изменились — снова"),
     ('        todo = [w for w in [*sorted(self.leaders), *sorted(set(self.picked) - set(self.leaders))]', '        todo = [w for w in sorted(set(self.picked) | set(self.leaders))', "профиль: сохранённые — первыми"),
     ('if lead and lead[0] > 0 else ""))', 'if lead else ""))', "журнал входа: сохранённый без сделок — без деления на 0"),
-    ('    keep = {w: t for w, t in added.items() if ADDED.fullmatch(w) and t > removed.get(w, -1.0) and (until is None or t < until)}', '    keep = {w: t for w, t in added.items() if ADDED.fullmatch(w) and (until is None or t < until)}', 'сохранённый владельцем: удалён после — нет'),
-    ('    keep = {w: t for w, t in added.items() if ADDED.fullmatch(w) and t > removed.get(w, -1.0) and (until is None or t < until)}', '    keep = {w: t for w, t in added.items() if ADDED.fullmatch(w) and t > removed.get(w, -1.0)}', 'сохранённый владельцем: бэктест — без будущего'),
-    ('    keep = {w: t for w, t in added.items() if ADDED.fullmatch(w) and t > removed.get(w, -1.0) and (until is None or t < until)}', '    keep = {w: t for w, t in added.items() if t > removed.get(w, -1.0) and (until is None or t < until)}', 'сохранённый владельцем: только кошелёк'),
     ('    removed = {w: max(removed.get(w, -1.0), ban.get(w, -1.0)) for w in {*removed, *ban}}', '    removed = {w: removed.get(w, -1.0) for w in {*removed, *ban}}', 'бан: забаненный — не сохранён'),
-    ('                     if until is None or t < until)', '                     if True)', 'бан: бэктест — без будущего'),
     ('            self.picked = {w: r for w, r in picked.items() if w not in ban}', '            self.picked = dict(picked)', 'бан: не кандидат, не опрашиваем'),
     ('        if day == self.leaders_day and keys == self._kept_keys and ban == self._ban:', '        if day == self.leaders_day and keys == self._kept_keys:', 'бан: сразу, без новых суток'),
     ('                if keys == self._kept_keys and ban == self._ban:', '                if keys == self._kept_keys:', 'бан: база не ответила — прежний отбор без забаненного'),
     ('"banned": len(picked) - len(self.picked),', '"banned": 0,', 'бан: сколько забанено — во вкладку'),
     ('("kept_removed.json", "kept_added.json", "kept_banned.json")),', '("kept_removed.json", "kept_added.json")),', 'бан: в подписи — пересчёт'),
+    ('    keep = {w: t for w, t in added.items() if ADDED.fullmatch(w) and t > removed.get(w, -1.0)}', '    keep = {w: t for w, t in added.items() if ADDED.fullmatch(w)}', 'сохранённый владельцем: удалён после — нет'),
+    ('    keep = {w: t for w, t in added.items() if ADDED.fullmatch(w) and t > removed.get(w, -1.0)}', '    keep = {w: t for w, t in added.items() if t > removed.get(w, -1.0)}', 'сохранённый владельцем: только кошелёк'),
+    ('        for name in BACKTEST_LEFTOVERS:   # бэктест удалён — его файлы не нужны', '        for name in ():', 'файлы удалённого бэктеста — убираются'),
+    ('            if os.path.isdir(path) and not os.path.islink(path):', '            if os.path.isdir(path):', 'файлы бэктеста: ссылка — убрать ссылку, не то, куда ведёт'),
     ('            archive_trades(self.dir, e.path, acc, now)', '            pass', "сохранённые — удалённый друг: его сделки в историю"),
     ('        if os.path.getsize(src) > 0:', '        if True:', "сохранённые — пустой файл сделок не переносим"),
     ('os.scandir(os.path.join(data_dir, KEPT_HISTORY))', 'os.scandir(os.path.join(data_dir, "nope"))', "сохранённые — сделки удалённых друзей в счёт"),
@@ -283,7 +267,6 @@ MUTS = [
     ('now - s["ts"] > COPY_WAIT_MS or s.get("wallet") not in self.leaders:', 'now - s["ts"] > COPY_WAIT_MS:', "сигналы — только сохранённых трейдеров"),
     ('now - s["ts"] > COPY_WAIT_MS or s.get("wallet") not in self.leaders:', 'now - s["ts"] > COPY_WAIT_MS or s.get("wallet") not in self.leaders | dict.fromkeys(self.copy_wallets()):',
      "удалён из сохранённых, копия открыта — новых его позиций не берём"),
-    ('    if until is not None:   # бэктест: удалённые и забаненные позже этих суток — тогда ещё сохранены', '    if False:', "бэктест: удалён позже суток — тогда ещё сохранён"),
     ('        self.refresh_leaders()\n        if self.snap:\n            self.profiles_step()\n        if not self.is_on():\n            self.save()\n            return\n', '        if not self.is_on():\n            self.save()\n            return\n        self.refresh_leaders()\n        if self.snap:\n            self.profiles_step()\n', "кандидаты и бан — и при «Стопе»"),
     ('        if self.snap:\n            self.profiles_step()\n        if not self.is_on():\n            self.save()\n            return\n', '        if not self.is_on():\n            self.save()\n            return\n        if self.snap:\n            self.profiles_step()\n', "профили кандидатов — и при «Стопе»"),
     ('        return picked, funnel, sum(1 for r in res.values() if r[0] > 0)', '        return picked, funnel, len(res)', "кошельков с закрытиями — без одних открытий"),
@@ -431,105 +414,15 @@ MUTS = [
     ("                        xperp.setdefault(i.split(\"-\", 1)[0], i)\n", "", "европейский бессрочный — первым"),
     ("startswith(f\"{TAG}in\") and o.get(\"state\")", "startswith(\"\") and o.get(\"state\")", "своя позиция — по метке ордера"),
     ("                    and (1 if o.get(\"side\") == \"buy\" else -1) == side", "                    and True", "своя позиция — та же сторона"),
-    ("        if self.limit_mb() < BT_NEED_MB:", "        if False:", "бэктест — только при достаточной памяти службы"),
-    ('if not (os.path.exists(req) or (on and nightly)):', 'if not (on and (os.path.exists(req) or nightly)):', "пересчёт по кнопке — и при «Стопе»"),
-    ('if not (os.path.exists(req) or (on and nightly)):', 'if not (os.path.exists(req) or nightly):', "ночной пересчёт — только при «Старте»"),
-    ('            self.st["next"] = next_run(now)   # при «Стопе»', '            pass   # при «Стопе»', "ночной при «Стопе» — пропущен, а не отложен"),
-    ('"--live-dir", os.path.join(self.dir, "live"),\n', '\n', "бэктест — комиссии счёта"),
-    ('            self.instruments()   # каталог (XPERP европейского счёта) — до комиссий: их вид рынка от него\n', '            pass\n', "каталог — до комиссий (вид рынка XPERP)"),
-    ("            proc.terminate()\n", "", "«Стоп» прерывает пересчёт"),
-    ("            except subprocess.TimeoutExpired:\n                pass\n        proc.kill()", "            except subprocess.TimeoutExpired:\n                pass\n            return\n        proc.kill()",
-     "не вышел по «Стоп» — kill"),
     ("and ms - num(b.get(\"at\")) < (BLOCK_MS", "and ms - num(b.get(\"at\")) < 10**15 + (BLOCK_MS", "очистка: истёкшие запреты бумаг"),
     ("            if os.path.getsize(path) > limit:", "            if False:", "ротация журнала"),
     ("            if (e.name.endswith(\".tmp\") and age > TMP_MAX_SEC) \\", "            if False \\", "очистка: обрывки записи — убрать"),
     ("            if (e.name.endswith(\".tmp\") and age > TMP_MAX_SEC) \\", "            if (e.name.endswith(\".tmp\")) \\", "очистка: свежий обрывок записи — не трогать"),
     ("                    or (e.name.endswith(\".log.1\") and age > OLD_LOG_DAYS * 86400):", "                    or (e.name.endswith(\".log.1\")):", "очистка: старая копия журнала — только старше 30 дней"),
-    ("            if now - mtime > CACHE_MAX_DAYS * 86400 or not CACHE_KEEP.fullmatch(os.path.basename(path)):", "            if now - mtime > CACHE_MAX_DAYS * 86400:", "кеш: не свои файлы (свечи прежних версий) — удаляются"),
-    ("            if now - mtime > CACHE_MAX_DAYS * 86400 or not CACHE_KEEP.fullmatch(os.path.basename(path)):", "            if not CACHE_KEEP.fullmatch(os.path.basename(path)):", "кеш старше 30 дней — удаляется"),
     ("            if isinstance(st, dict) and (st.get(\"opens\") or st.get(\"entering\")):", "            if False:", "очистка друзей: с позициями бота — не стирать"),
     ("            if running or not self._free(acc) or not self._idle(e.path, now):", "            if running or not self._free(acc):", "очистка друзей: свежий каталог — не стирать"),
     ("        if not isinstance(rows, list):\n            return\n        listed", "        if not isinstance(rows, list):\n            rows = []\n        listed", "очистка друзей: список не прочитать — ничего не стирать"),
     ("                    friends.purge(time.time())", "                    pass", "служба: каталоги удалённых друзей — стираются"),
-]
-
-RP_MUTS = [
-    ('            self.leaders = {w: r for w, r in self.leaders.items() if w not in ban}', '            pass', 'бэктест: забаненные владельцем — не в отборе'),
-    ("        if margin * our_lev > core.volume_cap(vol):   # вход — не больше доли суточного оборота (как у бота)", "        if False:", "повтор: вход — не больше доли оборота монеты"),
-    ("        vol = math.inf   # оборот неизвестен (без данных) — без предела", "        vol = 0.0", "повтор: оборот неизвестен — без предела"),
-    ("                    if t - self.leaders_at >= core.DAY_MS:\n                        self.pick(t)", "                    if False:\n                        self.pick(t)",
-     "повтор: отбор — на каждые сутки, без будущего"),
-    ("        self.pick(since)\n", "        self.pick(until)\n", "повтор: первый отбор — на начало периода"),
-    ("        if wallet not in self.leaders and wallet not in self.slots:", "        if wallet not in self.leaders:",
-     "повтор: выпал из отбора, копия открыта — его новые позиции в стойло"),
-    ("    core.okx_budget_path = a.okx_budget or None", "    pass", "учёт OKX: бэктест — в общем учёте"),
-    ('                        self.copy_brake(w, t)', '                        pass', "повтор: стоп-кран"),
-    ('if w == wallet and c["td"] == "cross"]', 'if w == wallet]', "повтор: стоп-кран — только кросс"),
-    ('        if loss > core.brake_limit(cross[0]["slot_cap"]):', '        if loss > 2 * core.brake_limit(cross[0]["slot_cap"]):', "повтор: стоп-кран — предел"),
-    ('                self.skips["illiquid"] += 1\n                return', '                self.skips["illiquid"] += 1', "повтор: неликвидная крипта — не входим"),
-    ('if not self.instr or swap in self.instr else 0.0', 'if True else 0.0', "повтор: крипты нет на OKX — оборота нет"),
-    ('        return self.of(inst).get(ts // core.DAY_MS * core.DAY_MS - core.DAY_MS, 0.0)', '        return self.of(inst).get(ts // core.DAY_MS * core.DAY_MS, 0.0)', "повтор: оборот — прошлых суток (без будущего)"),
-    ('    if not isinstance(r, list) or len(r) < 9 or r[8] != "1":', '    if not isinstance(r, list) or len(r) < 9:', "повтор: оборот — только закрытые сутки"),
-    ('    return (t, x) if t > 0 and math.isfinite(x) and x >= 0 else None', '    return (t, x) if t > 0 and math.isfinite(x) else None', "повтор: отрицательный оборот — мусор"),
-    ('"bar": "1Dutc"', '"bar": "1D"', "повтор: сутки — UTC"),
-    ('    if a.nice > 0:\n        os.nice(a.nice)', '    if False:\n        os.nice(a.nice)', "повтор: низкий приоритет — сам (--nice)"),
-    ('        "halves": halves(trades, since, now),', '', 'повтор: итог по половинам — в итоге'),
-    ('"fees": round(sum(t.fees for t in trades), 2),', '"fees": round(sum(t.pnl for t in trades), 2),', 'повтор: комиссии — в итогах'),
-    ('for t in trades if t.entry_t < mid), 0.0), 2),', 'for t in trades if t.entry_t <= mid), 0.0), 2),', 'повтор: половины — середина во второй'),
-    ('for t in trades if t.entry_t >= mid), 0.0), 2)]', 'for t in trades if t.entry_t > mid), 0.0), 2)]', 'повтор: половины — середина не теряется'),
-    ('    mid = since + (now - since) // 2', '    mid = since + (now - since) // 3', 'повтор: половины — пополам'),
-    ('start - core.LEADER_DAYS * core.DAY_MS, start), start)', '0, start), start)', 'повтор: трейдеры — за 30 дней'),
-    ('        pnl = cur["realized"] + cur["coins"] * side * (px - cur["avg"]) - cur["fees"] - cur["funding"]', '        pnl = cur["realized"] + cur["coins"] * side * (px - cur["avg"]) - cur["fees"]', 'повтор: фандинг — в итоге сделки'),
-    ('            if whole:\n                with open(self._file(inst) + ".tmp", "w", encoding="utf-8") as f:\n                    json.dump(sorted([t, x] for t, x in have.items()), f)\n                os.replace(self._file(inst) + ".tmp", self._file(inst))\n        self.rates[inst]', '            if True:\n                with open(self._file(inst) + ".tmp", "w", encoding="utf-8") as f:\n                    json.dump(sorted([t, x] for t, x in have.items()), f)\n                os.replace(self._file(inst) + ".tmp", self._file(inst))\n        self.rates[inst]', 'повтор: ставки — в кеш только целым проходом'),
-    ('if len(rows) < 100 or not got or min(t for t, _ in got) <= max(newest, self.since):', 'if not got or min(t for t, _ in got) <= max(newest, self.since):', 'повтор: неполная страница ставок — последняя'),
-    ('            if whole:\n                with open(self._file(inst) + ".tmp", "w", encoding="utf-8") as f:\n                    json.dump(sorted([t, x] for t, x in have.items()), f)\n                os.replace(self._file(inst) + ".tmp", self._file(inst))\n        self.days[inst]', '            if True:\n                with open(self._file(inst) + ".tmp", "w", encoding="utf-8") as f:\n                    json.dump(sorted([t, x] for t, x in have.items()), f)\n                os.replace(self._file(inst) + ".tmp", self._file(inst))\n        self.days[inst]', 'повтор: обороты — в кеш только целым проходом'),
-    ('if len(rows) < 100 or not got or min(t for t, _ in got) <= max(newest, self.since - core.DAY_MS):', 'if len(rows) < 100 or not got:', 'повтор: обороты — до начала периода, не дальше'),
-    (' and abs(x) < 0.1 else None', ' else None', 'повтор: абсурдная ставка — не ставка'),
-    ('        "by_wallet": group(lambda t: t.wallet)[:50],', '        "by_wallet": group(lambda t: "")[:50],', 'повтор: итог по трейдерам'),
-    ('        cur["his_max"] = max(cur["his_max"], abs(after))\n', '', 'повтор копии: 90 % от самой большой его позиции'),
-    ('            cur["fees"] += cur["coins"] * px * self.a.fee_taker / 100\n        pnl', '        pnl', 'повтор копии: комиссия выхода'),
-    ('        if wallet not in self.leaders and wallet not in self.slots:\n            return', '        if False:\n            return', 'повтор: только отобранные'),
-    ('        start = now // core.DAY_MS * core.DAY_MS\n        self.leaders', '        start = now\n        self.leaders', 'повтор: трейдеры — как у бота: до начала текущих суток'),
-    ('cap = self.equity / lv.MAX_OPEN if slot is None else', 'cap = float(self.a.deposit) / lv.MAX_OPEN if slot is None else', 'повтор: стойло — от капитала по закрытым'),
-    ('        cross = self.a.margin == "cross"\n        margin, our_lev', '        cross = False\n        margin, our_lev', 'повтор: кросс — его капитал — стойло'),
-    ('            margin, our_lev, cross = cap * lv.MARGIN_FRAC, core.ISO_MAX_LEV, False', '            margin, our_lev, cross = cap, core.ISO_MAX_LEV, False', 'повтор: данных нет — 5 % стойла'),
-    ('            margin, our_lev, cross = cap * lv.MARGIN_FRAC, core.ISO_MAX_LEV, False', '            margin, our_lev, cross = cap * lv.MARGIN_FRAC, core.ISO_MAX_LEV, cross', 'повтор: данных нет — изолированная'),
-    ('            room = cap - sum(self.opens[(wallet, c)]["margin"] for c in slot["coins"])', '            room = cap', 'повтор: его позиции вместе — не больше стойла'),
-    ('        if after == 0 or (after > 0) != (side > 0) or core.copy_closed(after, cur["his_max"]):', '        if after == 0 or core.copy_closed(after, cur["his_max"]):', 'повтор: разворот — выход'),
-    ('        if after == 0 or (after > 0) != (side > 0) or core.copy_closed(after, cur["his_max"]):', '        if after == 0 or (after > 0) != (side > 0):', 'повтор: закрыл 90 % — закрываем всё'),
-    ('"трейдер ликвидирован" if code >= core.LIQ_LONG else "трейдер вышел"', '"трейдер вышел"', 'повтор: его ликвидация — «трейдер ликвидирован»'),
-    ('            room = max(0.0, min(core.copy_add_max(cur["td"] == "cross") * cur["slot_cap"] - cur["margin"],', '            room = max(0.0, min(cur["slot_cap"] * 10 - cur["margin"],', 'повтор: долив — до половины стойла'),
-    ('                                cur["slot_cap"] - used))', '                                cur["slot_cap"] * 10))', 'повтор: долив — всё стойло трейдера не больше стойла'),
-    ('        cur["notional"] = max(cur["notional"], cur["coins"] * cur["avg"])', '        cur["notional"] = cur["notional"]', 'повтор: номинал — самая большая позиция'),
-    ('        if why != "открыта":\n            self.equity += pnl', '        if True:\n            self.equity += pnl', 'повтор: открытая — не в капитал'),
-    ('    if isinstance(fr, dict) and all(abs(lv.num(fr.get(k), 99.0)) < 1 for k in ("taker", "maker")):', '    if isinstance(fr, dict):', 'повтор: комиссии счёта — только числа меньше 1 %'),
-    ('    a.fee_taker = a.fee_taker if a.fee_taker is not None else fee[0] if fee else 0.05', '    a.fee_taker = a.fee_taker if a.fee_taker is not None else 0.05', 'повтор: комиссии — как у счёта OKX'),
-    ('cap = self.equity / lv.MAX_OPEN if slot is None else slot["cap"]', 'cap = self.equity / lv.MAX_OPEN', 'повтор: стойло — одно на трейдера'),
-    ('                    if not lv.scanned(name) or not price > 0:', '                    if not price > 0:', 'повтор: спот и другие HIP-3 — не сигналы'),
-    ('                    self.hl[name] = price   # цена Hyperliquid — по сделке любого кошелька', '                    self.hl.setdefault(name, price)', 'повтор: цена Hyperliquid — последняя'),
-    ('                    for w in self.by_coin.get(name, ()):', '                    for w in ():', 'повтор: сделки бумаги — цена наших копий'),
-    ('                    if cur is not None:\n                        self.copy_event(', '                    if False:\n                        self.copy_event(', 'повтор: его сделки по бумаге копии — в нашу'),
-    ('if after != 0 and (was == 0 or (was > 0) != (after > 0)) and key not in self.opens:', 'if after != 0 and was == 0 and key not in self.opens:', 'повтор: разворот — новая позиция'),
-    ('if after != 0 and (was == 0 or (was > 0) != (after > 0)) and key not in self.opens:', 'if after != 0 and key not in self.opens:', 'повтор: долив в старую позицию — не сигнал'),
-    ('        if was == 0 or (was > 0) != (side > 0):', '        if was == 0:', 'повтор: пропущенный выход — он был в другую сторону'),
-    ('        if was == 0 or (was > 0) != (side > 0):', '        if (was > 0) != (side > 0):', 'повтор: пропущенный выход — он был без позиции'),
-    ('            self.copy_close(cur, ts, px, "трейдер вышел")\n            self.skips["missed_exit"]', '            self.copy_close(cur, ts, None, "трейдер вышел")\n            self.skips["missed_exit"]', 'повтор: пропущенный выход — по его цене, тейкер'),
-    ('"coins": coins, "avg": px, "entry_px": px,', '"coins": coins, "avg": px * 1.01, "entry_px": px,', 'повтор: вход — по его цене'),
-    ('"fees": coins * px * self.a.fee_taker / 100,', '"fees": 0.0,', 'повтор: комиссия входа'),
-    ('        cur["fees"] += q * px * self.a.fee_taker / 100', '        cur["fees"] += 0.0', 'повтор: подстройка — тейкер'),
-    ('            cur["avg"] = (cur["coins"] * cur["avg"] + q * px) / (cur["coins"] + q)', '            cur["avg"] = px', 'повтор: долив — средняя цена'),
-    ('            cur["realized"] += q * side * (px - cur["avg"])', '            cur["realized"] += 0.0', 'повтор: частичное закрытие — итог части'),
-    ('            cur["margin"] *= target / cur["coins"]', '            pass', 'повтор: частичное закрытие — маржа'),
-    ('            px = self.hl[coin]', '            px = cur["avg"]', 'повтор: открытая — по последней цене Hyperliquid'),
-    ('        self.opens.pop((wallet, coin), None)', '        pass', 'повтор: закрытая копия — снята'),
-    ('        self.by_coin[coin].discard(wallet)', '        pass', 'повтор: закрытая копия — не в ценах бумаги'),
-    ('        if not slot["coins"]:\n            del self.slots[wallet]', '        if not slot["coins"]:\n            pass', 'повтор: стойло — свободно после его последней позиции'),
-    ('        slot["coins"].discard(coin)', '        pass', 'повтор: стойло — без закрытой бумаги'),
-    ('                cur["funding"] += cur["side"] * rate * cur["coins"] * px', '                cur["funding"] += rate * cur["coins"] * px', 'повтор: фандинг — лонг платит, шорт получает'),
-    ('"inst": inst if inst in self.instr else ""', '"inst": inst', 'повтор: фандинг — только бумаги OKX'),
-    ('        cur["last_t"] = until', '        pass', 'повтор: фандинг — с прошлой отметки'),
-    ('        cur["mae"] = max(cur["mae"], cur["coins"] * cur["side"] * (cur["avg"] - px))', '        cur["mae"] = max(cur["mae"], 0.0)', 'повтор: худший ход внутри сделки'),
-    ('        if not margin > 0:', '        if margin < 0:', 'повтор: капитала нет — не входим'),
 ]
 
 CORE_MUTS = [
@@ -539,8 +432,6 @@ CORE_MUTS = [
     ("    ctx.verify_mode = ssl.CERT_REQUIRED", "    ctx.verify_mode = ssl.CERT_OPTIONAL", "транспорт: сертификат обязателен"),
     ("    return urllib.request.build_opener(urllib.request.ProxyHandler({}), no_redirect,",
      "    return urllib.request.build_opener(no_redirect,", "транспорт: прокси из окружения не берётся"),
-    ("        except (ValueError, RecursionError):   # не JSON", "        except ValueError:   # не JSON",
-     "бэктест: сверхглубокий JSON — как ошибка OKX"),
     ("    room = limit - (limit // 2 if alive and ep in OKX_TRADE_PATHS and not trade else 0)", "    room = limit",
      "учёт OKX: половина пути торговли — ей"),
     ("    ok = bool(OKX_PATH.fullmatch(ep)) and (trade or used + 1 <= room)", "    ok = bool(OKX_PATH.fullmatch(ep)) and used + 1 <= room",
@@ -549,9 +440,6 @@ CORE_MUTS = [
     ("and now_s - OKX_WINDOW_S < int(k) <= now_s and", "and int(k) <= now_s and", "учёт OKX: окно — 2 секунды"),
     ("            if t is not None and a is not None and a <= t:", "            if t is not None and a is not None:", "учёт OKX: порча ячейки — вон"),
     ("        cell[1] += 1 if trade else 0", "        cell[1] += 1", "учёт OKX: запрос остальных — не торговли"),
-    ("        if okx_take(okx_budget_path, ep, False) is not False:\n            return True",
-     "        if True:\n            return True", "учёт OKX: бэктест ждёт места"),
-    ("    if not okx_wait(path):\n        return None", "    okx_wait(path)", "учёт OKX: не дождался — запроса нет"),
     ('BRAKE_TOL = 0.10', 'BRAKE_TOL = 0.0', "стоп-кран — допуск 10 %"),
     ('    return COPY_CROSS_SHARE * slot_cap * (1 + BRAKE_TOL)', '    return slot_cap * (1 + BRAKE_TOL)', "стоп-кран — половина стойла"),
     ('MIN_VOLUME_USD = 3_000_000', 'MIN_VOLUME_USD = 1_000_000', "неликвидная — оборот от 3 млн $"),
@@ -647,7 +535,7 @@ def main() -> int:
             return 2
     alive: list[str] = []
     total = 0
-    for path, muts in ((PATH, pick(MUTS)), (CORE_PATH, pick(CORE_MUTS)), (RP_PATH, pick(RP_MUTS))):
+    for path, muts in ((PATH, pick(MUTS)), (CORE_PATH, pick(CORE_MUTS))):
         alive += run(path, muts)
         total += len(muts) - len(EQUIV & {m[2] for m in muts})
     print(f"ИТОГ: убито {total - len(alive)} из {total}; выжили: {alive}")

@@ -96,7 +96,7 @@ class TransportFuzzTest(unittest.TestCase):
         okx = lv.Okx("KEY-x", "SECRET-very-private", "PASS-x", False)
         calls = [okx.positions, lambda: okx.quote("BTC-USDT-SWAP"), okx.equity,
                  okx.instruments, lambda: okx.get_order("BTC-USDT-SWAP", cl_id="wtin1"), okx.config,
-                 lambda: okx.trade_fee("SWAP"), lambda: okx.closed("BTC-USDT-SWAP"), lambda: okx.history("BTC-USDT-SWAP")]
+                 lambda: okx.closed("BTC-USDT-SWAP"), lambda: okx.history("BTC-USDT-SWAP")]
         tr = lv.Trader.__new__(lv.Trader)   # только разбор ответа Hyperliquid (_hl_state) — без каталога и файлов
         tr.hl = tr.hl_fresh = lv.hl_info
         tr.hl_down_at, tr.hl_down_said, tr._logged, tr.clock = 0, False, {}, lambda: 0
