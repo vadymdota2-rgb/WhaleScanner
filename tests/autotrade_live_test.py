@@ -1509,7 +1509,7 @@ class DefaultsTest(Base):
         rules = {x.id: ast.unparse(n.value) for n in core_tree.body if isinstance(n, ast.Assign) for x in n.targets
                  if isinstance(x, ast.Name) and (x.id.startswith(("LEADER_", "TRADER_", "COPY_")))}
         self.assertEqual(rules, {"LEADER_DAYS": "30", "TRADER_MIN_TRADES": "5", "TRADER_MAX_TRADES": "200",
-                                 "TRADER_WINRATE": "98", "TRADER_MAX_HOLD_MS": "10 * 24 * 3600000", "TRADER_MIN_AGE_DAYS": "14",
+                                 "TRADER_WINRATE": "98", "TRADER_MAX_HOLD_MS": "14 * 24 * 3600000", "TRADER_MIN_AGE_DAYS": "14",
                                  "TRADER_MIN_DAYS": "2", "TRADER_MIN_POSITIONS": "3", "TRADER_MIN_PF": "2.0",
                                  "TRADER_DEPOSIT_PCT": "25", "TRADER_MAX_DEPOSITS": "2", "TRADER_MAX_LOSS_ADDS": "3",
                                  "TRADER_MIN_ROI": "10", "COPY_CLOSE_PCT": "90", "COPY_MAX_LEV": "10",
@@ -1546,7 +1546,7 @@ class RiskTest(Base):
 
 class CopyTest(Base):
     """Копирование трейдеров: трейдеры — как рейтинг во вкладке (5–200
-    закрытий за 30 дней, винрейт от 99 %), позиции не дольше 10 дней; до 3
+    закрытий за 30 дней, винрейт от 99 %), позиции не дольше 14 дней; до 3
     позиций, изолированная маржа — его доля капитала от нашей доступной,
     плечо — его, не выше 10×; доливки и частичные закрытия — в его
     пропорции; закрыл или развернул — выходим."""
@@ -1603,8 +1603,8 @@ class CopyTest(Base):
               pos: int = 10) -> list[float]:
             return [n, w, plus - minus, hold, first, days, liq, plus, minus, dep, adds, acct, 0, pos]
         pick = lv.core.pick_traders({
-            "ok": t(10, 10, hold=10 * day), "max": t(200, 200), "few": t(4, 4), "five": t(5, 5), "bot": t(201, 201),
-            "r99": t(100, 99, minus=1.0), "r985": t(200, 197, minus=1.0), "long": t(10, 10, hold=10 * day + 1),
+            "ok": t(10, 10, hold=14 * day), "max": t(200, 200), "few": t(4, 4), "five": t(5, 5), "bot": t(201, 201),
+            "r99": t(100, 99, minus=1.0), "r985": t(200, 197, minus=1.0), "long": t(10, 10, hold=14 * day + 1),
             "new": t(10, 10, first=-13 * day), "age14": t(10, 10, first=-14 * day),
             "burst": t(10, 10, days=1), "days2": t(10, 10, days=2), "liq": t(10, 10, liq=1),
             "pos2": t(10, 10, pos=2), "pos3": t(10, 10, pos=3),
@@ -1619,8 +1619,8 @@ class CopyTest(Base):
                          "пополнял счёт в убытке не больше 2 раз, доливал в убыток не больше 3 раз в позиции; ROI от 10 % "
                          "(10 $ при капитале 100 $ — да, 101 $ — нет; капитала нет — нет)")
         funnel = lv.core.trader_funnel({
-            "ok": t(10, 10, hold=10 * day), "max": t(200, 200), "few": t(4, 4), "five": t(5, 5), "bot": t(201, 201),
-            "r99": t(100, 99, minus=1.0), "r985": t(200, 197, minus=1.0), "long": t(10, 10, hold=10 * day + 1),
+            "ok": t(10, 10, hold=14 * day), "max": t(200, 200), "few": t(4, 4), "five": t(5, 5), "bot": t(201, 201),
+            "r99": t(100, 99, minus=1.0), "r985": t(200, 197, minus=1.0), "long": t(10, 10, hold=14 * day + 1),
             "new": t(10, 10, first=-13 * day), "age14": t(10, 10, first=-14 * day),
             "burst": t(10, 10, days=1), "days2": t(10, 10, days=2), "liq": t(10, 10, liq=1),
             "pos2": t(10, 10, pos=2), "pos3": t(10, 10, pos=3),
@@ -1629,7 +1629,7 @@ class CopyTest(Base):
             "r975": t(200, 195, minus=1.0), "roi10": t(10, 10, acct=100.0), "roi9": t(10, 10, acct=101.0),
             "noacct": t(10, 10, acct=0.0)}, 0)
         self.assertEqual(funnel["steps"], [["все кошельки с закрытиями", 23], ["5–200 закрытий", 20], ["винрейт от 98 %", 19],
-                                           ["позиции не дольше 10 дней", 18], ["торгует от 14 дней", 17],
+                                           ["позиции не дольше 14 дней", 18], ["торгует от 14 дней", 17],
                                            ["полностью закрыл от 3 позиций", 16], ["закрывал позиции минимум в 2 разных днях", 15],
                                            ["без ликвидаций", 13], ["плюсов не меньше 2 × минусов", 12],
                                            ["пополнял счёт в убытке не больше 2 раз", 12],
@@ -1724,7 +1724,7 @@ class CopyTest(Base):
             self.assertEqual(core.copy_size(1_000.0, notional, 5, acct, cross=True), (0.0, 10), (notional, acct))
 
     def test_selection_from_db(self) -> None:
-        """Отбор из базы: позиция 10 дней и 1 ч — не трейдер дня; забаненный бот — нет;
+        """Отбор из базы: позиция 14 дней и 1 ч — не трейдер дня; забаненный бот — нет;
         винрейт 100 % — да, 90 % — нет (нужно от 99 %)."""
         make_db(self.db, [])
         tr = self.trader()
@@ -1738,7 +1738,7 @@ class CopyTest(Base):
         con.execute("INSERT INTO hl_banned VALUES ('0xbot', 0, 0)")
         con.executemany("INSERT INTO hl_fills(tid, wallet, coin, dir_code, ts, notional_nanos, sz, side, px, start_pos_nanos) "
                         "VALUES (?,?,?,?,?,?,?,?,?,?)",
-                        [(1, "0xlong", "SOL", 1, self.day - 255 * h, 0, "1", "B", "150", 0),   # держал 241 ч — больше 10 дней
+                        [(1, "0xlong", "SOL", 1, self.day - 351 * h, 0, "1", "B", "150", 0),   # держал 337 ч — больше 14 дней
                          (2, "0xlong", "SOL", 3, self.day - 14 * h, 0, "1", "A", "151", 10**9)])
         con.commit()
         con.close()

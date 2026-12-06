@@ -26,7 +26,7 @@ import autotrade_replay as rp  # noqa: E402
 DAY = 86_400_000
 MIN = 60_000
 NOW = 1_800_000_000_000 // MIN * MIN
-T = NOW - 3 * DAY             # его сделки — 3 дня назад (позиции к отбору моложе 10 дней)
+T = NOW - 3 * DAY             # его сделки — 3 дня назад (позиции к отбору моложе 14 дней)
 TAKER = 0.0005                # комиссия OKX по умолчанию (доля)
 INSTR = [{"instId": f"{c}-USDT-SWAP", "state": "live"} for c in ("BTC", "ETH", "SOL", "DOGE")]
 
