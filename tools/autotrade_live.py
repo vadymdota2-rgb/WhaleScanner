@@ -2111,7 +2111,8 @@ class Trader:
     def profiles_step(self) -> None:
         """Профиль одного трейдера (hl_profile; сохранённые и отобранные) —
         раз в PROFILE_GAP_SEC, пока у кого-то нет профиля за эти сутки (UTC)
-        или он снят при других правилах отбора; не ответил — повтор, до
+        или он снят при других правилах отбора (или без первой фьючерсной
+        сделки); не ответил — повтор, до
         PROFILE_TRIES раз за сутки. Файл —
         profiles.json (600): {"traders": {кошелёк: профиль}} — до PROFILE_KEEP свежих."""
         now = self.clock()
@@ -2130,9 +2131,11 @@ class Trader:
                 if isinstance(raw, dict) else {}
         day = now // core.DAY_MS * core.DAY_MS
         rules = "; ".join(name for name, _, _ in core.trader_rules(day))
-        # Сохранённые — первыми; изменились правила отбора — профиль снова (правило владельца 06.12.2026).
+        # Сохранённые — первыми; изменились правила отбора или профиль снят до
+        # поля first (первая фьючерсная сделка) — профиль снова (правила владельца 06.12.2026).
         todo = [w for w in [*sorted(self.leaders), *sorted(set(self.picked) - set(self.leaders))]
-                if (num(profiles.get(w, {}).get("at")) < day or profiles.get(w, {}).get("rules") != rules)
+                if (num(profiles.get(w, {}).get("at")) < day or profiles.get(w, {}).get("rules") != rules
+                    or "first" not in profiles.get(w, {}))
                 and self._prof_fail.get((w, day), 0) < PROFILE_TRIES]
         if not todo:
             return
@@ -3248,6 +3251,24 @@ def profile_fills(rows: object) -> dict[str, Any]:
             "liq": sum("Liquidat" in _txt(f.get("dir"), 40) for f in fills), "coins": [list(t) for t in top]}
 
 
+def profile_first(port: object, fills: object) -> int:
+    """Первая фьючерсная сделка трейдера, мс (правило владельца 06.12.2026:
+    «сколько дней счёту от первой фьючерсной сделки») — раньшее из двух:
+    точка истории perpAllTime (portfolio), где итог фьючерсов впервые не
+    ноль (история — около 60 точек на всю жизнь счёта: у старого счёта
+    точность — до двух недель, позже настоящей), и самая ранняя фьючерсная
+    из последних сделок (userFills; спот — «@…» и «…/…» — не в счёт): у
+    трейдера, у которого сделок меньше 2000, — точно. Ничего — 0."""
+    times = [num(f.get("time")) for f in _rows(fills)
+             if num(f.get("time")) > 0 and (c := _txt(f.get("coin"), 40)) and not c.startswith("@") and "/" not in c]
+    for r in port if isinstance(port, list) else ():
+        if isinstance(r, list) and len(r) == 2 and r[0] == "perpAllTime" and isinstance(r[1], dict):
+            h = r[1].get("pnlHistory")
+            times += [num(x[0]) for x in (h if isinstance(h, list) else [])
+                      if isinstance(x, list) and len(x) == 2 and num(x[1]) != 0 and num(x[0]) > 0][:1]
+    return int(min(times, default=0))
+
+
 def profile_orders(rows: object) -> list[list[Any]]:
     """Открытые ордера и стопы (frontendOpenOrders): [бумага, сторона,
     размер, цена, цена срабатывания, вид, только на закрытие]."""
@@ -3262,9 +3283,10 @@ def hl_profile(hl: Callable[[dict[str, Any]], Any], wallet: str, now: int) -> di
     perp = {dex or "main": profile_perp(hl({"type": "clearinghouseState", **q, **({"dex": dex} if dex else {})}))
             for dex in SCAN_DEXES}
     stake = hl({"type": "delegatorSummary", **q})
-    return {"at": now, "perp": perp, "spot": profile_spot(hl({"type": "spotClearinghouseState", **q})),
-            "portfolio": profile_portfolio(hl({"type": "portfolio", **q})),
-            "fills": profile_fills(hl({"type": "userFills", **q})),
+    spot = profile_spot(hl({"type": "spotClearinghouseState", **q}))
+    port, fills = hl({"type": "portfolio", **q}), hl({"type": "userFills", **q})
+    return {"at": now, "perp": perp, "spot": spot, "portfolio": profile_portfolio(port),
+            "fills": profile_fills(fills), "first": profile_first(port, fills),
             "orders": profile_orders(hl({"type": "frontendOpenOrders", **q})),
             "stake": {k: round(num(stake.get(k)), 4) for k in ("delegated", "undelegated", "totalPendingWithdrawal")}
             if isinstance(stake, dict) else {}}

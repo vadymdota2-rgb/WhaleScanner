@@ -12,7 +12,7 @@
 при сбое и потерянном ответе; ордер входа висит, исполнен частью, не найден;
 отказы OKX по бумаге и по ключу; европейский счёт (XPERP); восстановление
 после падения службы; ручная позиция владельца; режим long/short; kPEPE →
-PEPE × 1000; испорченные файлы; автоочистка; бэктест в службе; без ключей —
+PEPE × 1000; испорченные файлы; автоочистка; без ключей —
 понятная ошибка; секреты не попадают в файлы.
 """
 import base64
@@ -715,7 +715,7 @@ class ExitTest(Base):
     def test_exit_result_from_okx_position_history(self) -> None:
         """Итог сделки — как у биржи: из истории позиций OKX (с комиссиями
         входа, доливов, выхода и фандингом), а не только PnL ордеров; в записи —
-        сигнал трейдера (его сделка), наша маржа и плечо — для сверки с бэктестом."""
+        сигнал трейдера (его сделка), наша маржа и плечо."""
         tr = self.go()
         self.opened(tr)
         real = tr.okx.order
@@ -937,7 +937,7 @@ class EeaTest(Base):
             self.assertEqual((m["instId"], m["sz"], m["posSide"]), (self.X, str(int(50_000 / ct_usd)), "long"), ccy)
             self.assertAlmostEqual(self.open()["notional"], 50_000, delta=1)
             self.assertFalse(any(c[2].get("instId") == "BTC-USDT-SWAP" for c in self.ex.calls if c[1] == "/api/v5/trade/order"))
-            self.assertFalse(os.path.exists(os.path.join(tr.dir, "catalog.json")), "бэктест его не читает — не пишем")
+            self.assertFalse(os.path.exists(os.path.join(tr.dir, "catalog.json")), "каталог бумаг не пишем — его никто не читает")
 
     def test_xperp_liquidity_by_coin_usdt_swap(self) -> None:
         """Неликвидная монета — по обороту монеты: у европейского контракта
@@ -1345,8 +1345,8 @@ class ReviewTest(Base):
         self.step(tr)
         self.assertEqual([o["instId"] for o in self.market_orders()], ["BTC-USDT-SWAP"], "проверено — сигнал ждал и входит")
 
-    def test_contract_size_one_rule_for_entry_and_backtest(self) -> None:
-        """Объём в контрактах — одна функция для входа, доливов и бэктеста:
+    def test_contract_size_one_rule_for_entry_and_adds(self) -> None:
+        """Объём в контрактах — одна функция для входа и доливов:
         десятичными, вниз по шагу; контракт в монете или в долларах; меньше
         минимума или мусор в параметрах — 0."""
         btc = {"ctVal": "0.01", "ctMult": "1", "ctValCcy": "BTC", "lotSz": "0.01", "minSz": "0.01"}

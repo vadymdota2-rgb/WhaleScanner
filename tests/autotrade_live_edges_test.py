@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 # © 2026 Wallet Tracker. Все права защищены — см. LICENSE.
 """Автоторговля: защитные ветки, до которых не доходят сценарии торговли, —
-сбои сети, диска и биржи, порча ответов, главный цикл службы и входы
-бэктеста. Каждая ветка — с проверкой того, что она делает (а не только что
+сбои сети, диска и биржи, порча ответов, главный цикл службы. Каждая ветка — с проверкой того, что она делает (а не только что
 выполнилась): уровень карточки халвинга — покрытие строк и ветвлений
 модуля целиком.
 
@@ -42,7 +41,7 @@ class Reply(io.BytesIO):
 
 
 class NetTest(unittest.TestCase):
-    """Сеть: публичный OKX для бэктеста, запрос к OKX и к Hyperliquid."""
+    """Сеть: запрос к OKX и к Hyperliquid."""
 
     def test_http_transport_and_hl_info(self) -> None:
         """OKX: ответ — JSON; ошибка HTTP с телом OKX — его тело (там код
@@ -377,7 +376,7 @@ class AccountsEdgeTest(base.Base):
 
 class OwnerAndMainTest(base.Base):
     """Свой счёт: ключ не принят — ошибка во вкладку; главный цикл: сбои
-    очистки, бэктеста, шага и друзей — в журнал, служба живёт дальше."""
+    очистки, шага и друзей — в журнал, служба живёт дальше."""
 
     KEYS: ClassVar[dict[str, str]] = {"OKX_API_KEY": "k", "OKX_API_SECRET": "s", "OKX_API_PASSPHRASE": "p"}
 
@@ -1441,6 +1440,7 @@ HL_SAMPLE = {
                                             {"coin": "ZERO", "total": "0"}, "мусор"]},
     "portfolio": [["day", {"accountValueHistory": [[1, "100"], [2, "110"]], "pnlHistory": [[1, "0"], [2, "10"]], "vlm": "5000"}],
                   ["allTime", {"accountValueHistory": [], "pnlHistory": [[1, "900"]], "vlm": "1e6"}],
+                  ["perpAllTime", {"pnlHistory": [[600, "0"], [700, "-0.5"], [800, "3"]]}],
                   ["не имя!", {}], "мусор"],
     "userFills": [{"coin": "BTC", "px": "100000", "sz": "0.1", "side": "B", "time": 1000, "dir": "Open Long", "closedPnl": "0", "fee": "2"},
                   {"coin": "BTC", "px": "101000", "sz": "0.1", "side": "A", "time": 2000, "dir": "Close Long", "closedPnl": "100", "fee": "2"},
@@ -1469,7 +1469,9 @@ class ProfileTest(base.Base):
         self.assertEqual(got["perp"]["xyz"], {"acct": 0.0, "ntl": 0.0, "margin": 0.0, "withdrawable": 0.0, "pos": []})
         self.assertEqual(got["spot"], [["HYPE", 10.0, 1.0, 300.0], ["USDC", 14.6, 0.0, 0.0]], "ненулевые, крупные первыми")
         self.assertEqual(got["portfolio"], {"day": {"acct": 110.0, "pnl": 10.0, "vlm": 5000.0},
-                                            "allTime": {"acct": 0.0, "pnl": 900.0, "vlm": 1000000.0}})
+                                            "allTime": {"acct": 0.0, "pnl": 900.0, "vlm": 1000000.0},
+                                            "perpAllTime": {"acct": 0.0, "pnl": 3.0, "vlm": 0.0}})
+        self.assertEqual(got["first"], 700, "первая фьючерсная — где итог фьючерсов впервые не ноль, раньше сделок")
         self.assertEqual(got["fills"], {"n": 3, "from": 1000, "to": 3000, "closes": 2, "wins": 1, "win_pct": 50.0,
                                         "pnl": 50.0, "fees": 5.0, "volume": 23100.0, "liq": 1,
                                         "coins": [["BTC", 2, 100.0], ["ETH", 1, -50.0]]})
@@ -1484,6 +1486,21 @@ class ProfileTest(base.Base):
             zero = dict.fromkeys(("delegated", "undelegated", "totalPendingWithdrawal"), 0.0) if isinstance(junk, dict) else {}
             self.assertEqual((got["fills"]["n"], got["fills"]["win_pct"], got["stake"]), (0, 0.0, zero), junk)
         self.assertEqual(lv.profile_portfolio([["p" + chr(97 + i), {}] for i in range(20)]).__len__(), 12, "периодов — не больше 12")
+        self.assertEqual(got["first"], 0, "мусор — первой сделки нет")
+
+    def test_first_perp_trade(self) -> None:
+        """Первая фьючерсная сделка (правило владельца 06.12.2026: «сколько дней
+        счёту от первой фьючерсной сделки») — раньшее из истории perpAllTime
+        и последних сделок; спот и мусор — не в счёт."""
+        fills = [{"coin": "@107", "time": 100}, {"coin": "PURR/USDC", "time": 150}, {"coin": "xyz:TSLA", "time": 500},
+                 {"coin": "BTC", "time": 900}, {"coin": "ETH", "time": 0}, {"coin": 5, "time": 50}, "мусор"]
+        self.assertEqual(lv.profile_first(None, fills), 500, "спот (@…, …/…) — не фьючерсы; xyz — фьючерсы")
+        hist = lambda h: [["perpAllTime", {"pnlHistory": h}], ["allTime", {"pnlHistory": [[10, "5"]]}]]  # noqa: E731
+        self.assertEqual(lv.profile_first(hist([[300, "0"], [400, "1"], [450, "2"]]), fills), 400, "история раньше сделок")
+        self.assertEqual(lv.profile_first(hist([[300, "0"], [800, "1"]]), fills), 500, "сделки раньше истории")
+        self.assertEqual(lv.profile_first(hist([[0, "1"], [1, "x"], "мусор", [2]]), []), 0, "мусор в истории — не в счёт")
+        self.assertEqual(lv.profile_first(hist("мусор"), []), 0)
+        self.assertEqual(lv.profile_first([["perpAllTime", "мусор"], "x"], []), 0)
 
     def test_daily_one_trader_per_minute_into_file(self) -> None:
         tr = self.go()
@@ -1515,6 +1532,16 @@ class ProfileTest(base.Base):
         tr2.snap, tr2.hl, tr2.leaders = True, hl, {"0xt": [1.0]}
         tr2.profiles_step()
         self.assertEqual(len(asked), 10)
+        # Профиль снят до поля first (первая фьючерсная сделка) — снова, а не через сутки.
+        with open(path, encoding="utf-8") as f:
+            got = json.load(f)
+        del got["traders"]["0xt"]["first"]
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(got, f)
+        tr3 = self.trader()
+        tr3.snap, tr3.hl, tr3.leaders = True, hl, {"0xt": [1.0]}
+        tr3.profiles_step()
+        self.assertEqual(len(asked), 15, "профиль без первой фьючерсной сделки — снова")
 
     def test_failure_retried_then_given_up_for_the_day(self) -> None:
         tr = self.go()
@@ -1748,7 +1775,7 @@ class SavedTradersTest(base.Base):
 class OkxBudgetTest(unittest.TestCase):
     """Публичные запросы OKX с адреса сервера (правило владельца 05.12.2026:
     «в приоритете запросы на OKX для автоторговли»): служба не ждёт и только
-    записывает, бэктест и API Wallet-Tracker — в остаток предела пути. Правило
+    записывает, API Wallet-Tracker — в остаток предела пути. Правило
     то же, что wt_okx_budget.decide, — по общим случаям."""
 
     def setUp(self) -> None:
