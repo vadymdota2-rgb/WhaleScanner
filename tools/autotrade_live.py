@@ -2321,33 +2321,33 @@ class Trader:
         if now - self._prof_at < PROFILE_GAP_SEC * 1000:
             return
         path = os.path.join(os.path.dirname(self.dir), PROFILE_FILE)
-        if self._profiles is None:
+        profiles = self._profiles
+        if profiles is None:
             try:
                 with open(path, encoding="utf-8") as f:
                     got = json.load(f)
             except (OSError, ValueError):
                 got = None
             raw = got.get("traders") if isinstance(got, dict) else None
-            self._profiles = {w: p for w, p in raw.items() if isinstance(w, str) and isinstance(p, dict)} \
+            profiles = self._profiles = {w: p for w, p in raw.items() if isinstance(w, str) and isinstance(p, dict)} \
                 if isinstance(raw, dict) else {}
         day = now // core.DAY_MS * core.DAY_MS
-        todo = [w for w in sorted(self.leaders) if num(self._profiles.get(w, {}).get("at")) < day
+        todo = [w for w in sorted(self.leaders) if num(profiles.get(w, {}).get("at")) < day
                 and self._prof_fail.get((w, day), 0) < PROFILE_TRIES]
         if not todo:
             return
         w = todo[0]
         self._prof_at = now
         try:
-            self._profiles[w] = hl_profile(self.hl, w, now)
+            profiles[w] = hl_profile(self.hl, w, now)
         except (OkxError, OSError, ValueError) as e:
             self._prof_fail = {k: v for k, v in self._prof_fail.items() if k[1] == day}
             self._prof_fail[(w, day)] = self._prof_fail.get((w, day), 0) + 1
             self._log_once("profile", f"[AUTO-LIVE] профиль трейдера {w[:10]}… не получен — {e}; повтор позже")
             return
-        keep = sorted(self._profiles, key=lambda k: -num(self._profiles[k].get("at")))[:PROFILE_KEEP]
-        self._profiles = {k: self._profiles[k] for k in keep}
+        self._profiles = profiles = dict(sorted(profiles.items(), key=lambda kv: -num(kv[1].get("at")))[:PROFILE_KEEP])
         with contextlib.suppress(OSError):
-            write_private(path, json.dumps({"at": now, "traders": self._profiles}, ensure_ascii=False).encode())
+            write_private(path, json.dumps({"at": now, "traders": profiles}, ensure_ascii=False).encode())
 
     def _snapshot(self, w: str, now: int, pos: dict[str, tuple[Decimal, float, float, float, bool, float]]) -> None:
         """Снимок трейдера для вкладки (разворот трейдера): когда опрошен,
@@ -2355,7 +2355,7 @@ class Trader:
         плечо, маржа, кросс ли, итог позиции, цена ликвидации, стоимость.
         Только отобранные сейчас; не больше SNAP_MAX кошельков и SNAP_POS
         позиций у каждого."""
-        acct, rows = 0.0, []
+        acct, rows = 0.0, list[list[Any]]()
         for dex in SCAN_DEXES:
             a, more = self.hl_more.pop((w, dex), (0.0, {}))
             acct += a
@@ -3384,8 +3384,9 @@ def profile_perp(st: object) -> dict[str, Any] | None:
         p = ap.get("position")
         if not (isinstance(p, dict) and isinstance(p.get("coin"), str)):
             continue
-        lev = p.get("leverage") if isinstance(p.get("leverage"), dict) else {}
-        fund = p.get("cumFunding") if isinstance(p.get("cumFunding"), dict) else {}
+        lv_, fd_ = p.get("leverage"), p.get("cumFunding")
+        lev: dict[str, Any] = lv_ if isinstance(lv_, dict) else {}
+        fund: dict[str, Any] = fd_ if isinstance(fd_, dict) else {}
         pos.append([p["coin"][:24], num(p.get("szi")), num(p.get("entryPx")), round(num(p.get("positionValue")), 2),
                     round(num(p.get("unrealizedPnl")), 2), round(num(p.get("returnOnEquity")) * 100, 2),
                     max(0.0, num(p.get("liquidationPx"))), lev.get("type") == "cross", num(lev.get("value")),
