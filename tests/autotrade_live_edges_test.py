@@ -1802,7 +1802,8 @@ class PerpHistoryTest(base.Base):
 
     def test_page_by_page_without_repeats(self) -> None:
         with mock.patch.object(lv, "HIST_PAGE", 4):
-            h = lv.hist_page(None, [self.fill(10, 1), self.fill(20, 2, 5.0), self.fill(30, 3, -2.0), self.fill(30, 4, 1.0)], 99)
+            h = lv.hist_page(None, [self.fill(0, 9, 9.0), self.fill(10, 1), self.fill(20, 2, 5.0), self.fill(30, 3, -2.0),
+                                    self.fill(30, 4, 1.0)], 99)   # без времени (0) — мимо, и с самого начала истории
             self.assertEqual(h, {"next": 30, "edge": ["3", "4"], "closes": 3, "wins": 2, "plus": 6.0, "minus": 2.0,
                                  "from": 10, "at": 0, "done": False}, "полная страница — дальше со следующей")
             # Следующая — с 30: сделки 3 и 4 уже учтены, 5 на той же миллисекунде — нет.
