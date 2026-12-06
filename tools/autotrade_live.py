@@ -204,6 +204,7 @@ HL_DOWN_ALERT_MS = 3 * 60_000   # Hyperliquid молчит дольше — ст
 # (опрос по кругу у всех счетов в одну минуту — один запрос), каталог OKX —
 # 10 минут, цена OKX — 1 с.
 SHARED_HL_SEC = 10.0
+SNAP_MAX, SNAP_POS = 60, 20   # снимков трейдеров во вкладке и позиций в каждом
 HOT_TTL_MS = 10 * 60_000   # список трейдеров с копиями от счёта старше — счёта нет (Hot)
 SHARED_PATHS = {"/api/v5/public/instruments": 600.0, "/api/v5/market/ticker": 1.0}
 SHARED_MAX = 5000
@@ -330,9 +331,14 @@ hl_budget_path: str | None = None   # main: файл учёта в катало�
 _hl_warned: list[str] = []          # о недоступном учёте — одна строка на процесс
 
 
+HL_FILLS_WEIGHT = 120   # userFills: 20 и по 1 за каждые 20 сделок ответа (до 2000) — по наибольшему
+
+
 def hl_weight(payload: dict[str, Any]) -> int:
-    """Вес запроса Hyperliquid: лёгкие — 2, остальные — 20."""
-    return 2 if payload.get("type") in HL_LIGHT else 20
+    """Вес запроса Hyperliquid: лёгкие — 2, сделки кошелька (userFills) —
+    HL_FILLS_WEIGHT, остальные — 20."""
+    kind = payload.get("type")
+    return 2 if kind in HL_LIGHT else HL_FILLS_WEIGHT if kind == "userFills" else 20
 
 
 def _hl_int(v: object) -> int | None:
@@ -1443,6 +1449,8 @@ OPEN_KEYS = ("coin", "inst", "side", "opened", "px", "size", "notional")  # по
 
 
 class Trader:
+    snap = False   # снимки опроса трейдеров во вкладку (st["hl_snap"]) — только свой счёт (owner_trader)
+
     def __init__(self, okx: Okx, signals: Signals, data_dir: str, clock: Callable[[], int] = now_ms,
                  log: Callable[[str], None] | None = None, hl: Callable[[dict[str, Any]], Any] = hl_info) -> None:
         self.okx, self.sig, self.clock, self.hl = okx, signals, clock, hl
@@ -1491,6 +1499,13 @@ class Trader:
         self._cl_n = 0                              # номер ордера процесса — в метке (cl_id)
         self.hl_down_at = 0                         # Hyperliquid не отвечает с (мс; 0 — отвечает)
         self.hl_down_said = False                   # и об этом уже сказано во вкладке
+        # Снимки опроса трейдеров для вкладки (st["hl_snap"]: капитал и позиции
+        # отобранных с Hyperliquid — из того же ответа, без своих запросов) —
+        # только свой счёт (owner_trader): вкладка показывает его отбор.
+        self.hl_more: dict[tuple[str, str], tuple[float, dict[str, tuple[float, float, float]]]] = {}
+        self._profiles: dict[str, Any] | None = None   # профили трейдеров (profiles.json), загрузка — при первом
+        self._prof_at = -math.inf                      # последний профиль — когда (мс)
+        self._prof_fail: dict[tuple[str, int], int] = {}   # (трейдер, сутки) → сколько раз не ответил
         self._saved: tuple[str, float] = ("", -math.inf)   # что и когда записано в state.json (без сигнала жизни)
 
     # состояние
@@ -2155,6 +2170,7 @@ class Trader:
                        "сигналы и выходы вслед за трейдерами — как обычно")
         self.hl_down_at, self.hl_down_said = 0, False
         out: dict[str, tuple[Decimal, float, float, float, bool]] = {}
+        more: dict[str, tuple[float, float, float]] = {}   # его итог позиции, цена ликвидации, стоимость
         for ap in got["assetPositions"]:
             pos = ap.get("position") if isinstance(ap, dict) else None
             if not (isinstance(pos, dict) and isinstance(pos.get("coin"), str)):
@@ -2174,7 +2190,12 @@ class Trader:
                 margin = max(0.0, num(lv_.get("rawUsd")) + float(szi) * entry)
             out[pos["coin"]] = (szi, entry, max(0.0, num(lv_.get("value"))) if isinstance(lv_, dict) else 0.0,
                                 margin, isinstance(lv_, dict) and lv_.get("type") == "cross")
-        return out, max(0.0, num(got["marginSummary"].get("accountValue")))
+            more[pos["coin"]] = (num(pos.get("unrealizedPnl")), max(0.0, num(pos.get("liquidationPx"))),
+                                 max(0.0, num(pos.get("positionValue"))))
+        acct = max(0.0, num(got["marginSummary"].get("accountValue")))
+        if self.snap:
+            self.hl_more[(wallet, dex)] = (acct, more)
+        return out, acct
 
     def _hl_down(self) -> None:
         """Hyperliquid не ответил: молчит дольше HL_DOWN_ALERT_MS — одна строка
@@ -2222,6 +2243,8 @@ class Trader:
             del self.scan_pos[k]   # не отобран больше и копий нет — его позиции не нужны
         self.hot_at = {w: t for w, t in self.hot_at.items() if w in hot}
         self.hl_seen = {w: v for w, v in self.hl_seen.items() if w in hot}
+        if self.hl_more:   # ответы мимо опроса (вход, сопровождение) — снимка не дают: не копить
+            self.hl_more = {k: v for k, v in self.hl_more.items() if k[0] in self.leaders}
         out: list[dict[str, Any]] = []
         for w in sorted(hot):
             if now - self.hot_at.get(w, -COPY_POLL_SEC * 1000) >= COPY_POLL_SEC * 1000:
@@ -2276,6 +2299,8 @@ class Trader:
                                or core.copy_closed(his, max(his, int(num(sg["copy"].get("his0")))))):
                 self.scan_out.append(wk)
         self.scan_pos[w] = {c: p[0] for c, p in pos.items()}
+        if self.snap:
+            self._snapshot(w, now, pos)
         out: list[dict[str, Any]] = []
         for coin, (szi, px, lev, _margin, cross, acct) in pos.items() if prev is not None else ():
             was = prev.get(coin, Decimal(0)) if prev is not None else Decimal(0)
@@ -2286,6 +2311,63 @@ class Trader:
                         "copy": {"wallet": w, "his0": his, "his_now": his, "ts": now, "lev": int(lev),
                                  "acct": int(acct * NANOS), "px": px, "cross": cross}})
         return out
+
+    def profiles_step(self) -> None:
+        """Профиль одного отобранного трейдера (hl_profile) — раз в
+        PROFILE_GAP_SEC, пока у кого-то из отобранных нет профиля за эти сутки
+        (UTC); не ответил — повтор, до PROFILE_TRIES раз за сутки. Файл —
+        profiles.json (600): {"traders": {кошелёк: профиль}} — до PROFILE_KEEP свежих."""
+        now = self.clock()
+        if now - self._prof_at < PROFILE_GAP_SEC * 1000:
+            return
+        path = os.path.join(os.path.dirname(self.dir), PROFILE_FILE)
+        if self._profiles is None:
+            try:
+                with open(path, encoding="utf-8") as f:
+                    got = json.load(f)
+            except (OSError, ValueError):
+                got = None
+            raw = got.get("traders") if isinstance(got, dict) else None
+            self._profiles = {w: p for w, p in raw.items() if isinstance(w, str) and isinstance(p, dict)} \
+                if isinstance(raw, dict) else {}
+        day = now // core.DAY_MS * core.DAY_MS
+        todo = [w for w in sorted(self.leaders) if num(self._profiles.get(w, {}).get("at")) < day
+                and self._prof_fail.get((w, day), 0) < PROFILE_TRIES]
+        if not todo:
+            return
+        w = todo[0]
+        self._prof_at = now
+        try:
+            self._profiles[w] = hl_profile(self.hl, w, now)
+        except (OkxError, OSError, ValueError) as e:
+            self._prof_fail = {k: v for k, v in self._prof_fail.items() if k[1] == day}
+            self._prof_fail[(w, day)] = self._prof_fail.get((w, day), 0) + 1
+            self._log_once("profile", f"[AUTO-LIVE] профиль трейдера {w[:10]}… не получен — {e}; повтор позже")
+            return
+        keep = sorted(self._profiles, key=lambda k: -num(self._profiles[k].get("at")))[:PROFILE_KEEP]
+        self._profiles = {k: self._profiles[k] for k in keep}
+        with contextlib.suppress(OSError):
+            write_private(path, json.dumps({"at": now, "traders": self._profiles}, ensure_ascii=False).encode())
+
+    def _snapshot(self, w: str, now: int, pos: dict[str, tuple[Decimal, float, float, float, bool, float]]) -> None:
+        """Снимок трейдера для вкладки (разворот трейдера): когда опрошен,
+        капитал (все площадки опроса) и позиции — размер со знаком, его вход,
+        плечо, маржа, кросс ли, итог позиции, цена ликвидации, стоимость.
+        Только отобранные сейчас; не больше SNAP_MAX кошельков и SNAP_POS
+        позиций у каждого."""
+        acct, rows = 0.0, []
+        for dex in SCAN_DEXES:
+            a, more = self.hl_more.pop((w, dex), (0.0, {}))
+            acct += a
+            for coin, (upl, liq, value) in more.items():
+                p = pos.get(coin)
+                if p is not None and p[0] != 0:
+                    rows.append([coin, float(p[0]), p[1], p[2], round(p[3], 2), p[4], round(upl, 2), liq, round(value, 2)])
+        snaps = self.st.setdefault("hl_snap", {})
+        snaps[w] = {"at": now, "acct": round(acct, 2),
+                    "pos": sorted(rows, key=lambda r: -abs(float(r[8])))[:SNAP_POS]}
+        keep = [k for k in snaps if k in self.leaders]
+        self.st["hl_snap"] = {k: snaps[k] for k in sorted(keep, key=lambda k: -snaps[k]["at"])[:SNAP_MAX]}
 
     def _scan_fetch(self, w: str, fresh: bool = False) -> dict[str, tuple[Decimal, float, float, float, bool, float]] | None:
         """Позиции кошелька на всех площадках опроса (SCAN_DEXES): {бумага:
@@ -2504,7 +2586,7 @@ class Trader:
                 top = sorted(picked.items(), key=lambda kv: (-kv[1][1] / kv[1][0], -kv[1][0]))[:30]
                 self.st["leaders"] = {"day": start, "count": len(picked), "wallets": wallets, "funnel": funnel,
                                       "top": [{"wallet": w, "trades": int(r[0]), "wins": int(r[1]), "pnl": round(r[2], 2),
-                                               "hold_h": round(r[3] / core.HOUR_MS, 1)} for w, r in top]}
+                                               "hold_h": round(r[3] / core.HOUR_MS, 1), **trader_card(r)} for w, r in top]}
                 self.event(f"трейдеры на сутки: {len(picked)} из {wallets} кошельков (за {core.LEADER_DAYS} дней: "
                            + "; ".join(name for name, _, _ in core.trader_rules(start)) + ")")
                 self.event("отбор по шагам: " + " → ".join(f"{n} {k}" for n, k in funnel["steps"])
@@ -2870,6 +2952,8 @@ class Trader:
             self.save()
             return
         self.refresh_leaders()
+        if self.snap:
+            self.profiles_step()
         new = self.scan()
         for k in self.scan_out:
             gone = self.watch.pop(k, None)
@@ -3261,6 +3345,130 @@ class Accounts:
         self.busy.clear()
 
 
+# ── профиль трейдера раз в сутки ─────────────────────────────────────────────
+# Правило владельца 06.12.2026: «раз в сутки брать полностью, как на HL: его
+# деньги, спот, винрейт, позиции — всё, что нам отдадут». По каждому
+# отобранному — все публичные ответы Hyperliquid о кошельке: фьючерсы
+# (основная площадка и xyz), спот, история капитала и итога (portfolio),
+# последние сделки (userFills, до 2000) — винрейт и прочее по ним, открытые
+# ордера и стопы (frontendOpenOrders), стейкинг (delegatorSummary). Один
+# трейдер раз в PROFILE_GAP_SEC (≈ 190 веса — бюджет сервера не страдает);
+# итог — profiles.json в каталоге модуля (его читает вкладка). Только свой
+# счёт (Trader.snap), только пока модуль включён.
+PROFILE_GAP_SEC = 60
+PROFILE_FILE = "profiles.json"
+PROFILE_KEEP = 80          # трейдеров в файле — свежие
+PROFILE_TRIES = 3          # не ответил — снова через PROFILE_GAP_SEC, не больше раз за сутки
+PROFILE_ROWS = 30          # позиций, балансов спота, ордеров — не больше
+PERIOD = re.compile(r"[A-Za-z]{1,20}")
+
+
+def _rows(v: object) -> list[dict[str, Any]]:
+    return [x for x in v if isinstance(x, dict)] if isinstance(v, list) else []
+
+
+def _txt(v: object, n: int = 24) -> str:
+    return v[:n] if isinstance(v, str) else ""
+
+
+def profile_perp(st: object) -> dict[str, Any] | None:
+    """Счёт фьючерсов площадки (clearinghouseState): капитал, позиции на
+    сумму, маржа, можно вывести; позиции — [бумага, размер со знаком, вход,
+    стоимость, итог, доходность маржи, ликвидация, кросс ли, плечо, маржа,
+    фандинг с открытия]. Не похоже на ответ — None."""
+    if not (isinstance(st, dict) and isinstance(st.get("marginSummary"), dict)):
+        return None
+    ms = st["marginSummary"]
+    pos = []
+    for ap in _rows(st.get("assetPositions")):
+        p = ap.get("position")
+        if not (isinstance(p, dict) and isinstance(p.get("coin"), str)):
+            continue
+        lev = p.get("leverage") if isinstance(p.get("leverage"), dict) else {}
+        fund = p.get("cumFunding") if isinstance(p.get("cumFunding"), dict) else {}
+        pos.append([p["coin"][:24], num(p.get("szi")), num(p.get("entryPx")), round(num(p.get("positionValue")), 2),
+                    round(num(p.get("unrealizedPnl")), 2), round(num(p.get("returnOnEquity")) * 100, 2),
+                    max(0.0, num(p.get("liquidationPx"))), lev.get("type") == "cross", num(lev.get("value")),
+                    round(num(p.get("marginUsed")), 2), round(num(fund.get("sinceOpen")), 2)])
+    pos.sort(key=lambda r: -abs(r[3]))
+    return {"acct": round(num(ms.get("accountValue")), 2), "ntl": round(num(ms.get("totalNtlPos")), 2),
+            "margin": round(num(ms.get("totalMarginUsed")), 2), "withdrawable": round(num(st.get("withdrawable")), 2),
+            "pos": pos[:PROFILE_ROWS]}
+
+
+def profile_spot(st: object) -> list[list[Any]]:
+    """Спот (spotClearinghouseState): [монета, всего, в ордерах, вложено $] — ненулевые, крупные первыми."""
+    out = [[b["coin"][:24], num(b.get("total")), num(b.get("hold")), round(num(b.get("entryNtl")), 2)]
+           for b in _rows(st.get("balances") if isinstance(st, dict) else None)
+           if isinstance(b.get("coin"), str) and num(b.get("total")) != 0]
+    return sorted(out, key=lambda r: -abs(r[3]))[:PROFILE_ROWS]
+
+
+def profile_portfolio(rows: object) -> dict[str, dict[str, float]]:
+    """История счёта (portfolio): по периодам (day, week, month, allTime и
+    только фьючерсы — perp…) — капитал на конец, итог за период, оборот."""
+    def last(d: dict[str, Any], key: str) -> float:
+        h = d.get(key)
+        return num(h[-1][1]) if isinstance(h, list) and h and isinstance(h[-1], list) and len(h[-1]) == 2 else 0.0
+    ok = [r for r in (rows if isinstance(rows, list) else [])
+          if isinstance(r, list) and len(r) == 2 and isinstance(r[0], str) and PERIOD.fullmatch(r[0]) and isinstance(r[1], dict)]
+    return {r[0]: {"acct": round(last(r[1], "accountValueHistory"), 2), "pnl": round(last(r[1], "pnlHistory"), 2),
+                   "vlm": round(num(r[1].get("vlm")), 2)} for r in ok[:12]}
+
+
+def profile_fills(rows: object) -> dict[str, Any]:
+    """Последние сделки (userFills, до 2000): сколько, с какого по какое
+    время, закрытий, в плюс, винрейт %, итог закрытий $, комиссии $, оборот $,
+    ликвидаций; бумаги — самые частые (сделок и итог)."""
+    fills = _rows(rows)
+    closes = [num(f.get("closedPnl")) for f in fills if num(f.get("closedPnl")) != 0]
+    wins = sum(x > 0 for x in closes)
+    coins: dict[str, list[float]] = {}
+    for f in fills:
+        c = coins.setdefault(_txt(f.get("coin")), [0, 0.0])
+        c[0] += 1
+        c[1] += num(f.get("closedPnl"))
+    times = [num(f.get("time")) for f in fills if num(f.get("time")) > 0]
+    top = sorted(((k, int(v[0]), round(v[1], 2)) for k, v in coins.items() if k), key=lambda x: -x[1])[:10]
+    return {"n": len(fills), "from": int(min(times, default=0)), "to": int(max(times, default=0)),
+            "closes": len(closes), "wins": wins, "win_pct": round(100 * wins / len(closes), 1) if closes else 0.0,
+            "pnl": round(sum(closes), 2), "fees": round(sum(num(f.get("fee")) for f in fills), 2),
+            "volume": round(sum(abs(num(f.get("px")) * num(f.get("sz"))) for f in fills), 2),
+            "liq": sum("Liquidat" in _txt(f.get("dir"), 40) for f in fills), "coins": [list(t) for t in top]}
+
+
+def profile_orders(rows: object) -> list[list[Any]]:
+    """Открытые ордера и стопы (frontendOpenOrders): [бумага, сторона,
+    размер, цена, цена срабатывания, вид, только на закрытие]."""
+    return [[_txt(o.get("coin")), "buy" if o.get("side") == "B" else "sell", num(o.get("sz")), num(o.get("limitPx")),
+             num(o.get("triggerPx")), _txt(o.get("orderType"), 30), o.get("reduceOnly") is True]
+            for o in _rows(rows)][:PROFILE_ROWS]
+
+
+def hl_profile(hl: Callable[[dict[str, Any]], Any], wallet: str, now: int) -> dict[str, Any]:
+    """Всё о трейдере с Hyperliquid (раз в сутки). Сбой запроса — наружу (повтор позже)."""
+    q = {"user": wallet}
+    perp = {dex or "main": profile_perp(hl({"type": "clearinghouseState", **q, **({"dex": dex} if dex else {})}))
+            for dex in SCAN_DEXES}
+    stake = hl({"type": "delegatorSummary", **q})
+    return {"at": now, "perp": perp, "spot": profile_spot(hl({"type": "spotClearinghouseState", **q})),
+            "portfolio": profile_portfolio(hl({"type": "portfolio", **q})),
+            "fills": profile_fills(hl({"type": "userFills", **q})),
+            "orders": profile_orders(hl({"type": "frontendOpenOrders", **q})),
+            "stake": {k: round(num(stake.get(k)), 4) for k in ("delegated", "undelegated", "totalPendingWithdrawal")}
+            if isinstance(stake, dict) else {}}
+
+
+def trader_card(r: list[float]) -> dict[str, Any]:
+    """Всё о трейдере из отбора (core.trader_results за 30 дней) — для
+    разворота во вкладке: первая сделка окна, суток с полными закрытиями,
+    полностью закрытых позиций, ликвидаций, сумма плюсов и минусов $,
+    позиций с пополнением в убытке, капитал на первой сделке окна $, ROI %."""
+    return {"first": int(r[4]), "days": int(r[5]), "entries": int(r[12]), "liq": int(r[6]),
+            "plus": round(r[7], 2), "minus": round(r[8], 2), "deps": int(r[9]), "acct": round(r[10], 2),
+            "roi": round(100 * r[2] / r[10], 1) if r[10] > 0 else 0.0}
+
+
 def scan_base(raw: object) -> dict[str, dict[str, str]]:
     """Позиции отобранных с прошлого опроса из state.json: {кошелёк: {бумага:
     размер}}; порча (не те типы, размер не число или абсурд) — без неё."""
@@ -3313,6 +3521,7 @@ def owner_trader(data_dir: str, sig: Signals, shared: Shared, friends: Accounts 
     del key, secret, pw
     tr = Trader(okx, sig, data_dir, hl=shared.hl)
     tr.hot, tr.hl_fresh = shared.hot, shared.hl_fresh   # трейдеры с копиями — общие со счетами друзей
+    tr.snap = True   # снимки опроса трейдеров — во вкладку (свой счёт)
     try:
         base = okx.detect(os.environ.get("OKX_API_BASE", "") or str(tr.st.get("base") or ""))
         tr.st["base"] = base

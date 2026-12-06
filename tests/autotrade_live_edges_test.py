@@ -1520,6 +1520,216 @@ class MakerExitTest(base.Base):
         self.assertEqual([o["ordType"] for o in self.exits()], ["post_only"])
 
 
+class TraderCardTest(base.Base):
+    """Разворот трейдера во вкладке: всё о нём из отбора (trader_card) и снимок
+    его счёта с Hyperliquid из обычного опроса (без своих запросов) — только
+    у своего счёта."""
+
+    def hl_full(self, tr: lv.Trader) -> None:
+        real = tr.hl
+
+        def hl(payload: dict) -> Any:
+            got = real(payload)
+            if payload.get("dex"):
+                got["marginSummary"]["accountValue"] = "0.0"   # у площадки xyz — свой счёт
+            for ap in got["assetPositions"]:
+                ap["position"].update(unrealizedPnl="12.5", liquidationPx="91000", positionValue="50000")
+            return got
+        tr.hl = tr.hl_fresh = hl
+
+    def test_card_from_selection(self) -> None:
+        tr = self.go()
+        tr.step()
+        [top] = self.state()["leaders"]["top"]
+        first = self.day - 20 * lv.core.DAY_MS - MIN
+        self.assertEqual({k: top[k] for k in ("first", "days", "entries", "liq", "plus", "minus", "deps", "acct", "roi")},
+                         {"first": first, "days": 10, "entries": 10, "liq": 0, "plus": 50.0, "minus": 0.0, "deps": 0,
+                          "acct": 200.0, "roi": 25.0}, "10 заходов по +5 $ при капитале 200 $ — ROI 25 %")
+        self.assertEqual(lv.trader_card([1, 1, 5.0, 0, 0, 1, 0, 5.0, 0.0, 0, 0.0, 0, 1])["roi"], 0.0, "капитала нет — 0")
+
+    def test_owner_snapshot_of_picked_trader(self) -> None:
+        tr = self.go()
+        tr.snap = True
+        self.hl_full(tr)
+        self.opened(tr)
+        snap = self.state()["hl_snap"]["0xt"]
+        self.assertEqual((snap["acct"], snap["pos"], snap["at"]),
+                         (20_000.0, [["BTC", 0.5, 100_000.0, 10.0, 5000.0, False, 12.5, 91000.0, 50000.0]], self.now),
+                         "капитал, позиция: размер, вход, плечо, маржа, кросс ли, итог, ликвидация, стоимость")
+        self.assertLessEqual({k[0] for k in tr.hl_more}, set(tr.leaders), "ответы — только по отобранным, не копятся")
+        tr.refresh_leaders = lambda: None   # type: ignore[method-assign]
+        tr.leaders = {}                     # выпал из отбора — снимка нет (копия его — ведётся дальше)
+        self.step(tr)
+        self.assertNotIn("0xt", self.state()["hl_snap"])
+        tr.hl_more[("0xq", "")] = (1.0, {})  # ответ по кошельку не из отбора — не копится
+        self.step(tr)
+        self.assertNotIn(("0xq", ""), tr.hl_more)
+
+    def test_friend_has_no_snapshot(self) -> None:
+        tr = self.go()
+        self.hl_full(tr)
+        self.opened(tr)
+        self.assertNotIn("hl_snap", self.state(), "счёт друга — без снимков: вкладка показывает отбор своего счёта")
+        self.assertEqual(tr.hl_more, {}, "и ответы не хранит")
+
+    def test_snapshot_limits(self) -> None:
+        tr = self.go()
+        tr.snap = True
+        tr.leaders = {f"0x{i:02d}": [1.0] for i in range(lv.SNAP_MAX + 5)}
+        for i in range(lv.SNAP_MAX + 5):
+            tr.hl_more[(f"0x{i:02d}", "")] = (1.0, {f"C{j}": (0.0, 0.0, float(j)) for j in range(lv.SNAP_POS + 3)})
+            tr._snapshot(f"0x{i:02d}", i, {f"C{j}": (Decimal(1), 1.0, 1.0, 1.0, False, 1.0) for j in range(lv.SNAP_POS + 3)})
+        snaps = tr.st["hl_snap"]
+        self.assertEqual(len(snaps), lv.SNAP_MAX, "не больше SNAP_MAX кошельков — свежие")
+        self.assertNotIn("0x00", snaps)
+        self.assertEqual([r[0] for r in snaps["0x64"]["pos"]][:2], [f"C{lv.SNAP_POS + 2}", f"C{lv.SNAP_POS + 1}"],
+                         "позиции — крупные первыми")
+        self.assertEqual(len(snaps["0x64"]["pos"]), lv.SNAP_POS)
+        tr.hl_more[("0xz", "")] = (5.0, {"GONE": (0.0, 0.0, 1.0), "FLAT": (0.0, 0.0, 1.0)})
+        tr._snapshot("0xz", 999, {"FLAT": (Decimal(0), 1.0, 1.0, 1.0, False, 1.0)})
+        self.assertNotIn("0xz", tr.st["hl_snap"], "не отобран — снимка нет")
+        tr.leaders["0xz"] = [1.0]
+        tr.hl_more[("0xz", "")] = (5.0, {"GONE": (0.0, 0.0, 1.0), "FLAT": (0.0, 0.0, 1.0)})
+        tr._snapshot("0xz", 999, {"FLAT": (Decimal(0), 1.0, 1.0, 1.0, False, 1.0)})
+        self.assertEqual(tr.st["hl_snap"]["0xz"], {"at": 999, "acct": 5.0, "pos": []}, "без позиции и нулевая — не в снимке")
+
+
+HL_SAMPLE = {
+    "clearinghouseState": {"marginSummary": {"accountValue": "20000.5", "totalNtlPos": "50000", "totalMarginUsed": "5000"},
+                           "withdrawable": "15000", "assetPositions": [
+                               {"type": "oneWay", "position": {
+                                   "coin": "BTC", "szi": "0.5", "entryPx": "100000", "positionValue": "50000",
+                                   "unrealizedPnl": "125.5", "returnOnEquity": "0.025", "liquidationPx": "91000",
+                                   "leverage": {"type": "isolated", "value": 10, "rawUsd": "-45000"}, "marginUsed": "5000",
+                                   "cumFunding": {"allTime": "1", "sinceOpen": "-3.5"}}},
+                               {"type": "oneWay", "position": "мусор"}]},
+    "xyz": {"marginSummary": {"accountValue": "0"}, "assetPositions": []},
+    "spotClearinghouseState": {"balances": [{"coin": "USDC", "hold": "0", "total": "14.6", "entryNtl": "0"},
+                                            {"coin": "HYPE", "hold": "1", "total": "10", "entryNtl": "300"},
+                                            {"coin": "ZERO", "total": "0"}, "мусор"]},
+    "portfolio": [["day", {"accountValueHistory": [[1, "100"], [2, "110"]], "pnlHistory": [[1, "0"], [2, "10"]], "vlm": "5000"}],
+                  ["allTime", {"accountValueHistory": [], "pnlHistory": [[1, "900"]], "vlm": "1e6"}],
+                  ["не имя!", {}], "мусор"],
+    "userFills": [{"coin": "BTC", "px": "100000", "sz": "0.1", "side": "B", "time": 1000, "dir": "Open Long", "closedPnl": "0", "fee": "2"},
+                  {"coin": "BTC", "px": "101000", "sz": "0.1", "side": "A", "time": 2000, "dir": "Close Long", "closedPnl": "100", "fee": "2"},
+                  {"coin": "ETH", "px": "3000", "sz": "1", "side": "A", "time": 3000, "dir": "Liquidated Isolated Long",
+                   "closedPnl": "-50", "fee": "1"}, "мусор"],
+    "frontendOpenOrders": [{"coin": "BTC", "side": "A", "sz": "0.5", "limitPx": "90000", "triggerPx": "90500",
+                            "orderType": "Stop Market", "reduceOnly": True, "isTrigger": True}],
+    "delegatorSummary": {"delegated": "12.5", "undelegated": "0", "totalPendingWithdrawal": "0", "nPendingWithdrawals": 0},
+}
+
+
+def hl_sample(payload: dict) -> Any:
+    return HL_SAMPLE["xyz" if payload.get("dex") else payload["type"]]
+
+
+class ProfileTest(base.Base):
+    """Профиль трейдера раз в сутки (правило владельца 06.12.2026): всё, что
+    отдаёт Hyperliquid о кошельке, — разбор, мусор, раз в сутки, повторы, файл."""
+
+    def test_profile_from_every_answer(self) -> None:
+        got = lv.hl_profile(hl_sample, "0xt", 5)
+        self.assertEqual(got["at"], 5)
+        self.assertEqual(got["perp"]["main"], {"acct": 20000.5, "ntl": 50000.0, "margin": 5000.0, "withdrawable": 15000.0,
+                                               "pos": [["BTC", 0.5, 100000.0, 50000.0, 125.5, 2.5, 91000.0, False, 10.0,
+                                                        5000.0, -3.5]]})
+        self.assertEqual(got["perp"]["xyz"], {"acct": 0.0, "ntl": 0.0, "margin": 0.0, "withdrawable": 0.0, "pos": []})
+        self.assertEqual(got["spot"], [["HYPE", 10.0, 1.0, 300.0], ["USDC", 14.6, 0.0, 0.0]], "ненулевые, крупные первыми")
+        self.assertEqual(got["portfolio"], {"day": {"acct": 110.0, "pnl": 10.0, "vlm": 5000.0},
+                                            "allTime": {"acct": 0.0, "pnl": 900.0, "vlm": 1000000.0}})
+        self.assertEqual(got["fills"], {"n": 3, "from": 1000, "to": 3000, "closes": 2, "wins": 1, "win_pct": 50.0,
+                                        "pnl": 50.0, "fees": 5.0, "volume": 23100.0, "liq": 1,
+                                        "coins": [["BTC", 2, 100.0], ["ETH", 1, -50.0]]})
+        self.assertEqual(got["orders"], [["BTC", "sell", 0.5, 90000.0, 90500.0, "Stop Market", True]])
+        self.assertEqual(got["stake"], {"delegated": 12.5, "undelegated": 0.0, "totalPendingWithdrawal": 0.0})
+        self.assertEqual(lv.hl_weight({"type": "userFills"}), lv.HL_FILLS_WEIGHT)
+
+    def test_garbage_answers_are_empty_not_errors(self) -> None:
+        for junk in (None, "x", 5, [1, "a"], {"marginSummary": 5}, {"balances": "x"}, [["day", "x"]]):
+            got = lv.hl_profile(lambda _p, j=junk: j, "0xt", 1)
+            self.assertEqual((got["perp"], got["spot"], got["orders"]), ({"main": None, "xyz": None}, [], []), junk)
+            zero = dict.fromkeys(("delegated", "undelegated", "totalPendingWithdrawal"), 0.0) if isinstance(junk, dict) else {}
+            self.assertEqual((got["fills"]["n"], got["fills"]["win_pct"], got["stake"]), (0, 0.0, zero), junk)
+        self.assertEqual(lv.profile_portfolio([["p" + chr(97 + i), {}] for i in range(20)]).__len__(), 12, "периодов — не больше 12")
+
+    def test_daily_one_trader_per_minute_into_file(self) -> None:
+        tr = self.go()
+        tr.snap = True
+        asked: list[str] = []
+        real = tr.hl
+
+        def hl(payload: dict) -> Any:
+            if payload["type"] != "clearinghouseState":
+                asked.append(payload["type"])
+                return hl_sample(payload)
+            return real(payload)
+        tr.hl = tr.hl_fresh = hl
+        tr.step()
+        path = os.path.join(self.dir, lv.PROFILE_FILE)
+        with open(path, encoding="utf-8") as f:
+            prof = json.load(f)["traders"]
+        self.assertEqual(list(prof), ["0xt"])
+        self.assertEqual((prof["0xt"]["at"], prof["0xt"]["fills"]["win_pct"]), (self.now, 50.0))
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        self.assertEqual(sorted(asked), ["delegatorSummary", "frontendOpenOrders", "portfolio", "spotClearinghouseState", "userFills"])
+        self.step(tr)
+        self.assertEqual(len(asked), 5, "в те же сутки — не снова")
+        self.now += lv.core.DAY_MS
+        self.step(tr)
+        self.assertEqual(len(asked), 10, "новые сутки — снова")
+        # Перезапуск в те же сутки: профиль — из файла, не снова.
+        tr2 = self.trader()
+        tr2.snap, tr2.hl, tr2.leaders = True, hl, {"0xt": [1.0]}
+        tr2.profiles_step()
+        self.assertEqual(len(asked), 10)
+
+    def test_failure_retried_then_given_up_for_the_day(self) -> None:
+        tr = self.go()
+        tr.snap = True
+        calls = []
+
+        def hl(payload: dict) -> Any:
+            calls.append(payload["type"])
+            raise lv.OkxError("net", "сеть")
+        tr.hl = hl
+        tr.leaders = {"0xt": [1.0]}
+        tr.profiles_step()
+        tr.profiles_step()
+        self.assertEqual(len(calls), 1, "чаще раза в минуту — нет")
+        self.now += 61_000
+        for i in range(lv.PROFILE_TRIES + 1):
+            self.now += 61_000 if i else 0
+            tr.profiles_step()
+        self.assertEqual(len(calls), lv.PROFILE_TRIES, "не ответил — не больше трёх раз за сутки")
+        self.assertTrue(any("профиль трейдера 0xt" in x for x in self.logs))
+        self.now += lv.core.DAY_MS
+        tr.profiles_step()
+        self.assertEqual(len(calls), lv.PROFILE_TRIES + 1, "новые сутки — снова")
+        self.assertEqual(list(tr._prof_fail), [("0xt", self.now // lv.core.DAY_MS * lv.core.DAY_MS)], "старые сутки — забыты")
+
+    def test_file_garbage_and_keep_limit(self) -> None:
+        tr = self.go()
+        tr.snap = True
+        path = os.path.join(self.dir, lv.PROFILE_FILE)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"traders": {f"0x{i:03d}": {"at": i} for i in range(lv.PROFILE_KEEP + 5)} | {"0xbad": 5}}, f)
+        tr.hl, tr.leaders = hl_sample, {"0xt": [1.0]}
+        tr.profiles_step()
+        with open(path, encoding="utf-8") as f:
+            prof = json.load(f)["traders"]
+        self.assertEqual(len(prof), lv.PROFILE_KEEP)
+        self.assertIn("0xt", prof)
+        self.assertNotIn("0x000", prof, "старые — вон")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("[испорчен")
+        tr2 = self.trader()
+        tr2.snap, tr2.hl, tr2.leaders = True, hl_sample, {"0xt": [1.0]}
+        tr2.profiles_step()
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(list(json.load(f)["traders"]), ["0xt"], "испорченный файл — с нуля")
+
+
 class OkxBudgetTest(unittest.TestCase):
     """Публичные запросы OKX с адреса сервера (правило владельца 05.12.2026:
     «в приоритете запросы на OKX для автоторговли»): служба не ждёт и только
