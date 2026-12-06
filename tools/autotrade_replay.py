@@ -12,7 +12,8 @@
   по его цене в момент его сделки; бумаги — бессрочные основной площадки и
   xyz (их видит опрос живого бота, lv.scanned); кроме неликвидной крипты,
   как у бота: оборот OKX за прошлые сутки UTC меньше core.MIN_VOLUME_USD
-  (Volumes; монеты нет на OKX — оборота нет);
+  (Volumes; монеты нет на OKX — оборота нет), а вход — не больше
+  core.volume_cap оборота (больше — урезаем);
 - у каждого трейдера — своё стойло (треть капитала по закрытым сделкам, когда
   он открыл первую позицию; «одно стойло на трейдера»): все его позиции — в
   нём, в тех же пропорциях к его капиталу, вместе — не больше стойла:
@@ -319,6 +320,7 @@ class Replay:
         self.slots: dict[str, dict[str, Any]] = {}   # трейдер → его стойло: cap $, coins — бумаги копий
         self.hl: dict[str, float] = {}               # бумага → последняя цена Hyperliquid (сделки базы)
         self.skips: defaultdict[str, int] = defaultdict(int)
+        self.capped = 0                              # входов, урезанных до доли суточного оборота монеты
         self.leaders: dict[str, list[float]] = {}   # трейдеры суток — как у живого бота в те сутки (pick)
         self.leaders_at = -1                         # начало суток отбора
         self.days: list[list[int]] = []              # [начало суток, отобрано] — по суткам периода
@@ -403,6 +405,7 @@ class Replay:
         wallet, coin = key
         if wallet not in self.leaders and wallet not in self.slots:
             return   # не отобран в эти сутки и наших копий его нет (есть — его новые позиции в его стойло, как у бота)
+        vol = math.inf   # оборот неизвестен (без данных) — без предела
         if self.volumes is not None and core.is_crypto(coin):
             # Неликвидная крипта — как бот, не входим: оборот OKX за прошлые
             # сутки меньше core.MIN_VOLUME_USD; монеты нет в каталоге OKX — у
@@ -424,6 +427,9 @@ class Replay:
                 self.skips["slot_full"] += 1
                 return
             margin = min(margin, room)
+        if margin * our_lev > core.volume_cap(vol):   # вход — не больше доли суточного оборота (как у бота)
+            margin = core.volume_cap(vol) / our_lev
+            self.capped += 1
         if not margin > 0:
             self.skips["no_equity"] += 1   # капитала не осталось
             return
@@ -714,7 +720,8 @@ def run(a: argparse.Namespace, fetch: Fetch | None = None, now_ms: int | None = 
         f"{s['halves'][0]:+.2f} / {s['halves'][1]:+.2f} $",
         "Первые 3/4: " + line(s["first"]),
         "Последняя 1/4: " + line(s["last"]),
-        "Сигналы: " + ", ".join(f"{k} — {v}" for k, v in s["skips"].items()),
+        "Сигналы: " + ", ".join(f"{k} — {v}" for k, v in s["skips"].items())
+        + (f"; входов урезано до {core.MAX_VOLUME_SHARE * 100:g} % суточного оборота монеты — {rp.capped}" if rp.capped else ""),
         f"Запросов к OKX (ставки фандинга и обороты): {rp.requests()}" + (f", сбоев: {s['data']['errors']}" if s["data"]["errors"] else ""),
         "",
         "Сделки:",

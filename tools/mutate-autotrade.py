@@ -294,7 +294,7 @@ MUTS = [
     ('inst == waiting or inst in mine or', 'inst == waiting or', "сверка — своя записанная не принимается заново"),
     ('            margin, lev, cross = cap * MARGIN_FRAC, core.ISO_MAX_LEV, False', '            margin, lev, cross = cap, core.ISO_MAX_LEV, False', "копия — данных нет — 5 % стойла"),
     ('            else (self.free_slot(), self.equity / MAX_OPEN)', '            else (self.free_slot(), self.equity)', "стойло — треть капитала"),
-    ('        margin = min(margin, avail)\n        frac', '        frac', "копия — не больше доступной маржи счёта"),
+    ('        margin = min(margin, avail)\n        # Вход по рынку на крипте', '        # Вход по рынку на крипте', "копия — не больше доступной маржи счёта"),
     ('        if m == self.scan_m:\n            return out', '        if False:\n            return out', "опрос отобранных — один кошелёк в минуту"),
     ('        w = wallets[m % len(wallets)]', '        w = wallets[0]', "опрос по часам: в минуту m — номер m mod N"),
     ('    return core.is_perp(coin) and (coin.split(":", 1)[0] if ":" in coin else "") in SCAN_DEXES', '    return core.is_perp(coin)', "опрос видит основную площадку и xyz, не другие HIP-3"),
@@ -324,6 +324,8 @@ MUTS = [
     ('        if isinstance(cp, dict) and isinstance(cp.get("pending"), dict) and not self._resize_pending(op, force=True):\n            return   # лимит подстройки ещё не снят — выход после (иначе', '        if isinstance(cp, dict) and isinstance(cp.get("pending"), dict) and not self._resize_pending(op):\n            return   # лимит подстройки ещё не снят — выход после (иначе', "выход — сначала снять лимит подстройки"),
     ('            if isinstance(cp, dict) and isinstance(cp.get("pending"), dict) and not self._resize_pending(op, force=True):\n                return   # лимит подстройки ещё не снят — выход после\n', '            if isinstance(cp, dict) and isinstance(cp.get("pending"), dict) and not self._resize_pending(op):\n                return   # лимит подстройки ещё не снят — выход после\n', "выход лимитом — сначала снять лимит подстройки"),
     ('MAKER_WAIT_MS = 20_000', 'MAKER_WAIT_MS = 30_000', "лимит подстройки — 20 с (в коде)"),
+    ('        thin = core.is_crypto(s["coin"]) and margin * lev > core.volume_cap(vol)', '        thin = False', "вход по рынку — не больше доли оборота монеты"),
+    ('        thin = core.is_crypto(s["coin"]) and margin * lev > core.volume_cap(vol)', '        thin = margin * lev > core.volume_cap(vol)', "доля оборота — только у крипты"),
     ('            maker = not brake and self._in_profit(op)', '            maker = self._in_profit(op)', "выход: стоп-кран — сразу по рынку"),
     ('        if time.time() - self.last_sync >= SYNC_SEC or self._maker_due():', '        if time.time() - self.last_sync >= SYNC_SEC:', "выход лимитом: 20 с — сразу, не на следующей сверке"),
     ('            maker = not brake and self._in_profit(op)', '            maker = False', "выход: копия в плюсе — сначала лимитом"),
@@ -425,6 +427,8 @@ MUTS = [
 ]
 
 RP_MUTS = [
+    ("        if margin * our_lev > core.volume_cap(vol):   # вход — не больше доли суточного оборота (как у бота)", "        if False:", "повтор: вход — не больше доли оборота монеты"),
+    ("        vol = math.inf   # оборот неизвестен (без данных) — без предела", "        vol = 0.0", "повтор: оборот неизвестен — без предела"),
     ("                    if t - self.leaders_at >= core.DAY_MS:\n                        self.pick(t)", "                    if False:\n                        self.pick(t)",
      "повтор: отбор — на каждые сутки, без будущего"),
     ("        self.pick(since)\n", "        self.pick(until)\n", "повтор: первый отбор — на начало периода"),
@@ -520,7 +524,9 @@ CORE_MUTS = [
     ("    if not okx_wait(path):\n        return None", "    okx_wait(path)", "учёт OKX: не дождался — запроса нет"),
     ('BRAKE_TOL = 0.10', 'BRAKE_TOL = 0.0', "стоп-кран — допуск 10 %"),
     ('    return COPY_CROSS_SHARE * slot_cap * (1 + BRAKE_TOL)', '    return slot_cap * (1 + BRAKE_TOL)', "стоп-кран — половина стойла"),
-    ('MIN_VOLUME_USD = 10_000_000', 'MIN_VOLUME_USD = 1_000_000', "неликвидная — оборот от 10 млн $"),
+    ('MIN_VOLUME_USD = 3_000_000', 'MIN_VOLUME_USD = 1_000_000', "неликвидная — оборот от 3 млн $"),
+    ('MAX_VOLUME_SHARE = 0.001', 'MAX_VOLUME_SHARE = 0.01', "вход — не больше 0,1 % оборота (в коде)"),
+    ('    return max(0.0, vol) * MAX_VOLUME_SHARE', '    return max(0.0, vol)', "предел входа — доля оборота"),
     ('    return ":" not in coin', '    return True', "неликвидная — правило только для крипты (не HIP-3)"),
     ("    if not os.path.isfile(path):\n        raise OSError", "    if False:\n        raise OSError", "нет базы — ошибка шага, не выход"),
     ("    return bool(coin) and not coin.startswith(\"@\") and \"/\" not in coin", "    return bool(coin)", "спот — не сигнал"),

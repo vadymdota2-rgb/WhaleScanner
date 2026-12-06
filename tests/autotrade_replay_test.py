@@ -179,12 +179,13 @@ class InfraTest(ReplayBase):
         self.assertEqual([c for c in self.market.calls if c["okx"] != "/api/v5/public/instruments"], [])
 
     def test_illiquid_crypto_not_copied(self) -> None:
-        """Неликвидная крипта — не входим (правило владельца 04.12.2026):
-        оборот BTC на OKX за прошлые сутки UTC 9 999 999 $ — пропуск; в
-        следующие сутки (прошлые — 10 млн $) — входим. Свеча — одна на 100
-        суток запросом; кеш — на диске, второй проход без сети берёт его."""
+        """Неликвидная крипта — не входим (правило владельца 04.12.2026; порог
+        06.12.2026 — 3 млн $): оборот BTC на OKX за прошлые сутки UTC
+        2 999 999 $ — пропуск; в следующие сутки (прошлые — 3 млн $) —
+        входим, но не больше 0,1 % оборота (3 000 $), как бот. Свеча — одна на
+        100 суток запросом; кеш — на диске, второй проход без сети берёт его."""
         day = T // DAY * DAY
-        vol = {"BTC-USDT-SWAP": {day - DAY: 9_999_999.0, day: 10_000_000.0}}
+        vol = {"BTC-USDT-SWAP": {day - DAY: 2_999_999.0, day: 3_000_000.0}}
         rows = [*self.picked(), self.his("0xt", "BTC", T, 0, 0.5, "B", 100_000.0),
                 self.his("0xt", "BTC", T + 30 * MIN, 0.5, 0.5, "A", 100_000.0),
                 self.his("0xt", "BTC", day + DAY + MIN, 0, 0.5, "B", 100_000.0),
@@ -192,6 +193,8 @@ class InfraTest(ReplayBase):
         r = self.go(rows, volume=vol)
         self.assertEqual([t.entry_t for t in r["trades"]], [day + DAY + MIN])
         self.assertEqual(r["skips"]["illiquid"], 1)
+        self.assertAlmostEqual(r["trades"][0].notional, 3_000.0, msg="урезано до 0,1 % оборота")
+        self.assertIn("входов урезано до 0.1 % суточного оборота монеты — 1", r["text"])
         asked = [c for c in self.market.calls if c["okx"] == "/api/v5/market/history-candles"]
         self.assertEqual([c["params"]["bar"] for c in asked], ["1Dutc"])
         r = self.go(rows, volume={}, offline=True)
@@ -220,7 +223,7 @@ class InfraTest(ReplayBase):
                      "закрыл 90 % — закрываем всё по его цене; выходим с ним; стоп-кран — убыток его кросс-копий больше половины стойла + "
                      "10 % (его полная ликвидация): зеркало сломано — выходим",
                      "Бумаги — все бессрочные Hyperliquid из опроса бота (основная площадка и xyz; крипта — только с "
-                     "оборотом OKX за прошлые сутки от 10 млн $); каждая сделка — тейкер, комиссия OKX 0.05 % (оценка)",
+                     "оборотом OKX за прошлые сутки от 3 млн $); каждая сделка — тейкер, комиссия OKX 0.05 % (оценка)",
                      "Запросов к OKX (ставки фандинга и обороты): 2"):
             self.assertIn(text, r["text"])
         with open(os.path.join(self.out, "progress.json"), encoding="utf-8") as f:

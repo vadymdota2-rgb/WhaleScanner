@@ -962,7 +962,7 @@ class EeaTest(Base):
             skip = self.state()["last_skip"]
             self.assertEqual(skip["code"], "illiquid")
             self.assertIn(f"{self.X}: неликвидная монета — оборот OKX за 24 часа "
-                          f"{0.002 if swap else 0.001:.1f} млн $ (нужно от 10 млн $)", skip["why"])
+                          f"{0.002 if swap else 0.001:.1f} млн $ (нужно от 3 млн $)", skip["why"])
 
     def test_xperp_close_recorded_from_futures_history(self) -> None:
         self.xperp()
@@ -2205,23 +2205,25 @@ class CopyTest(Base):
         self.assertTrue(lv.core.copy_closed(-10**8, -10**9), "шорт — по модулю")
 
     def test_illiquid_crypto_not_entered(self) -> None:
-        """Правило владельца 04.12.2026: неликвидная крипта — не входим:
-        оборот монеты на OKX за 24 часа (volCcy24h × цена) меньше 10 млн $ —
-        пропуск «illiquid» (сигнал ждёт, как с ценой); ровно 10 млн $ —
-        входим. Акции и прочее HIP-3 — без этого правила
-        (test_short_flip_on_dex_coin)."""
+        """Правило владельца 04.12.2026 (порог — 06.12.2026: 3 млн $, было 10):
+        неликвидная крипта — не входим: оборот монеты на OKX за 24 часа
+        (volCcy24h × цена) меньше 3 млн $ — пропуск «illiquid» (сигнал ждёт,
+        как с ценой); ровно 3 млн $ — входим, но по рынку не больше 0,1 %
+        оборота: 3 000 $ вместо 50 000 $ (3 контракта по 1 000 $). Акции и
+        прочее HIP-3 — без этого правила (test_short_flip_on_dex_coin)."""
         tr = self.go()
-        self.ex.vol["BTC-USDT-SWAP"] = 9_000_000.0
+        self.ex.vol["BTC-USDT-SWAP"] = 2_900_000.0
         self.his("0xt", "BTC", 0, 0.5, "B", 100_000.0, ago=MIN)
         tr.step()
         self.assertEqual((self.market_orders(), self.state()["last_skip"]["code"]), ([], "illiquid"))
         self.assertEqual(self.state()["last_skip"]["why"],
-                         "BTC-USDT-SWAP: неликвидная монета — оборот OKX за 24 часа 9.0 млн $ (нужно от 10 млн $)")
-        self.ex.vol["BTC-USDT-SWAP"] = 10_000_000.0
+                         "BTC-USDT-SWAP: неликвидная монета — оборот OKX за 24 часа 2.9 млн $ (нужно от 3 млн $)")
+        self.ex.vol["BTC-USDT-SWAP"] = 3_000_000.0
         self.step(tr)
         [m] = self.market_orders()
-        self.assertEqual(m["instId"], "BTC-USDT-SWAP")
-        self.assertEqual(lv.core.MIN_VOLUME_USD, 10_000_000)
+        self.assertEqual((m["instId"], m["sz"]), ("BTC-USDT-SWAP", "3"), "урезано до 0,1 % оборота")
+        self.assertTrue(any("урезано до 0.1 % суточного оборота монеты 3.0 млн $" in e for e in self.state()["events"]))
+        self.assertEqual((lv.core.MIN_VOLUME_USD, lv.core.MAX_VOLUME_SHARE), (3_000_000, 0.001))
 
     def test_entry_not_worse_than_his_by_0_6_pct(self) -> None:
         """Правило владельца 05.12.2026 (было 0,8 %, потом 0,5 %): цена хуже его входа больше чем на
