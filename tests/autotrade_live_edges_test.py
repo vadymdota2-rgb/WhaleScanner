@@ -1425,7 +1425,7 @@ class TraderCardTest(base.Base):
         self.assertEqual(tr.st["hl_snap"]["0xz"], {"at": 999, "acct": 5.0, "pos": []}, "без позиции и нулевая — не в снимке")
 
 
-HL_SAMPLE = {
+HL_SAMPLE: dict[str, Any] = {
     "clearinghouseState": {"marginSummary": {"accountValue": "20000.5", "totalNtlPos": "50000", "totalMarginUsed": "5000"},
                            "withdrawable": "15000", "assetPositions": [
                                {"type": "oneWay", "position": {
@@ -1440,7 +1440,8 @@ HL_SAMPLE = {
                                             {"coin": "ZERO", "total": "0"}, "мусор"]},
     "portfolio": [["day", {"accountValueHistory": [[1, "100"], [2, "110"]], "pnlHistory": [[1, "0"], [2, "10"]], "vlm": "5000"}],
                   ["allTime", {"accountValueHistory": [], "pnlHistory": [[1, "900"]], "vlm": "1e6"}],
-                  ["perpAllTime", {"pnlHistory": [[600, "0"], [700, "-0.5"], [800, "3"]]}],
+                  ["perpAllTime", {"pnlHistory": [[600, "0"], [700, "-0.5"], [800, "3"]],
+                                   "accountValueHistory": [[600, "0"], [700, "50"], [800, "70"]]}],
                   ["не имя!", {}], "мусор"],
     "userFills": [{"coin": "BTC", "px": "100000", "sz": "0.1", "side": "B", "time": 1000, "dir": "Open Long", "closedPnl": "0", "fee": "2"},
                   {"coin": "BTC", "px": "101000", "sz": "0.1", "side": "A", "time": 2000, "dir": "Close Long", "closedPnl": "100", "fee": "2"},
@@ -1449,6 +1450,7 @@ HL_SAMPLE = {
                   {"coin": "@107", "px": "40", "sz": "10", "side": "A", "time": 500, "dir": "Sell", "closedPnl": "70", "fee": "1"},
                   {"coin": "PURR/USDC", "px": "1", "sz": "10", "side": "A", "time": 4000, "dir": "Sell", "closedPnl": "-9", "fee": "1"},
                   "мусор"],
+    "userFillsByTime": [],
     "frontendOpenOrders": [{"coin": "BTC", "side": "A", "sz": "0.5", "limitPx": "90000", "triggerPx": "90500",
                             "orderType": "Stop Market", "reduceOnly": True, "isTrigger": True}],
     "delegatorSummary": {"delegated": "12.5", "undelegated": "0", "totalPendingWithdrawal": "0", "nPendingWithdrawals": 0},
@@ -1471,10 +1473,10 @@ class ProfileTest(base.Base):
                                                         5000.0, -3.5]]})
         self.assertEqual(got["perp"]["xyz"], {"acct": 0.0, "ntl": 0.0, "margin": 0.0, "withdrawable": 0.0, "pos": []})
         self.assertEqual(got["spot"], [["HYPE", 10.0, 1.0, 300.0], ["USDC", 14.6, 0.0, 0.0]], "ненулевые, крупные первыми")
-        self.assertEqual(got["portfolio"], {"day": {"acct": 110.0, "pnl": 10.0, "start": 100.0, "vlm": 5000.0},
-                                            "allTime": {"acct": 0.0, "pnl": 900.0, "start": 0.0, "vlm": 1000000.0},
-                                            "perpAllTime": {"acct": 0.0, "pnl": 3.0, "start": 0.0, "vlm": 0.0}},
-                         "капитал на начало периода — первая точка истории (для ROI)")
+        self.assertEqual(got["portfolio"], {"day": {"acct": 110.0, "pnl": 10.0, "start": 100.0, "avg": 105.0, "vlm": 5000.0},
+                                            "allTime": {"acct": 0.0, "pnl": 900.0, "start": 0.0, "avg": 0.0, "vlm": 1000000.0},
+                                            "perpAllTime": {"acct": 70.0, "pnl": 3.0, "start": 0.0, "avg": 60.0, "vlm": 0.0}},
+                         "капитал на начало периода — первая точка истории, средний — по точкам с деньгами (для ROI)")
         self.assertEqual(got["first"], 700, "первая фьючерсная — где итог фьючерсов впервые не ноль, раньше сделок")
         self.assertEqual(got["fills"], {"n": 3, "from": 1000, "to": 3000, "closes": 2, "wins": 1, "win_pct": 50.0,
                                         "pnl": 50.0, "plus": 100.0, "minus": 50.0, "fees": 5.0, "volume": 23100.0, "liq": 1,
@@ -1515,7 +1517,7 @@ class ProfileTest(base.Base):
         real = tr.hl
 
         def hl(payload: dict) -> Any:
-            if payload["type"] != "clearinghouseState":
+            if payload["type"] not in ("clearinghouseState", "userFillsByTime"):   # история — своим тестом
                 asked.append(payload["type"])
                 return hl_sample(payload)
             return real(payload)
@@ -1694,7 +1696,7 @@ class SavedTradersTest(base.Base):
         asked: list[str] = []
 
         def hl(payload: dict) -> Any:
-            if payload["type"] == "userFills":
+            if payload["type"] in ("userFills", "userFillsByTime"):
                 asked.append(payload["user"])
             return HL_SAMPLE["xyz" if payload.get("dex") else payload["type"]]
         tr.hl = hl
@@ -1702,6 +1704,7 @@ class SavedTradersTest(base.Base):
         tr.leaders_day = -1
         self.step(tr)
         self.assertEqual(sorted(r["wallet"] for r in self.state()["leaders"]["top"]), ["0xt", "0xu"])
+        self.assertEqual(asked, ["0xt", "0xt"], "на шаге — профиль и история сохранённого")
         path = os.path.join(self.dir, "kept_banned.json")
         with open(path, "w", encoding="utf-8") as f:
             json.dump({"0xu": self.now}, f)   # только кандидат: сохранённые не меняются
@@ -1719,9 +1722,10 @@ class SavedTradersTest(base.Base):
         self.step(tr)
         self.assertEqual(tr.picked, {})
         asked.clear()
-        self.now += 61_000
+        self.now += lv.core.DAY_MS   # новые сутки: профиль и история — снова, но не забаненным
         tr.profiles_step()
-        self.assertEqual(asked, [], "забаненных не опрашиваем: профиль не снимаем")
+        tr.history_step()
+        self.assertEqual(asked, [], "забаненных не опрашиваем: ни профиля, ни истории с Hyperliquid")
         with open(path, "w", encoding="utf-8") as f:
             json.dump({}, f)   # разбан
         self.step(tr)
@@ -1784,6 +1788,101 @@ class SavedTradersTest(base.Base):
             self.now += 61_000
             tr.profiles_step()
         self.assertEqual(asked[4:], ["0xs", "0xn", "0xp"], "новые сутки — у всех")
+
+
+class PerpHistoryTest(base.Base):
+    """История фьючерсов сохранённых за весь период (правило владельца
+    06.12.2026: «рейтинг за весь период его торгов»): страницы userFillsByTime
+    вперёд от самой ранней сделки, без повторов на стыке, без спота; одна
+    страница в минуту; догнали — раз в сутки; только сохранённые."""
+
+    @staticmethod
+    def fill(t: int, tid: int, pnl: float = 0.0, coin: str = "BTC") -> dict[str, Any]:
+        return {"coin": coin, "time": t, "tid": tid, "closedPnl": str(pnl)}
+
+    def test_page_by_page_without_repeats(self) -> None:
+        with mock.patch.object(lv, "HIST_PAGE", 4):
+            h = lv.hist_page(None, [self.fill(10, 1), self.fill(20, 2, 5.0), self.fill(30, 3, -2.0), self.fill(30, 4, 1.0)], 99)
+            self.assertEqual(h, {"next": 30, "edge": ["3", "4"], "closes": 3, "wins": 2, "plus": 6.0, "minus": 2.0,
+                                 "from": 10, "at": 0, "done": False}, "полная страница — дальше со следующей")
+            # Следующая — с 30: сделки 3 и 4 уже учтены, 5 на той же миллисекунде — нет.
+            h = lv.hist_page(h, [self.fill(30, 3, -2.0), self.fill(30, 4, 1.0), self.fill(30, 5, 4.0),
+                                 self.fill(40, 6, 3.0, "@107"), self.fill(5, 7, 9.0), self.fill(0, 8, 9.0)], 99)
+            self.assertEqual(h, {"next": 40, "edge": ["6"], "closes": 4, "wins": 3, "plus": 10.0, "minus": 2.0,
+                                 "from": 10, "at": 0, "done": False},
+                             "на стыке — без повторов; спот (@107) — не в счёт, но время двигает; раньше начала и без времени — мимо")
+            h = lv.hist_page(h, [self.fill(40, 6, 3.0, "@107"), self.fill(50, 9, -1.0, "xyz:TSLA")], 777)
+            self.assertEqual((h["closes"], h["minus"], h["next"], h["done"], h["at"]), (5, 3.0, 50, True, 777),
+                             "неполная страница — догнали сегодняшний день; xyz — фьючерсы")
+            stuck = lv.hist_page({"next": 7, "edge": ["x"]}, [self.fill(7, i) for i in range(4)], 1)
+            self.assertEqual((stuck["next"], stuck["edge"], stuck["done"]), (8, [], False), "вся страница в одну мс — дальше с +1")
+        junk = lv.hist_page({"next": "x", "edge": "x", "closes": None}, "мусор", 5)
+        self.assertEqual(junk, {"next": 0, "edge": [], "closes": 0, "wins": 0, "plus": 0.0, "minus": 0.0, "from": 0,
+                                "at": 5, "done": True})
+        self.assertEqual(lv.hist_page({"edge": [1, None, "2"]}, [], 5)["edge"], ["1", "2"], "новых нет — стык прежний; мусор (None) — мимо")
+        h = lv.hist_page(None, [self.fill(30, 1, 1.0), self.fill(20, 2, 1.0)], 5)
+        self.assertEqual((h["closes"], h["next"], h["edge"], h["from"]), (2, 30, ["1"], 20), "не по порядку — тоже учтена; стык — по последней")
+        self.assertEqual(lv.hl_weight({"type": "userFillsByTime"}), lv.HL_FILLS_WEIGHT, "вес — как у сделок кошелька")
+
+    def test_saved_only_one_page_a_minute_then_daily(self) -> None:
+        tr = self.go()
+        tr.snap = True
+        tr.leaders = {"0xs": [1.0]}
+        asked: list[tuple[str, int]] = []
+        pages = [[self.fill(10, 1, 5.0), self.fill(20, 2, -1.0)], [self.fill(20, 2, -1.0), self.fill(30, 3, 2.0)], []]
+
+        def hl(payload: dict) -> Any:
+            asked.append((payload["user"], payload["startTime"]))
+            return pages[min(len(asked) - 1, len(pages) - 1)]
+        tr.hl = hl
+        path = os.path.join(self.dir, lv.HIST_FILE)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"traders": {"0xgone": {"done": False}, "0xbad": 5}}, f)
+        with mock.patch.object(lv, "HIST_PAGE", 2):
+            tr.history_step()
+            tr.history_step()
+            self.assertEqual(asked, [("0xs", 0)], "одна страница в минуту")
+            self.now += 61_000
+            tr.history_step()
+            self.now += 61_000
+            tr.history_step()
+            self.assertEqual(asked, [("0xs", 0), ("0xs", 20), ("0xs", 30)], "страницы — вперёд, с последней миллисекунды")
+            self.now += 61_000
+            tr.history_step()
+            self.assertEqual(len(asked), 3, "догнали — до новых суток не снова")
+        with open(path, encoding="utf-8") as f:
+            got = json.load(f)["traders"]
+        self.assertEqual(list(got), ["0xs"], "только сохранённые: удалённого — вон")
+        self.assertEqual((got["0xs"]["closes"], got["0xs"]["wins"], got["0xs"]["plus"], got["0xs"]["minus"], got["0xs"]["done"]),
+                         (3, 2, 7.0, 1.0, True))
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        self.now += lv.core.DAY_MS
+        tr.history_step()
+        self.assertEqual(asked[-1], ("0xs", 30), "новые сутки — только новые сделки")
+        # Перезапуск: история — из файла, не с нуля.
+        tr2 = self.trader()
+        tr2.snap, tr2.hl, tr2.leaders = True, hl, {"0xs": [1.0]}
+        tr2.history_step()
+        self.assertEqual(len(asked), 4, "в те же сутки после перезапуска — не снова")
+
+    def test_failure_retried_then_given_up_for_the_day(self) -> None:
+        tr = self.go()
+        tr.leaders = {"0xs": [1.0]}
+        calls: list[str] = []
+
+        def hl(payload: dict) -> Any:
+            calls.append(payload["user"])
+            raise lv.OkxError("net", "сеть")
+        tr.hl = hl
+        for _ in range(lv.PROFILE_TRIES + 2):
+            tr.history_step()
+            self.now += 61_000
+        self.assertEqual(len(calls), lv.PROFILE_TRIES, "не ответил — не больше трёх раз за сутки")
+        self.assertTrue(any("история трейдера 0xs" in x for x in self.logs))
+        self.now += lv.core.DAY_MS
+        tr.history_step()
+        self.assertEqual(len(calls), lv.PROFILE_TRIES + 1, "новые сутки — снова")
+        self.assertEqual(list(tr._hist_fail), [("0xs", self.now // lv.core.DAY_MS * lv.core.DAY_MS)], "старые сутки — забыты")
 
 
 class OkxBudgetTest(unittest.TestCase):

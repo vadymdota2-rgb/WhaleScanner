@@ -336,10 +336,10 @@ HL_FILLS_WEIGHT = 120   # userFills: 20 и по 1 за каждые 20 сдел�
 
 
 def hl_weight(payload: dict[str, Any]) -> int:
-    """Вес запроса Hyperliquid: лёгкие — 2, сделки кошелька (userFills) —
-    HL_FILLS_WEIGHT, остальные — 20."""
+    """Вес запроса Hyperliquid: лёгкие — 2, сделки кошелька (userFills,
+    userFillsByTime) — HL_FILLS_WEIGHT, остальные — 20."""
     kind = payload.get("type")
-    return 2 if kind in HL_LIGHT else HL_FILLS_WEIGHT if kind == "userFills" else 20
+    return 2 if kind in HL_LIGHT else HL_FILLS_WEIGHT if kind in ("userFills", "userFillsByTime") else 20
 
 
 def _hl_int(v: object) -> int | None:
@@ -1311,6 +1311,9 @@ class Trader:
         self._profiles: dict[str, Any] | None = None   # профили трейдеров (profiles.json), загрузка — при первом
         self._prof_at = -math.inf                      # последний профиль — когда (мс)
         self._prof_fail: dict[tuple[str, int], int] = {}   # (трейдер, сутки) → сколько раз не ответил
+        self._hist: dict[str, Any] | None = None       # история фьючерсов сохранённых (perp_history.json)
+        self._hist_at = -math.inf                      # последняя страница истории — когда (мс)
+        self._hist_fail: dict[tuple[str, int], int] = {}
         self._saved: tuple[str, float] = ("", -math.inf)   # что и когда записано в state.json (без сигнала жизни)
 
     # состояние
@@ -2155,6 +2158,46 @@ class Trader:
         with contextlib.suppress(OSError):
             write_private(path, json.dumps({"at": now, "traders": profiles}, ensure_ascii=False).encode())
 
+    def history_step(self) -> None:
+        """История фьючерсов сохранённых за весь период (hist_page; правило
+        владельца 06.12.2026: «рейтинг за весь период его торгов»): одна
+        страница userFillsByTime раз в PROFILE_GAP_SEC — тому, у кого история
+        не догнана или не обновлена за эти сутки (UTC); только сохранённые —
+        удалённых и забаненных не подтягиваем, их записи — вон. Не ответил —
+        повтор, до PROFILE_TRIES раз за сутки. Файл — perp_history.json (600)."""
+        now = self.clock()
+        if now - self._hist_at < PROFILE_GAP_SEC * 1000:
+            return
+        path = os.path.join(os.path.dirname(self.dir), HIST_FILE)
+        if self._hist is None:
+            try:
+                with open(path, encoding="utf-8") as f:
+                    got = json.load(f)
+            except (OSError, ValueError):
+                got = None
+            raw = got.get("traders") if isinstance(got, dict) else None
+            self._hist = {w: h for w, h in raw.items() if isinstance(w, str) and isinstance(h, dict)} if isinstance(raw, dict) else {}
+        hist = {w: h for w, h in self._hist.items() if w in self.leaders}
+        day = now // core.DAY_MS * core.DAY_MS
+        todo = [w for w in sorted(self.leaders)
+                if (hist.get(w, {}).get("done") is not True or num(hist.get(w, {}).get("at")) < day)
+                and self._hist_fail.get((w, day), 0) < PROFILE_TRIES]
+        self._hist = hist
+        if not todo:
+            return
+        w = todo[0]
+        self._hist_at = now
+        try:
+            got = self.hl({"type": "userFillsByTime", "user": w, "startTime": int(num(hist.get(w, {}).get("next")))})
+        except (OkxError, OSError, ValueError) as e:
+            self._hist_fail = {k: v for k, v in self._hist_fail.items() if k[1] == day}
+            self._hist_fail[(w, day)] = self._hist_fail.get((w, day), 0) + 1
+            self._log_once("history", f"[AUTO-LIVE] история трейдера {w[:10]}… не получена — {e}; повтор позже")
+            return
+        hist[w] = hist_page(hist.get(w), got, now)
+        with contextlib.suppress(OSError):
+            write_private(path, json.dumps({"at": now, "traders": hist}, ensure_ascii=False).encode())
+
     def _snapshot(self, w: str, now: int, pos: dict[str, tuple[Decimal, float, float, float, bool, float]]) -> None:
         """Снимок трейдера для вкладки (разворот трейдера): когда опрошен,
         капитал (все площадки опроса) и позиции — размер со знаком, его вход,
@@ -2773,6 +2816,7 @@ class Trader:
         self.refresh_leaders()
         if self.snap:
             self.profiles_step()
+            self.history_step()
         if not self.is_on():
             self.save()
             return
@@ -3178,8 +3222,16 @@ PROFILE_TRIES = 3          # не ответил — снова через PROFI
 PROFILE_ROWS = 30          # позиций, балансов спота, ордеров — не больше
 PERIOD = re.compile(r"[A-Za-z]{1,20}")
 # Вид профиля: другой — профиль снова сразу, а не через сутки (2 — сделки
-# только фьючерсные, плюсы и минусы, капитал на начало периода; 06.12.2026).
-PROFILE_V = 2
+# только фьючерсные, плюсы и минусы, капитал на начало периода; 3 — средний
+# капитал периода, для ROI за всё время; 06.12.2026).
+PROFILE_V = 3
+# История фьючерсов сохранённых за весь период (правило владельца 06.12.2026:
+# «рейтинг за весь период его торгов»): userFillsByTime по страницам вперёд
+# от самой ранней сделки, что отдаёт Hyperliquid (он хранит последние 10 000
+# сделок кошелька), — одна страница раз в PROFILE_GAP_SEC; догнали — раз в
+# сутки только новые; копится, не теряется. Итог — perp_history.json.
+HIST_FILE = "perp_history.json"
+HIST_PAGE = 2000   # сделок в ответе userFillsByTime — не больше
 
 
 def _rows(v: object) -> list[dict[str, Any]]:
@@ -3235,8 +3287,14 @@ def profile_portfolio(rows: object) -> dict[str, dict[str, float]]:
     def first(d: dict[str, Any], key: str) -> float:
         h = d.get(key)
         return num(h[0][1]) if isinstance(h, list) and h and isinstance(h[0], list) and len(h[0]) == 2 else 0.0
+
+    def avg(d: dict[str, Any]) -> float:
+        h = d.get("accountValueHistory")
+        xs = [num(x[1]) for x in (h if isinstance(h, list) else []) if isinstance(x, list) and len(x) == 2 and num(x[1]) > 0]
+        return sum(xs) / len(xs) if xs else 0.0
     return {r[0]: {"acct": round(last(r[1], "accountValueHistory"), 2), "pnl": round(last(r[1], "pnlHistory"), 2),
                    "start": round(first(r[1], "accountValueHistory"), 2),   # капитал на начало периода — для ROI
+                   "avg": round(avg(r[1]), 2),   # средний капитал периода (точки с деньгами) — для ROI за всё время
                    "vlm": round(num(r[1].get("vlm")), 2)} for r in ok[:12]}
 
 
@@ -3267,6 +3325,47 @@ def profile_fills(rows: object) -> dict[str, Any]:
             "minus": round(-sum(x for x in closes if x < 0), 2), "fees": round(sum(num(f.get("fee")) for f in fills), 2),
             "volume": round(sum(abs(num(f.get("px")) * num(f.get("sz"))) for f in fills), 2),
             "liq": sum("Liquidat" in _txt(f.get("dir"), 40) for f in fills), "coins": [list(t) for t in top]}
+
+
+def hist_page(h: object, fills: object, now: int) -> dict[str, Any]:
+    """История фьючерсов трейдера за весь период: к записи h ({next мс —
+    откуда следующая страница, edge — номера сделок (tid) на next, уже
+    учтённые, closes, wins, plus $, minus $, from мс — первая фьючерсная
+    сделка в истории, at мс — когда догнали, done}) — страница
+    userFillsByTime с startTime = next (по возрастанию времени, до
+    HIST_PAGE сделок). Учтённые на next — не повторно; спот — не в счёт.
+    Страница неполная — история догнала сегодняшний день (done, at = now);
+    полная — дальше со следующей."""
+    h = h if isinstance(h, dict) else {}
+    nxt = int(num(h.get("next")))
+    raw = h.get("edge")
+    edge = {str(t) for t in raw if isinstance(t, (str, int))} if isinstance(raw, list) else set()
+    closes, wins, plus, minus, first = (int(num(h.get("closes"))), int(num(h.get("wins"))), num(h.get("plus")),
+                                        num(h.get("minus")), int(num(h.get("from"))))
+    rows = _rows(fills)
+    perp = {id(f) for f in perp_fills(rows)}
+    new_next, new_edge = nxt, set(edge)
+    for f in rows:
+        t, tid = int(num(f.get("time"))), str(f.get("tid"))
+        if t <= 0 or t < nxt or (t == nxt and tid in edge):
+            continue   # без времени, раньше начала или уже учтена (прошлая страница)
+        if t > new_next:
+            new_next, new_edge = t, set()
+        if t == new_next:
+            new_edge.add(tid)
+        if id(f) not in perp:
+            continue
+        first = min(first, t) if first > 0 else t
+        c = num(f.get("closedPnl"))
+        if c != 0:
+            closes, wins = closes + 1, wins + (c > 0)
+            plus, minus = (plus + c, minus) if c > 0 else (plus, minus - c)
+    full = len(rows) >= HIST_PAGE
+    if full and new_next == nxt:   # вся страница — в одну миллисекунду: дальше — со следующей
+        new_next, new_edge = nxt + 1, set()
+    return {"next": new_next, "edge": sorted(new_edge)[:HIST_PAGE], "closes": closes, "wins": wins,
+            "plus": round(plus, 2), "minus": round(minus, 2), "from": first,
+            "at": int(num(h.get("at"))) if full else now, "done": not full}
 
 
 def profile_first(port: object, fills: object) -> int:
