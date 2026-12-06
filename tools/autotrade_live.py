@@ -107,7 +107,6 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
-import fcntl
 import functools
 import gc
 import hashlib
@@ -380,33 +379,13 @@ def hl_decide(led: object, weight: int, autotrade: bool, now_ms: int) -> tuple[d
 
 
 def hl_take(path: str, weight: int, autotrade: bool, now_ms: int) -> bool | None:
-    """Потратить weight через общий учёт: True — можно (записано), False —
-    нельзя, None — учёт недоступен (живём без него)."""
-    try:
-        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o660)
-    except OSError:
-        return None
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        raw = b""
-        while len(raw) <= 1 << 20:
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                break
-            raw += chunk
-        try:
-            led: object = json.loads(raw)
-        except ValueError:
-            led = {}
+    """Потратить weight через общий учёт (файл под flock — core.ledger_update,
+    как у учёта OKX): True — можно (записано), False — нельзя, None — учёт
+    недоступен (живём без него)."""
+    def fn(led: object) -> tuple[dict[str, Any], bool]:
         out, ok, _left = hl_decide(led, weight, autotrade, now_ms)
-        body = json.dumps(out, separators=(",", ":")).encode()
-        os.ftruncate(fd, 0)
-        os.pwrite(fd, body, 0)
-        return ok
-    except OSError:
-        return None
-    finally:
-        os.close(fd)
+        return out, ok
+    return core.ledger_update(path, fn)
 
 
 def hl_info(payload: dict[str, Any]) -> Any:
@@ -1207,11 +1186,8 @@ OLD_LOG_DAYS = 30                  # старая копия журнала (liv
 TMP_MAX_SEC = 3600                 # *.tmp старше часа — обрывок записи после сбоя (служба или API упали посреди)
 ORPHAN_SEC = 3600                  # каталог счёта, которого нет в списке, — стереть, если час не менялся
 RUN_MAX_SEC = 86_400               # недописанный пересчёт (run/) без процесса — убрать через сутки
-# Файлы прежних версий модуля — их больше никто не пишет и не читает
-# (decisions.jsonl рос без предела; catalog.json — до 01.12.2026).
-DEAD_FILES = ("decisions.jsonl", "catalog.json")
-# Кеш бэктеста сейчас — только каталог, ставки фандинга и обороты OKX; остальное
-# (свечи прежних версий бэктеста) — мёртвое.
+# Кеш бэктеста — только каталог, ставки фандинга и обороты OKX; остальное в нём
+# (чужое, обрывки) — удаляется.
 CACHE_KEEP = re.compile(r"replay_instruments\.json|replay_(funding|volume)_[A-Za-z0-9_-]+\.json")
 # Файлы с ключом OKX (открытым или зашифрованным): перед удалением — затереть.
 KEY_FILES = ("key.inbox", "key.inbox.tmp", "key.next", "key.next.tmp", "key.vault", "key.vault.tmp")
@@ -1241,8 +1217,8 @@ def shred(path: str) -> None:
 
 class Janitor:
     """Раз в 10 минут: истёкшие запреты бумаг — убрать; журнал — с ротацией
-    (старая копия — не старше OLD_LOG_DAYS); мёртвые файлы прежних версий,
-    обрывки записи (*.tmp старше часа) и недописанный пересчёт — убрать; кеш
+    (старая копия — не старше OLD_LOG_DAYS); обрывки записи (*.tmp старше
+    часа) и недописанный пересчёт — убрать; кеш
     бэктеста — только свои файлы, не старше 30 дней и не больше 500 МБ
     (не во время пересчёта); сборка мусора. Сделки (trades.jsonl) не
     трогаются — это история счёта. Если служба всё равно разрослась
@@ -1282,8 +1258,8 @@ class Janitor:
 
     def tidy(self, tr: Trader, now: float, log_max: int = LOG_MAX_BYTES) -> None:
         """Счёт (свой и каждого друга): истёкшие запреты бумаг и паузы — убрать,
-        журнал — с ротацией (log_max: у друга — меньше), мёртвые и старые файлы
-        каталога — убрать."""
+        журнал — с ротацией (log_max: у друга — меньше), обрывки записи и старые
+        копии журнала — убрать."""
         # Истёкшие запреты бумаг (15 минут — сбой, неделя — OKX не даёт) — убрать.
         blocked = tr.st.get("blocked")
         ms = int(now * 1000)
@@ -1306,9 +1282,9 @@ class Janitor:
 
     @staticmethod
     def prune(folder: str, now: float) -> int:
-        """Файлы каталога (без подкаталогов): прежних версий (DEAD_FILES),
-        обрывки записи *.tmp старше TMP_MAX_SEC (с ключом — затереть), старая
-        копия журнала (*.log.1) старше OLD_LOG_DAYS. Сколько удалено."""
+        """Файлы каталога (без подкаталогов): обрывки записи *.tmp старше
+        TMP_MAX_SEC (с ключом — затереть), старая копия журнала (*.log.1)
+        старше OLD_LOG_DAYS. Сколько удалено."""
         try:
             files = [e for e in os.scandir(folder) if e.is_file(follow_symlinks=False)]
         except OSError:
@@ -1319,8 +1295,7 @@ class Janitor:
                 age = now - e.stat(follow_symlinks=False).st_mtime
             except OSError:
                 continue
-            if e.name in DEAD_FILES or e.name in (f + ".tmp" for f in DEAD_FILES) \
-                    or (e.name.endswith(".tmp") and age > TMP_MAX_SEC) \
+            if (e.name.endswith(".tmp") and age > TMP_MAX_SEC) \
                     or (e.name.endswith(".log.1") and age > OLD_LOG_DAYS * 86400):
                 if e.name in KEY_FILES:
                     shred(e.path)
@@ -2225,7 +2200,7 @@ class Trader:
         """Отобранные трейдеры — прямо с Hyperliquid по кругу: один кошелёк
         раз в SCAN_SEC (пять в минуту — правило владельца 05.12.2026), по
         порядку (круг — N × SCAN_SEC секунд, без ускорения); по часам: в
-        полуминуту m — отобранный номер m mod N (перезапуск не сдвигает круг). Это единственный источник
+        отрезок m (SCAN_SEC секунд) — отобранный номер m mod N (перезапуск не сдвигает круг). Это единственный источник
         входов: база бота — только для отбора и бэктеста. Кошелёк — основная
         площадка и HIP-3 (SCAN_DEXES: акции, золото… — xyz:…). Позиция, которой
         с его прошлого опроса не было (или она развернулась), — сигнал: точка
@@ -2452,7 +2427,7 @@ class Trader:
         return True
 
     def _exit_fills(self, op: dict[str, Any]) -> tuple[Decimal, dict[str, Any]] | None:
-        """Ордера выхода по рынку: сколько исполнено и итог для записи
+        """Ордера выхода (лимит мейкера и рыночные): сколько исполнено и итог для записи
         (средняя цена; PnL — с комиссиями входа, подстроек и выхода, без
         фандинга). Какой-то ещё исполняется — None."""
         done, val, pnl, fee, last = Decimal(0), 0.0, 0.0, 0.0, 0.0
@@ -2869,8 +2844,16 @@ class Trader:
                     self.event(f"{inst}: своя позиция не принята — {e}; повтор")
                 return
 
+    def _maker_due(self) -> bool:
+        """Выход лимитом: его MAKER_WAIT_MS прошли — снять и добить рынком на
+        этом шаге, а не на следующей сверке (раз в SYNC_SEC)."""
+        now = self.clock()
+        return any(isinstance(o.get("exit"), dict) and isinstance(o["exit"].get("maker"), dict)
+                   and not o["exit"]["maker"].get("done") and now >= num(o["exit"]["maker"].get("until"))
+                   for o in self.st["opens"])
+
     def step(self) -> None:
-        if time.time() - self.last_sync >= SYNC_SEC:
+        if time.time() - self.last_sync >= SYNC_SEC or self._maker_due():
             self.sync()
         now = self.clock()
         self.watch = {k: s for k, s in self.watch.items() if now - s["ts"] <= COPY_WAIT_MS}

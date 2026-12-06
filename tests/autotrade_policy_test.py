@@ -30,7 +30,7 @@ FILES = {"live": "tools/autotrade_live.py", "core": "tools/autotrade_core.py", "
 STD = {"__future__", "collections.abc", "contextlib", "decimal", "json", "math", "os", "re", "time", "typing"}
 # Только стандартная библиотека и только то, что нужно каждому файлу.
 IMPORTS = {
-    "live": STD | {"argparse", "autotrade_core", "base64", "concurrent.futures", "datetime", "fcntl", "functools", "gc",
+    "live": STD | {"argparse", "autotrade_core", "base64", "concurrent.futures", "datetime", "functools", "gc",
                    "hashlib", "hmac", "http.client", "shutil", "sqlite3", "subprocess", "sys", "threading", "urllib.error",
                    "urllib.parse", "urllib.request"},
     "core": STD | {"fcntl", "resource", "sqlite3", "ssl", "urllib.error", "urllib.parse", "urllib.request"},

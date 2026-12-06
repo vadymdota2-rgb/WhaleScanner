@@ -161,13 +161,13 @@ class FilesTest(unittest.TestCase):
     def test_prune_and_cache_survive_os_errors(self) -> None:
         self.assertEqual(lv.Janitor.prune(os.path.join(self.dir, "нет"), time.time()), 0)
         os.makedirs(os.path.join(self.dir, "c"))
-        for name in ("decisions.jsonl", "replay_funding_A.json", "old_5m.json"):
+        for name in ("vanished.json", "replay_funding_A.json", "old_5m.json"):
             with open(os.path.join(self.dir, "c", name), "w") as f:
                 f.write("x" * 10)
         real_stat = os.DirEntry.stat
 
         def stat(e: os.DirEntry[str], **kw: Any) -> os.stat_result:
-            if e.name == "decisions.jsonl":
+            if e.name == "vanished.json":
                 raise OSError("исчез")
             return real_stat(e, **kw)
         with mock.patch.object(os.DirEntry, "stat", stat):
@@ -1454,6 +1454,23 @@ class MakerExitTest(base.Base):
         self.step(tr, 25_000)
         self.assertEqual(x["state"], "canceled", "20 с — снят, хоть ответа на него и не было")
         self.assertEqual([o["ordType"] for o in self.exits()], ["post_only", "market"])
+        self.assertIsNone(self.open())
+
+    def test_maker_timeout_handled_without_waiting_for_sync(self) -> None:
+        # Сверка счёта — раз в SYNC_SEC, а 20 с лимита — сразу на ближайшем шаге.
+        tr = self.go()
+        self.ex.rest = True
+        self.closes(tr, "500")
+        self.step(tr)
+        [x] = self.exits()
+        self.now += 10_000
+        tr.last_sync = time.time()   # сверка только что была
+        tr.step()
+        self.assertEqual(x["state"], "live", "меньше 20 с — ждём, сверки нет")
+        self.now += 11_000
+        tr.last_sync = time.time()
+        tr.step()
+        self.assertEqual(x["state"], "canceled", "20 с — снят сразу, не дожидаясь сверки")
         self.assertIsNone(self.open())
 
     def test_cancel_not_confirmed_waits(self) -> None:

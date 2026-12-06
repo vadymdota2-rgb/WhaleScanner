@@ -1447,8 +1447,7 @@ class JanitorTest(Base):
                          "старше 30 дней и не свои (свечи прежних версий бэктеста) — убраны")
 
     def test_old_data_of_the_module_pruned(self) -> None:
-        """Автоочистка: файлы прежних версий (decisions.jsonl, catalog.json),
-        обрывки записи *.tmp старше часа (свежий — нет: запись идёт),
+        """Автоочистка: обрывки записи *.tmp старше часа (свежий — нет: запись идёт),
         старая копия журнала старше 30 дней, обрывок пересчёта без процесса
         старше суток; сделки и состояние — не трогаются; журнал друга
         ротируется раньше (1 МБ)."""
@@ -1465,8 +1464,8 @@ class JanitorTest(Base):
         keep = [put(os.path.join(live, n), 90 * 86400) for n in ("trades.jsonl", "state.json")]
         keep += [put(os.path.join(live, "state.json.tmp"), 60), put(os.path.join(live, "live.log.1"), 29 * 86400),
                  put(os.path.join(self.dir, "switch.json"), 90 * 86400)]
-        gone = [put(os.path.join(live, n), 0) for n in ("decisions.jsonl", "catalog.json", "catalog.json.tmp")]
-        gone += [put(os.path.join(self.dir, "accounts.json.tmp"), 2 * 3600),
+        gone = [put(os.path.join(live, "catalog.json.tmp"), 2 * 3600),
+                put(os.path.join(self.dir, "accounts.json.tmp"), 2 * 3600),
                  put(os.path.join(self.dir, "last_run.log.1"), 31 * 86400)]
         run = os.path.join(self.dir, "run")
         put(os.path.join(run, "progress.json"), 0)
