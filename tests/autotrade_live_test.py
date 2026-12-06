@@ -2958,8 +2958,9 @@ class AccountsTest(Base):
         acc.wait()
         self.assertEqual(sorted(acc.traders), ids)
         self.assertTrue(all(t.okx.shared is shared for t in acc.traders.values()))
-        self.assertTrue(all(t.hot is shared.hot and t.hl_fresh == shared.hl_fresh for t in acc.traders.values()),
-                        "трейдеры с копиями и подтверждения — общие на все счета")
+        self.assertTrue(all(t.hot is shared.hot and t.hl_fresh == shared.hl_fresh and t.last_trade is shared.last
+                            for t in acc.traders.values()),
+                        "трейдеры с копиями, подтверждения и последние сделки — общие на все счета")
         hl_before = len(self.hl_calls)
         seen: set[str] = set()
 
@@ -3178,8 +3179,10 @@ class AccountsTest(Base):
             self.assertIsNone(lv.owner_trader(self.dir, lv.Signals(self.db), lv.Shared(hl=self.hl), acc))
             self.assertIn("уже подключён как счёт друга", self.state()["error"])
             self.ex.uid = "1"
-            tr = lv.owner_trader(self.dir, lv.Signals(self.db), lv.Shared(hl=self.hl), acc)
+            shared = lv.Shared(hl=self.hl)
+            tr = lv.owner_trader(self.dir, lv.Signals(self.db), shared, acc)
         self.assertIsNotNone(tr)
+        self.assertIs(tr.last_trade if tr is not None else None, shared.last, "последние сделки — общие со счетами друзей")
         self.assertEqual(acc.owner_uid, "1")
         lv.write_beat(self.dir, acc)
         path = os.path.join(self.dir, "service.json")

@@ -406,13 +406,17 @@ class OwnerAndMainTest(base.Base):
         jan.run.side_effect = [RuntimeError("очистка упала"), False, True]
         clock = iter(range(0, 10**9, 70))
         out = io.StringIO()
-        with mock.patch.object(lv, "owner_trader", side_effect=[None, None, tr]) as own, \
+        with mock.patch.object(lv.LastTrade, "load") as load_last, mock.patch.object(lv.LastTrade, "save") as save_last, \
+                mock.patch.object(lv, "owner_trader", side_effect=[None, None, tr]) as own, \
                 mock.patch.object(lv, "Accounts", return_value=friends), mock.patch.object(lv, "Janitor", return_value=jan), \
                 mock.patch.object(lv, "write_beat"), \
                 mock.patch.object(lv, "code_updated", return_value=False), \
                 mock.patch.object(lv.time, "time", lambda: float(next(clock))), mock.patch("sys.stdout", out):
             self.assertEqual(lv.main(["--db", self.db, "--dir", self.dir]), 0)
         self.assertEqual(own.call_count, 3, "своего нет — повтор, пока ключ не примут")
+        last = os.path.join(self.dir, lv.LAST_FILE)
+        load_last.assert_called_once_with(last)   # последние сделки трейдеров — с прошлого запуска
+        self.assertEqual({c.args for c in save_last.call_args_list}, {(last,)}, "и в файл — на каждом круге")
         text = out.getvalue()
         for s in ("очистка: очистка упала", "счета друзей: друзья упали"):
             self.assertIn(f"[AUTO-LIVE] {s}", text)
@@ -1576,6 +1580,50 @@ class SavedTradersTest(base.Base):
         row = [0.0] * 13
         with mock.patch.object(sig, "leader_results", return_value={"a": [1.0, *row[1:]], "b": row}):
             self.assertEqual(sig.leaders(0)[2], 1)
+
+    def test_last_trade_seen_by_poll(self) -> None:
+        """Последняя сделка трейдера (06.12.2026): его позиция изменилась с
+        прошлого опроса — время этого опроса; первый опрос (было неизвестно) и
+        опрос без изменений — нет."""
+        tr = self.go()
+        self.step(tr)
+        self.assertEqual(tr.last_trade.get("0xt"), 0, "первый опрос — только запомнить позиции")
+        self.his("0xt", "STX", 0, 1000.0, "B", 0.5)
+        self.step(tr)
+        seen = self.now
+        self.assertEqual(tr.last_trade.get("0xt"), seen, "новая позиция — сделка")
+        self.step(tr)
+        self.assertEqual(tr.last_trade.get("0xt"), seen, "без изменений — прежнее время")
+        self.his("0xt", "STX", 1000.0, 400.0, "A", 0.5)   # закрыл часть
+        self.step(tr)
+        self.assertEqual(tr.last_trade.get("0xt"), self.now, "частичное закрытие — тоже сделка")
+
+    def test_last_trade_file(self) -> None:
+        """last_trades.json: пишется только при изменениях, свежие — первыми до
+        LAST_KEEP; прежний файл — при старте; порча и чужие ключи — мимо;
+        не записалось — повтор на следующем круге."""
+        path = os.path.join(self.dir, lv.LAST_FILE)
+        w1, w2 = "0x" + "1" * 40, "0x" + "2" * 40
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({w1: 100, "../x": 5, w2: "мусор"}, f)
+        last = lv.LastTrade()
+        last.load(path)
+        self.assertEqual((last.get(w1), last.get(w2), last.get("../x")), (100, 0, 0), "только кошельки и числа")
+        mtime = os.stat(path).st_mtime_ns
+        last.save(path)
+        self.assertEqual(os.stat(path).st_mtime_ns, mtime, "без изменений — файл не переписан")
+        last.put(w1, 50)
+        self.assertEqual(last.get(w1), 100, "время не идёт назад")
+        last.put(w2, 200)
+        with mock.patch.object(lv, "write_private", side_effect=OSError(28, "нет места")):
+            last.save(path)
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(json.load(f)[w2], "мусор", "не записалось — файл прежний")
+        with mock.patch.object(lv, "LAST_KEEP", 1):
+            last.save(path)
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(json.load(f), {w2: 200}, "повтор — записалось; свежие первыми")
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
 
     def test_candidates_up_to_top_max_without_saved(self) -> None:
         """Кандидатов во вкладку — до TOP_MAX, не считая сохранённых: те — сверх

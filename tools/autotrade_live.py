@@ -439,6 +439,54 @@ class Hot:
             return frozenset().union(*(v[1] for v in self._by.values()))
 
 
+LAST_FILE = "last_trades.json"   # когда трейдер последний раз торговал (для вкладки: сохранённые)
+LAST_KEEP = 1000                 # кошельков в файле — свежие
+
+
+class LastTrade:
+    """Последняя сделка трейдера (правило владельца 06.12.2026: «возле
+    каждого сохранённого — его последняя сделка»): его позиция на
+    Hyperliquid изменилась с прошлого опроса — значит, он торговал; время —
+    этого опроса (точность — круг опроса). Общий на все счета службы
+    (Shared.last); потокобезопасно; итог — last_trades.json {кошелёк: мс} в
+    каталоге модуля (его читает вкладка вместе с профилем)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._at: dict[str, int] = {}
+        self._ver, self._saved = 0, 0
+
+    def put(self, wallet: str, ms: int) -> None:
+        with self._lock:
+            if ms > self._at.get(wallet, 0):
+                self._at[wallet] = ms
+                self._ver += 1
+
+    def get(self, wallet: str) -> int:
+        with self._lock:
+            return self._at.get(wallet, 0)
+
+    def load(self, path: str) -> None:
+        """Прежний файл (перезапуск службы не теряет времена); порча — пусто."""
+        for w, t in stamps(path).items():
+            if WALLET.fullmatch(w) and t > 0:
+                self.put(w, int(t))
+        with self._lock:
+            self._saved = self._ver
+
+    def save(self, path: str) -> None:
+        """В файл — только когда что-то изменилось; не больше LAST_KEEP свежих."""
+        with self._lock:
+            if self._ver == self._saved:
+                return
+            got = dict(sorted(self._at.items(), key=lambda kv: -kv[1])[:LAST_KEEP])
+            self._at, ver = got, self._ver
+        with contextlib.suppress(OSError):
+            write_private(path, json.dumps(got).encode())
+            with self._lock:
+                self._saved = ver
+
+
 class Shared:
     """Общие для всех счетов (свой и до ACCOUNTS_MAX друзей) ответы публичных
     API: Hyperliquid (позиции трейдеров — у всех счетов одни и те же) и
@@ -462,6 +510,7 @@ class Shared:
         self._keys: dict[str, threading.Lock] = {}
         self._next = 0.0
         self.hot = Hot()   # трейдеры с открытыми копиями — по всем счетам
+        self.last = LastTrade()   # последняя сделка каждого трейдера — по опросу всех счетов
 
     def _ttl(self, key: str) -> float:
         """Срок ответа: Hyperliquid — hl_ttl; OKX — по пути запроса (paths), прочее — не помним."""
@@ -1229,6 +1278,7 @@ class Trader:
         self.hl_fresh: Callable[[dict[str, Any]], Any] = hl
         # Трейдеры с открытыми копиями — по всем счетам (Shared.hot); свой счёт без общих — свой список.
         self.hot = Hot()
+        self.last_trade = LastTrade()   # последняя сделка трейдера (опрос); общий — Shared.last
         self.hot_at: dict[str, int] = {}     # трейдер с копиями → когда опрошен (мс)
         # Последний ответ опроса по трейдеру (мс, позиции обеих площадок): сопровождение
         # копий берёт его, а не спрашивает само.
@@ -2059,6 +2109,8 @@ class Trader:
             if wk[2] == w and (cur == 0 or (cur > 0) != (wk[1] > 0)
                                or core.copy_closed(his, max(his, int(num(sg["copy"].get("his0")))))):
                 self.scan_out.append(wk)
+        if prev is not None and {c: p[0] for c, p in pos.items() if p[0] != 0} != {c: v for c, v in prev.items() if v != 0}:
+            self.last_trade.put(w, now)   # позиция изменилась с прошлого опроса — он торговал
         self.scan_pos[w] = {c: p[0] for c, p in pos.items()}
         if self.snap:
             self._snapshot(w, now, pos)
@@ -2931,7 +2983,7 @@ class Accounts:
         # и свои смешались бы без подписи.
         tr = Trader(okx, self.sig, self.home(acc), self.clock, functools.partial(self._log_acc, acc), self.hl)
         if self.shared is not None:   # трейдеры с копиями и подтверждения — общие на все счета
-            tr.hot, tr.hl_fresh = self.shared.hot, self.shared.hl_fresh
+            tr.hot, tr.hl_fresh, tr.last_trade = self.shared.hot, self.shared.hl_fresh, self.shared.last
         tr.kept = self.kept
         try:
             base = okx.detect(str(tr.st.get("base") or ""))
@@ -3298,7 +3350,7 @@ def owner_trader(data_dir: str, sig: Signals, shared: Shared, friends: Accounts 
     okx = Okx(key, secret, pw, os.environ.get("OKX_SIMULATED") == "1", shared=shared)
     del key, secret, pw
     tr = Trader(okx, sig, data_dir, hl=shared.hl)
-    tr.hot, tr.hl_fresh = shared.hot, shared.hl_fresh   # трейдеры с копиями — общие со счетами друзей
+    tr.hot, tr.hl_fresh, tr.last_trade = shared.hot, shared.hl_fresh, shared.last   # общие со счетами друзей
     tr.snap = True   # снимки опроса трейдеров — во вкладку (свой счёт)
     try:
         base = okx.detect(os.environ.get("OKX_API_BASE", "") or str(tr.st.get("base") or ""))
@@ -3363,6 +3415,7 @@ def main(argv: list[str] | None = None) -> int:
     # И публичных запросов OKX с адреса сервера: торговля — в первую очередь.
     okx_budget = core.okx_budget_path = os.path.join(a.dir, core.OKX_BUDGET_FILE)
     shared = Shared()   # Hyperliquid и публичный OKX — один запрос на все счета
+    shared.last.load(os.path.join(a.dir, LAST_FILE))
     sig = Signals(a.db)   # один на все счета: отбор на сутки — общий
     kept = Kept(a.dir)    # сохранённые трейдеры — одни на все счета
     friends = Accounts(a.dir, sig, vault_key(os.environ), os.environ.get("OKX_SIMULATED") == "1",
@@ -3435,6 +3488,7 @@ def main(argv: list[str] | None = None) -> int:
             except Exception as e:  # noqa: BLE001 — счета друзей не должны ронять свой счёт
                 note(f"счета друзей: {e}")
             write_beat(a.dir, friends)
+            shared.last.save(os.path.join(a.dir, LAST_FILE))   # последние сделки трейдеров — во вкладку
             if code_updated(me, stamp, tr):
                 return 0
             time.sleep(POLL_SEC)
