@@ -1799,6 +1799,11 @@ class SavedTradersTest(base.Base):
         self.assertEqual(sorted(r["wallet"] for r in self.state()["leaders"]["top"]), ["0xt", "0xu"])
         path = os.path.join(self.dir, "kept_banned.json")
         with open(path, "w", encoding="utf-8") as f:
+            json.dump({"0xu": self.now}, f)   # только кандидат: сохранённые не меняются
+        self.step(tr)
+        self.assertEqual([r["wallet"] for r in self.state()["leaders"]["top"]], ["0xt"], "бан — сразу, в те же сутки")
+        self.assertNotIn("0xu", tr.picked)
+        with open(path, "w", encoding="utf-8") as f:
             json.dump({"0xu": self.now, "0xt": self.now}, f)
         self.step(tr)
         ld = self.state()["leaders"]
