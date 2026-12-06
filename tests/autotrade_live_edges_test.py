@@ -976,6 +976,9 @@ class DroppedTraderTest(base.Base):
         opens = {o["inst"]: o for o in self.state()["opens"]}
         self.assertEqual(opens["BTC-USDT-SWAP"]["size"], 50.0, "частичное закрытие — тоже")
         self.assertNotIn("STX-USDT-SWAP", opens, "не сохранён — новых его позиций не берём, хоть копия и открыта")
+        self.assertIn("0xt", tr.copy_wallets())
+        sig = {"coin": "STX", "side": 1, "ts": tr.clock(), "wallet": "0xt", "ref_px": 0.5}
+        self.assertEqual(tr.candidates([sig]), [], "сигнал не сохранённого с открытой копией — не кандидат")
         self.his("0xt", "BTC", 0.5, 0.5, "A", 100_000.0)   # вышел из BTC
         self.step(tr)
         self.assertEqual(self.state()["opens"], [], "вышел — и мы вышли")
