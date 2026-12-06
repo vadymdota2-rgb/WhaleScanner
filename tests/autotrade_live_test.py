@@ -2191,7 +2191,6 @@ class CopyTest(Base):
         self.step(tr)
         self.assertEqual((self.market_orders()[-1]["sz"], self.trades()[0]["why"]), ("50", "трейдер вышел"))
         self.assertTrue(lv.core.copy_closed(10**8, 10**9) and not lv.core.copy_closed(10**8 + 1, 10**9))
-        self.assertTrue(lv.core.copy_closed(-10**8, -10**9), "шорт — по модулю")
 
     def test_illiquid_crypto_not_entered(self) -> None:
         """Правило владельца 04.12.2026 (порог — 06.12.2026: 3 млн $, было 10):
@@ -2604,6 +2603,13 @@ class CopyTest(Base):
         self.assertEqual((self.market_orders(), self.state().get("last_skip")), ([], None))
 
 
+def wait(acc: lv.Accounts) -> None:
+    """Дождаться всей работы счетов в пуле (служба при выходе — close)."""
+    for f in list(acc.busy.values()):
+        f.result()
+    acc.busy.clear()
+
+
 class AccountsTest(Base):
     """Счета друзей (правило владельца 01.12.2026): ключ — во входящем от API,
     служба сразу шифрует его в хранилище и стирает входящий; на каждый счёт —
@@ -2955,7 +2961,7 @@ class AccountsTest(Base):
                           transport=self.ex, shared=shared, workers=4)
         self.addCleanup(acc.close)
         acc.refresh(0.0)
-        acc.wait()
+        wait(acc)
         self.assertEqual(sorted(acc.traders), ids)
         self.assertTrue(all(t.okx.shared is shared for t in acc.traders.values()))
         self.assertTrue(all(t.hot is shared.hot and t.hl_fresh == shared.hl_fresh and t.last_trade is shared.last
@@ -2975,7 +2981,7 @@ class AccountsTest(Base):
             tr.step = (lambda tr=tr, me=me: step(tr, me))  # type: ignore[method-assign]
         calls = len(self.ex.calls)
         acc.step(0.0)
-        acc.wait()
+        wait(acc)
         self.assertEqual(len(self.hl_calls) - hl_before, 1, "позиция трейдера — один запрос на все счета")
         got = [c[1] for c in self.ex.calls[calls:]]
         self.assertEqual((got.count("/api/v5/market/ticker"), got.count("/api/v5/account/balance")), (1, 6),
@@ -2983,7 +2989,7 @@ class AccountsTest(Base):
         self.assertTrue(seen and all(n.startswith("friend") for n in seen), seen)
         self.assertEqual(set(acc.paused), {ids[0]})
         acc.step(1.0)
-        acc.wait()
+        wait(acc)
         self.assertEqual(len([c for c in self.ex.calls if c[1] == "/api/v5/account/balance"]) - got.count(
             "/api/v5/account/balance") - len([c for c in self.ex.calls[:calls] if c[1] == "/api/v5/account/balance"]), 5,
             "упавший — на паузе, остальные пять — шаг")
@@ -3003,7 +3009,7 @@ class AccountsTest(Base):
         acc.step(101.0)   # не ждёт медленного: вернулся, пока его шаг идёт
         self.assertFalse(acc.busy[ids[1]].done(), "медленный ещё идёт — цикл его не ждал")
         gate.set()
-        acc.wait()
+        wait(acc)
         self.assertEqual(steps[ids[1]], 1, "пока шаг счёта идёт — второй ему не ставим")
         self.assertEqual(steps[ids[2]], 2, "остальные — каждый круг")
 

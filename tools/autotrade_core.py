@@ -291,9 +291,10 @@ COPY_CLOSE_PCT = 90   # трейдер закрыл 90 % позиции (от с
 
 
 def copy_closed(his: int, peak: int) -> bool:
-    """Трейдер закрыл COPY_CLOSE_PCT % позиции и больше: его позиция сейчас
-    (по модулю) — не больше остатка от самой большой (целыми, без погрешности)."""
-    return abs(his) * 100 <= abs(peak) * (100 - COPY_CLOSE_PCT)
+    """Трейдер закрыл COPY_CLOSE_PCT % позиции и больше: его позиция сейчас —
+    не больше остатка от самой большой (обе — по модулю, нано-единиц; целыми,
+    без погрешности)."""
+    return his * 100 <= peak * (100 - COPY_CLOSE_PCT)
 
 
 # Плечо копии — как у трейдера, но не выше этого (правило владельца 29.11.2026:
@@ -372,20 +373,12 @@ def copy_size(avail: float, notional: float, lev: float, acct: float, margin: fl
 #     {"auto_at": мс — признак жизни службы (0 — не было),
 #      "ep": {"<путь>": {"<секунда UTC>": [запросов всех, из них торговли]}}}
 #
-# Правило (okx_decide; то же — Wallet-Tracker wt_hl_budget.okx_decide, общие
-# случаи — tests/okx_budget_cases.json): торговля не ждёт никого (её
-# запросов мало; только запись); остальные — до предела пути за
-# OKX_WINDOW_S секунды, а на путях торговли (OKX_TRADE_PATHS), пока служба
-# жива, — до половины предела: вторая половина — торговле.
+# Правило — общее со стороной API (Wallet-Tracker wt_hl_budget.okx_decide;
+# общие случаи — tests/okx_budget_cases.json): торговля не ждёт никого (её
+# запросов мало; только запись и признак жизни); остальные — до предела
+# пути, а на путях торговли, пока служба жива, — до половины. Здесь —
+# только сторона службы: запись своего запроса.
 OKX_WINDOW_S = 2
-OKX_LIMITS = {"/api/v5/market/ticker": 20, "/api/v5/market/tickers": 20, "/api/v5/market/books": 40,
-              "/api/v5/market/candles": 40, "/api/v5/market/history-candles": 20, "/api/v5/market/index-tickers": 20,
-              "/api/v5/public/instruments": 20, "/api/v5/public/funding-rate": 20,
-              "/api/v5/public/funding-rate-history": 10, "/api/v5/public/open-interest": 20,
-              "/api/v5/public/underlying": 20}
-OKX_LIMIT_DEFAULT = 5          # путь не в списке (статистика rubik, объявления) — с запасом
-OKX_TRADE_PATHS = frozenset({"/api/v5/market/ticker", "/api/v5/public/instruments"})
-OKX_ALIVE_MS = 120_000
 OKX_BUDGET_FILE = "okx_budget.json"
 OKX_PATH = re.compile(r"/api/v5/[a-z0-9/-]{1,64}")
 okx_budget_path: str | None = None   # файл учёта (служба — в каталоге модуля); None — без учёта
@@ -395,11 +388,11 @@ def _cnt(v: object) -> int | None:
     return v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 100_000 else None
 
 
-def okx_decide(led: object, ep: str, trade: bool, now_ms: int) -> tuple[dict[str, Any], bool, int]:
-    """Правило учёта OKX: прочистить запись (старше окна и порча — вон),
-    решить, можно ли запрос по пути ep, и если можно — записать. trade —
-    запрос службы торговли (всегда можно; заодно её признак жизни). →
-    (запись, можно, сколько ещё можно по этому пути)."""
+def okx_decide(led: object, ep: str, now_ms: int) -> tuple[dict[str, Any], bool]:
+    """Правило учёта OKX — сторона службы: прочистить запись (старше окна и
+    порча — вон), записать её запрос по пути ep (торговля не ждёт: можно
+    всегда; пустой или чужой путь — без записи) и признак жизни. →
+    (запись, записан ли запрос)."""
     led = led if isinstance(led, dict) else {}
     now_s = now_ms // 1000
     keep: dict[str, dict[str, list[int]]] = {}
@@ -414,19 +407,12 @@ def okx_decide(led: object, ep: str, trade: bool, now_ms: int) -> tuple[dict[str
             t, a = _cnt(v[0]), _cnt(v[1])
             if t is not None and a is not None and a <= t:
                 keep.setdefault(path, {})[k] = [t, a]
-    at = led.get("auto_at")
-    at = at if isinstance(at, int) and not isinstance(at, bool) else 0
-    alive = at <= now_ms and now_ms - at < OKX_ALIVE_MS
-    limit = OKX_LIMITS.get(ep, OKX_LIMIT_DEFAULT)
-    room = limit - (limit // 2 if alive and ep in OKX_TRADE_PATHS and not trade else 0)
-    used = sum(v[0] for v in keep.get(ep, {}).values())
-    ok = bool(OKX_PATH.fullmatch(ep)) and (trade or used + 1 <= room)
+    ok = bool(OKX_PATH.fullmatch(ep))
     if ok:
         cell = keep.setdefault(ep, {}).setdefault(str(now_s), [0, 0])
         cell[0] += 1
-        cell[1] += 1 if trade else 0
-        used += 1
-    return {"auto_at": now_ms if trade else at, "ep": keep}, ok, room - used
+        cell[1] += 1
+    return {"auto_at": now_ms, "ep": keep}, ok
 
 
 def ledger_update(path: str, fn: Callable[[object], tuple[dict[str, Any], bool]]) -> bool | None:
@@ -458,15 +444,11 @@ def ledger_update(path: str, fn: Callable[[object], tuple[dict[str, Any], bool]]
         os.close(fd)
 
 
-def okx_take(path: str, ep: str, trade: bool, now_ms: int | None = None) -> bool | None:
-    """Запрос OKX по пути ep через общий учёт: True — можно (записан), False —
-    нельзя, None — учёт недоступен."""
+def okx_take(path: str, ep: str, now_ms: int | None = None) -> bool | None:
+    """Запрос службы к OKX по пути ep — в общий учёт: True — записан, False —
+    путь пустой или чужой (только признак жизни), None — учёт недоступен."""
     now = now_ms if now_ms is not None else int(time.time() * 1000)
-
-    def fn(led: object) -> tuple[dict[str, Any], bool]:
-        out, ok, _left = okx_decide(led, ep, trade, now)
-        return out, ok
-    return ledger_update(path, fn)
+    return ledger_update(path, lambda led: okx_decide(led, ep, now))
 
 
 # ── транспорт: напрямую, без перенаправлений, TLS не старше 1.2 ──────────────

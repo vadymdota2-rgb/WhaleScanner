@@ -81,6 +81,13 @@ class NetTest(unittest.TestCase):
 class ParseTest(unittest.TestCase):
     """Числа из ответов: мусор — 0, а не исключение посреди шага."""
 
+    def test_scanned_main_and_xyz_perps_only(self) -> None:
+        """Сигналы — только с бессрочных основной площадки и xyz: другой HIP-3
+        или спот в ответе (порча, новая площадка) — не копируем."""
+        for coin, want in (("BTC", True), ("kPEPE", True), ("xyz:TSLA", True), ("abc:TSLA", False),
+                           ("@107", False), ("PURR/USDC", False), ("", False)):
+            self.assertEqual(lv.scanned(coin), want, coin)
+
     def test_size_and_round_step_garbage(self) -> None:
         for bad in ("abc", "1e999999999999", "--1"):
             self.assertEqual(lv.size_of(bad), Decimal(0), bad)
@@ -483,9 +490,11 @@ class HlBudgetTest(unittest.TestCase):
         with open(os.path.join(ROOT, "tests", "hl_budget_cases.json"), encoding="utf-8") as f:
             cases = json.load(f)["cases"]
         self.assertGreaterEqual(len(cases), 15)
-        for c in cases:
-            out, ok, left = lv.hl_decide(c["led"], c["weight"], c["autotrade"], c["now_ms"])
-            self.assertEqual((ok, left, out), (c["ok"], c["left"], c["after"]), c["name"])
+        mine = [c for c in cases if c["autotrade"]]   # сторона службы; остальных — бот и API (у них свои тесты)
+        self.assertGreaterEqual(len(mine), 5)
+        for c in mine:
+            out, ok = lv.hl_decide(c["led"], c["weight"], c["now_ms"])
+            self.assertEqual((ok, out), (c["ok"], c["after"]), c["name"])
 
     def test_weights(self) -> None:
         self.assertEqual(lv.hl_weight({"type": "clearinghouseState", "user": "0x1"}), 2)
@@ -494,23 +503,26 @@ class HlBudgetTest(unittest.TestCase):
 
     def test_ledger_file(self) -> None:
         now = 1_800_000_000_000
-        self.assertTrue(lv.hl_take(self.path, 2, True, now))
-        self.assertTrue(lv.hl_take(self.path, 1000, False, now + 10))
-        self.assertFalse(lv.hl_take(self.path, 31, False, now + 20), "остальным — не больше бюджета минус резерв")
-        self.assertTrue(lv.hl_take(self.path, 20, True, now + 30), "службе — можно")
+        self.assertTrue(lv.hl_take(self.path, 0, now))   # учёт создаёт сама служба
+        self.assertEqual(os.stat(self.path).st_mode & 0o007, 0, "чужим — ни читать, ни писать")
+        with open(self.path, "w", encoding="utf-8") as f:   # чужие записи (бот, API)
+            json.dump({"auto_at": 1, "sec": {str(now // 1000): [1000, 0], str(now // 1000 - 61): [50, 0]}}, f)
+        self.assertTrue(lv.hl_take(self.path, 2, now), "чужие 1000 + 2 — в бюджете; старше минуты — вон")
+        self.assertTrue(lv.hl_take(self.path, 148, now + 10), "ровно весь бюджет — можно")
+        self.assertFalse(lv.hl_take(self.path, 1, now + 20), "сверх бюджета сервера — нельзя и службе")
+        self.assertTrue(lv.hl_take(self.path, 0, now + 30), "вес 0 — только признак жизни")
         with open(self.path, encoding="utf-8") as f:
             led = json.load(f)
-        self.assertEqual(led, {"auto_at": now + 30, "sec": {str(now // 1000): [1022, 22]}})
-        self.assertEqual(os.stat(self.path).st_mode & 0o007, 0, "чужим — ни читать, ни писать")
+        self.assertEqual(led, {"auto_at": now + 30, "sec": {str(now // 1000): [1150, 150]}})
         with open(self.path, "w", encoding="utf-8") as f:
             f.write("{не json")
-        self.assertTrue(lv.hl_take(self.path, 20, False, now), "порча — учёт с нуля")
-        self.assertIsNone(lv.hl_take(os.path.join(self.tmp.name, "нет", "x.json"), 2, True, now), "нет каталога — без учёта")
+        self.assertTrue(lv.hl_take(self.path, 20, now), "порча — учёт с нуля")
+        self.assertIsNone(lv.hl_take(os.path.join(self.tmp.name, "нет", "x.json"), 2, now), "нет каталога — без учёта")
         with mock.patch.object(lv.os, "pwrite", side_effect=OSError(28, "нет места")):
-            self.assertIsNone(lv.hl_take(self.path, 2, True, now), "не записать — без учёта")
+            self.assertIsNone(lv.hl_take(self.path, 2, now), "не записать — без учёта")
         with open(self.path, "w", encoding="utf-8") as f:
             f.write("x" * ((1 << 20) + 70000))
-        self.assertTrue(lv.hl_take(self.path, 2, True, now), "огромный файл — читаем не больше 1 МБ: порча, с нуля")
+        self.assertTrue(lv.hl_take(self.path, 2, now), "огромный файл — читаем не больше 1 МБ: порча, с нуля")
 
     def test_hl_info_respects_budget(self) -> None:
         """Бюджет сервера выбран целиком — запроса к Hyperliquid нет (как сбой);
@@ -1623,6 +1635,9 @@ class SavedTradersTest(base.Base):
             last.save(path)
         with open(path, encoding="utf-8") as f:
             self.assertEqual(json.load(f), {w2: 200}, "повтор — записалось; свежие первыми")
+        with mock.patch.object(lv, "write_private") as write:
+            last.save(path)
+        write.assert_not_called()   # записалось — без новых сделок не переписываем
         self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
 
     def test_candidates_up_to_top_max_without_saved(self) -> None:
@@ -1750,30 +1765,43 @@ class OkxBudgetTest(unittest.TestCase):
         with open(os.path.join(ROOT, "tests", "okx_budget_cases.json"), encoding="utf-8") as f:
             cases = json.load(f)["cases"]
         self.assertGreaterEqual(len(cases), 20)
-        for c in cases:
-            out, ok, left = core.okx_decide(c["led"], c["ep"], c["trade"], c["now_ms"])
-            self.assertEqual((ok, left, out), (c["ok"], c["left"], c["after"]), c["name"])
+        mine = [c for c in cases if c["trade"]]   # сторона службы; остальных — API (у него свои тесты)
+        self.assertGreaterEqual(len(mine), 4)
+        for c in mine:
+            out, ok = core.okx_decide(c["led"], c["ep"], c["now_ms"])
+            self.assertEqual((ok, out), (c["ok"], c["after"]), c["name"])
 
     def test_ledger_file(self) -> None:
         now, ep = 1_800_000_000_000, "/api/v5/market/ticker"
-        self.assertTrue(core.okx_take(self.path, ep, True, now))
-        for i in range(9):
-            self.assertTrue(core.okx_take(self.path, ep, False, now + i), f"остальным — до половины: {i}")
-        self.assertFalse(core.okx_take(self.path, ep, False, now + 10), "половина предела — торговле")
-        self.assertTrue(core.okx_take(self.path, ep, True, now + 20), "а торговле можно")
-        self.assertEqual(self.read(), {"auto_at": now + 20, "ep": {ep: {str(now // 1000): [11, 2]}}})
+        self.assertFalse(core.okx_take(self.path, "", now))   # учёт создаёт сама служба
         self.assertEqual(os.stat(self.path).st_mode & 0o007, 0, "чужим — ни читать, ни писать")
-        self.assertTrue(core.okx_take(self.path, ep, False, now + 2000), "через 2 с окно чистое")
-        self.assertIsInstance(core.okx_take(self.path, ep, False), bool, "без момента — сейчас")
+        with open(self.path, "w", encoding="utf-8") as f:   # чужие записи (API)
+            json.dump({"auto_at": 1, "ep": {ep: {str(now // 1000): [30, 0], str(now // 1000 - 3): [5, 0]}}}, f)
+        self.assertTrue(core.okx_take(self.path, ep, now), "торговля не ждёт: сверх предела — всё равно запись")
+        self.assertFalse(core.okx_take(self.path, "", now + 20), "пустой путь — только признак жизни")
+        self.assertEqual(self.read(), {"auto_at": now + 20, "ep": {ep: {str(now // 1000): [31, 1]}}}, "старше окна — вон")
+        self.assertIsInstance(core.okx_take(self.path, ep), bool, "без момента — сейчас")
         with open(self.path, "w", encoding="utf-8") as f:
             f.write("{не json")
-        self.assertTrue(core.okx_take(self.path, ep, False, now), "порча — учёт с нуля")
-        self.assertIsNone(core.okx_take(os.path.join(self.tmp.name, "нет", "x.json"), ep, True, now), "нет каталога — без учёта")
+        self.assertTrue(core.okx_take(self.path, ep, now), "порча — учёт с нуля")
+        self.assertIsNone(core.okx_take(os.path.join(self.tmp.name, "нет", "x.json"), ep, now), "нет каталога — без учёта")
         with mock.patch.object(core.os, "pwrite", side_effect=OSError(28, "нет места")):
-            self.assertIsNone(core.okx_take(self.path, ep, True, now), "не записать — без учёта")
+            self.assertIsNone(core.okx_take(self.path, ep, now), "не записать — без учёта")
         with open(self.path, "w", encoding="utf-8") as f:
             f.write("x" * ((1 << 20) + 70000))
-        self.assertTrue(core.okx_take(self.path, ep, False, now), "огромный файл — читаем не больше 1 МБ: порча, с нуля")
+        self.assertTrue(core.okx_take(self.path, ep, now), "огромный файл — читаем не больше 1 МБ: порча, с нуля")
+
+    def test_spoiled_record_is_cleaned(self) -> None:
+        """Чужие записи с порчей (путь не OKX, ячейки не те, остальных больше
+        «из них торговли») — вон; годные — как есть."""
+        now, ep = 1_800_000_000_000, "/api/v5/market/ticker"
+        sec = str(now // 1000)
+        led = {"ep": {"../x": {sec: [1, 0]}, "/api/v5/public/instruments": "мусор",
+                      ep: {sec: [3, 1], "x": [1, 0], str(now // 1000 + 5): [1, 0], "1": [1, 0]},
+                      "/api/v5/market/books": {sec: [2, 5], str(now // 1000 - 1): [True, 0], "9" * 13: [1, 0]}}}
+        out, ok = core.okx_decide(led, ep, now)
+        self.assertTrue(ok)
+        self.assertEqual(out, {"auto_at": now, "ep": {ep: {sec: [4, 2]}}})
 
     def test_service_records_public_requests_only(self) -> None:
         """Служба пишет свои публичные запросы (без ожидания: торговле — в

@@ -318,14 +318,12 @@ def http_transport(method: str, url: str, headers: dict[str, str], body: bytes |
 # Hyperliquid — 1200 единиц веса в минуту на адрес; его делят бот
 # WhaleScanner, API Wallet-Tracker и эта служба. Каждый запрос каждого из
 # них — в общий файл учёта (каталог модуля, hl_budget.json, под flock) за
-# последние 60 секунд. Правило — одно на три процесса (WhaleScanner
-# hl_budget.h, Wallet-Tracker wt_hl_budget.py; общие случаи в тестах):
-# служба тратит до всего бюджета сервера; остальные вместе — до него минус
-# резерв службы (её расход за минуту × 2, от 120 до 600), пока служба жива
-# (признак жизни — моложе 2 минут); не взятое ею — остальным сразу.
+# последние 60 секунд. Правило — одно на три процесса (общие случаи —
+# tests/hl_budget_cases.json): служба тратит до всего бюджета сервера и
+# пишет признак жизни; остальные вместе — до него минус резерв службы, пока
+# она жива (их сторона правила — у них: WhaleScanner hl_budget.h,
+# Wallet-Tracker wt_hl_budget.py). Здесь — только сторона службы.
 HL_SERVER_PER_MINUTE = 1150   # все процессы сервера (лимит адреса 1200, запас 50)
-HL_RESERVE_MIN, HL_RESERVE_MAX = 120, 600
-HL_ALIVE_MS = 120_000
 HL_CELL_MAX = 100_000         # вес в ячейке больше — порча записи
 # Лёгкие запросы (вес 2 по документации Hyperliquid); остальные — 20.
 HL_LIGHT = frozenset({"clearinghouseState", "allMids", "l2Book", "orderStatus", "spotClearinghouseState", "exchangeStatus"})
@@ -348,21 +346,15 @@ def _hl_int(v: object) -> int | None:
     return v if isinstance(v, int) and not isinstance(v, bool) else None
 
 
-def hl_other_room(total: int, auto_used: int, alive: bool) -> int:
-    """Сколько ещё можно остальным (не службе) по прочищенной записи."""
-    reserve = min(HL_RESERVE_MAX, max(HL_RESERVE_MIN, 2 * auto_used)) if alive else 0
-    # И не больше остатка всего бюджета: служба могла взять больше своего резерва.
-    return min(HL_SERVER_PER_MINUTE - reserve - (total - auto_used), HL_SERVER_PER_MINUTE - total)
-
-
-def hl_decide(led: object, weight: int, autotrade: bool, now_ms: int) -> tuple[dict[str, Any], bool, int]:
-    """Правило учёта: прочистить запись (старше 60 с и порча — вон), решить,
-    можно ли потратить weight, и если можно — записать. autotrade — запрос
-    службы (заодно её признак жизни). → (запись, можно, сколько ещё можно)."""
+def hl_decide(led: object, weight: int, now_ms: int) -> tuple[dict[str, Any], bool]:
+    """Правило учёта — сторона службы: прочистить запись (старше 60 с и
+    порча — вон), решить, можно ли потратить weight (службе — до всего
+    бюджета сервера), записать как её запрос и обновить её признак жизни
+    (вес 0 — только признак). → (запись, можно)."""
     led = led if isinstance(led, dict) else {}
     now_s = now_ms // 1000
     keep: dict[str, list[int]] = {}
-    total = auto_used = 0
+    total = 0
     sec = led.get("sec")
     for k, v in sec.items() if isinstance(sec, dict) else ():
         if not (isinstance(k, str) and 0 < len(k) <= 12 and k.isascii() and k.isdigit()):
@@ -372,30 +364,21 @@ def hl_decide(led: object, weight: int, autotrade: bool, now_ms: int) -> tuple[d
         t, a = _hl_int(v[0]), _hl_int(v[1])
         if t is None or a is None or not 0 <= a <= t <= HL_CELL_MAX:
             continue
-        total, auto_used = total + t, auto_used + a
+        total += t
         keep[k] = [t, a]
-    at = _hl_int(led.get("auto_at")) or 0
-    alive = at <= now_ms and now_ms - at < HL_ALIVE_MS
-    ok = weight >= 0 and (total + weight <= HL_SERVER_PER_MINUTE if autotrade
-                          else weight <= hl_other_room(total, auto_used, alive))
+    ok = weight >= 0 and total + weight <= HL_SERVER_PER_MINUTE
     if ok and weight > 0:
         cell = keep.setdefault(str(now_s), [0, 0])
         cell[0] += weight
-        cell[1] += weight if autotrade else 0
-        total, auto_used = total + weight, auto_used + (weight if autotrade else 0)
-    out: dict[str, Any] = {"auto_at": now_ms if autotrade else at, "sec": keep}
-    left = HL_SERVER_PER_MINUTE - total if autotrade else hl_other_room(total, auto_used, alive)
-    return out, ok, left
+        cell[1] += weight
+    return {"auto_at": now_ms, "sec": keep}, ok
 
 
-def hl_take(path: str, weight: int, autotrade: bool, now_ms: int) -> bool | None:
+def hl_take(path: str, weight: int, now_ms: int) -> bool | None:
     """Потратить weight через общий учёт (файл под flock — core.ledger_update,
     как у учёта OKX): True — можно (записано), False — нельзя, None — учёт
     недоступен (живём без него)."""
-    def fn(led: object) -> tuple[dict[str, Any], bool]:
-        out, ok, _left = hl_decide(led, weight, autotrade, now_ms)
-        return out, ok
-    return core.ledger_update(path, fn)
+    return core.ledger_update(path, lambda led: hl_decide(led, weight, now_ms))
 
 
 def hl_info(payload: dict[str, Any]) -> Any:
@@ -404,7 +387,7 @@ def hl_info(payload: dict[str, Any]) -> Any:
     общий учёт бюджета сервера (служба — в первую очередь); выбран весь
     бюджет сервера — запроса нет (как сбой ответа: позиции — как были)."""
     if hl_budget_path is not None:
-        got = hl_take(hl_budget_path, hl_weight(payload), True, now_ms())
+        got = hl_take(hl_budget_path, hl_weight(payload), now_ms())
         if got is False:
             raise OkxError("hl_budget", "бюджет Hyperliquid сервера выбран — запрос позже")
         if got is None and hl_budget_path not in _hl_warned:
@@ -689,7 +672,7 @@ class Okx:
             # Публичный запрос — с адреса сервера (его делит с API
             # Wallet-Tracker): в общий учёт OKX. Торговля не ждёт — только запись,
             # по ней остальные оставляют ей место.
-            core.okx_take(core.okx_budget_path, path.split("?", 1)[0], True)
+            core.okx_take(core.okx_budget_path, path.split("?", 1)[0])
         got = self._t(method, self.base + path, headers, raw.encode() if body is not None else None)
         if not isinstance(got, dict):
             raise OkxError("?", "ответ не JSON-объект")
@@ -2050,8 +2033,8 @@ class Trader:
         mine = self.copy_wallets()
         self.hot.put(self.dir, mine, now)
         hot = (self.hot.all(now) & set(self.leaders)) | mine
-        for k in [k for k in self.scan_pos if k not in self.leaders and k not in mine]:
-            del self.scan_pos[k]   # не отобран больше и копий нет — его позиции не нужны
+        for k in [k for k in self.scan_pos if k not in self.leaders]:
+            del self.scan_pos[k]   # не сохранён — его позиции не нужны (новых входов по нему нет; копию ведёт hl_seen)
         self.hot_at = {w: t for w, t in self.hot_at.items() if w in hot}
         self.hl_seen = {w: v for w, v in self.hl_seen.items() if w in hot}
         if self.hl_more:   # ответы мимо опроса (вход, сопровождение) — снимка не дают: не копить
@@ -3164,12 +3147,6 @@ class Accounts:
                         return False
         return True
 
-    def wait(self) -> None:
-        """Дождаться всей работы в пуле (тесты; выход службы — close)."""
-        for f in list(self.busy.values()):
-            f.result()
-        self.busy.clear()
-
     def close(self) -> None:
         """Выход службы: новую работу — отменить, идущую — дождаться (ордер
         друга не обрывается на полпути)."""
@@ -3449,8 +3426,8 @@ def main(argv: list[str] | None = None) -> int:
             now = time.time()
             # Признак жизни службы в общем учёте: пока он свежий, бот и API
             # оставляют ей резерв Hyperliquid (даже когда запросов нет).
-            hl_take(hl_budget_path, 0, True, now_ms())
-            core.okx_take(okx_budget, "", True)   # и в учёте OKX (пустой путь — без записи запроса)
+            hl_take(hl_budget_path, 0, now_ms())
+            core.okx_take(okx_budget, "")   # и в учёте OKX (пустой путь — без записи запроса)
             if tr is None and now - owner_at >= ACCOUNT_NET_RETRY_SEC:
                 owner_at = now
                 tr = owner_trader(a.dir, sig, shared, friends)
