@@ -1126,32 +1126,31 @@ class LineRevisionTest(base.Base):
 
 
 class DroppedTraderTest(base.Base):
-    """Трейдер выпал из отбора (новые сутки), а его копии ещё открыты (у
-    своего счёта или друга): бот ведёт их до конца — его доливы и частичные
-    закрытия, его выход, стоп-кран; его новые позиции (правило владельца
-    05.12.2026) — в то же стойло, пока его копия у счёта открыта; копий не
-    осталось — новых не берём."""
+    """Трейдер ушёл из сохранённых (владелец удалил или забанил), а его копии
+    ещё открыты (у своего счёта или друга): бот ведёт их до конца — его
+    доливы и частичные закрытия, его выход, стоп-кран; его новых позиций не
+    берём (правило владельца 06.12.2026: торгуем только с сохранёнными;
+    прежнее «в то же стойло», 05.12, снято)."""
 
     def test_open_copy_followed_to_the_end(self) -> None:
         tr = self.go()
         self.opened(tr)
         self.assertEqual(self.open()["size"], 50.0)
         tr.refresh_leaders = lambda: None   # type: ignore[method-assign]
-        tr.leaders, tr.picked = {}, {}      # выпал из отбора
+        tr.leaders, tr.picked = {}, {}      # удалён из сохранённых
         tr.scan_pos = dict(tr.scan_pos)     # память опроса — как у службы (стёртое — правда стёрто)
         self.his("0xt", "BTC", 0.5, 0.5, "B", 100_000.0)   # долил вдвое
         self.step(tr)
-        self.assertEqual(self.open()["size"], 100.0, "долив — вслед за ним, хоть он и не отобран")
-        self.assertEqual(tr.st["scan"]["hot"], 1, "его копия у счёта — опрос каждые 30 с, хоть он и не отобран")
-        self.his("0xt", "STX", 0, 10_000.0, "B", 0.5)      # новая его позиция — в то же стойло
+        self.assertEqual(self.open()["size"], 100.0, "долив — вслед за ним, хоть он и не сохранён")
+        self.assertEqual(tr.st["scan"]["hot"], 1, "его копия у счёта — опрос каждые 30 с, хоть он и не сохранён")
+        self.his("0xt", "STX", 0, 10_000.0, "B", 0.5)      # новая его позиция — не берём
         self.his("0xt", "BTC", 1.0, 0.5, "A", 100_000.0)   # закрыл половину BTC
+        self.step(tr)
         self.step(tr)
         opens = {o["inst"]: o for o in self.state()["opens"]}
         self.assertEqual(opens["BTC-USDT-SWAP"]["size"], 50.0, "частичное закрытие — тоже")
-        self.assertEqual((opens["STX-USDT-SWAP"]["wallet"], opens["STX-USDT-SWAP"]["slot"]), ("0xt", opens["BTC-USDT-SWAP"]["slot"]),
-                         "новая его позиция — в его стойло")
+        self.assertNotIn("STX-USDT-SWAP", opens, "не сохранён — новых его позиций не берём, хоть копия и открыта")
         self.his("0xt", "BTC", 0.5, 0.5, "A", 100_000.0)   # вышел из BTC
-        self.his("0xt", "STX", 10_000.0, 10_000.0, "A", 0.5)  # и из STX
         self.step(tr)
         self.assertEqual(self.state()["opens"], [], "вышел — и мы вышли")
         self.assertEqual({t["why"] for t in self.trades()}, {"трейдер вышел"})
@@ -1744,6 +1743,18 @@ class SavedTradersTest(base.Base):
     (kept_removed.json), других правил нет; забаненных (kept_banned.json) не
     показываем и не опрашиваем — и при смене фильтров."""
 
+    def test_candidates_up_to_top_max_without_saved(self) -> None:
+        """Кандидатов во вкладку — до TOP_MAX, не считая сохранённых: те — сверх
+        (их карточка — в развороте сохранённого), кандидатов они не вытесняют."""
+        tr = self.go()   # 0xt — отобран и сохранён
+        self.picked("0xu", save=False)
+        tr.leaders_day = -1
+        with mock.patch.object(lv, "TOP_MAX", 1):
+            self.step(tr)
+        top = self.state()["leaders"]["top"]
+        self.assertEqual(sorted(r["wallet"] for r in top), ["0xt", "0xu"])
+        self.assertEqual(top[0]["wallet"], "0xu", "сначала кандидаты, сохранённые — после")
+
     def test_banned_candidate_hidden_not_polled_not_profiled(self) -> None:
         tr = self.go()
         tr.snap = True
@@ -1806,6 +1817,8 @@ class SavedTradersTest(base.Base):
         self.assertEqual(rows["0xa"], {"wallet": "0xa", "trades": 0, "wins": 0, "pnl": 0.0, "accounts": 0, "since": 100,
                                        "manual": True})
         self.assertEqual(sorted(lv.kept_rows(self.dir, until=250)), ["0xa"], "бэктест: добавлен позже суток — без него")
+        self.assertEqual(sorted(lv.kept_rows(self.dir, until=150)), ["0xa", "0xc"],
+                         "бэктест: удалён позже суток — в те сутки ещё сохранён (без будущего)")
         self.assertEqual(lv.stamps(os.path.join(self.dir, "нет.json")), {})
 
     def test_profiles_for_saved_first_and_again_when_rules_change(self) -> None:

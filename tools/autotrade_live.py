@@ -922,11 +922,13 @@ def kept_rows(data_dir: str, until: float | None = None) -> dict[str, dict[str, 
     {кошелёк: {trades, wins, pnl $, accounts, since мс, manual}}. Статистика —
     наши сделки с ним на всех счетах (свой — live/trades.jsonl, друзей —
     accounts/<id>/live/trades.jsonl, удалённых друзей — kept_history/*.jsonl),
-    открытые после удаления. until (мс, бэктест) — добавленные раньше и
-    сделки, закрытые раньше (нет времени закрытия — открытые раньше): на
-    прошлые сутки — без будущего."""
+    открытые после удаления. until (мс, бэктест) — добавленные, удалённые и
+    забаненные раньше и сделки, закрытые раньше (нет времени закрытия —
+    открытые раньше): на прошлые сутки — без будущего."""
     removed, added, ban = (stamps(os.path.join(data_dir, n)) for n in ("kept_removed.json", "kept_added.json", "kept_banned.json"))
     removed = {w: max(removed.get(w, -1.0), ban.get(w, -1.0)) for w in {*removed, *ban}}
+    if until is not None:   # бэктест: удалённые и забаненные позже этих суток — тогда ещё сохранены
+        removed = {w: x for w, x in removed.items() if x < until}
     keep = {w: t for w, t in added.items() if ADDED.fullmatch(w) and t > removed.get(w, -1.0) and (until is None or t < until)}
     total: dict[str, dict[str, Any]] = {}
     for path in trade_files(data_dir) if keep else []:
@@ -2262,12 +2264,12 @@ class Trader:
         запомнить позиции (когда открыты — неизвестно). Сбой ответа — круг
         дальше, позиции кошелька — как были. Трейдеры с открытыми копиями (на
         любом счёте службы) — не в круге, а каждые COPY_POLL_SEC (05.12.2026);
-        свои копии выпавших из отбора — тоже (их новые позиции — в то же стойло)."""
+        свои копии ушедших из сохранённых — тоже (вести копию; новых входов по ним нет)."""
         now = self.clock()
         # Трейдеры с открытыми копиями (у этого счёта или любого другого) — каждые
         # COPY_POLL_SEC, мимо круга (правило владельца 05.12.2026): их новые
         # позиции видны за полминуты, а круг по остальным — короче. Свои копии —
-        # и выпавших из отбора: их новые позиции этот счёт берёт в то же стойло.
+        # и ушедших из сохранённых: копию ведём до конца (новых входов — нет, candidates).
         mine = self.copy_wallets()
         self.hot.put(self.dir, mine, now)
         hot = (self.hot.all(now) & set(self.leaders)) | mine
@@ -2578,18 +2580,19 @@ class Trader:
         return {"posSide": "long" if side > 0 else "short"} if self.pos_mode == "long_short_mode" else {}
 
     def candidates(self, sigs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Ждущие сигналы отобранных трейдеров, не старше COPY_WAIT_MS: свежие
+        """Ждущие сигналы сохранённых трейдеров, не старше COPY_WAIT_MS: свежие
         первыми, по ключу (wkey) — один; выше винрейт трейдера — раньше (при
         равном — больше сделок)."""
         now = self.clock()
-        # Выпал из отбора, а его копия у счёта открыта (правило владельца
-        # 05.12.2026) — его новые позиции берём в то же стойло, пока она открыта.
-        mine = self.copy_wallets()
+        # Только сохранённые (правило владельца 06.12.2026). Прежнее «выпал из
+        # отбора, копия открыта — его новые позиции в то же стойло» (05.12) снято:
+        # из сохранённых трейдер уходит только по решению владельца (удалил или
+        # забанил) — новых входов по нему нет; открытую копию ведём до конца.
         seen: set[tuple[str, int, str]] = set()
         out = []
         for s in reversed(sigs):
             key = self.wkey(s)
-            if key in seen or now - s["ts"] > COPY_WAIT_MS or (s.get("wallet") not in self.leaders and s.get("wallet") not in mine):
+            if key in seen or now - s["ts"] > COPY_WAIT_MS or s.get("wallet") not in self.leaders:
                 continue
             seen.add(key)
             out.append(s)
@@ -2630,7 +2633,10 @@ class Trader:
         if self._pick is not None:
             start, picked, funnel, wallets = self._pick
             self.picked = {w: r for w, r in picked.items() if w not in ban}
-            top = sorted(self.picked.items(), key=lambda kv: (-kv[1][1] / kv[1][0], -kv[1][0]))[:TOP_MAX]
+            # Кандидаты — до TOP_MAX без сохранённых; сохранённые из отбора — сверх
+            # (их карточка — в развороте; во вкладке — своим списком, 06.12.2026).
+            order = sorted(self.picked.items(), key=lambda kv: (-kv[1][1] / kv[1][0], -kv[1][0]))
+            top = [kv for kv in order if kv[0] not in keys][:TOP_MAX] + [kv for kv in order if kv[0] in keys]
             self.st["leaders"] = {"day": start, "count": len(self.picked), "banned": len(picked) - len(self.picked),
                                   "wallets": wallets, "funnel": funnel,
                                   "top": [{"wallet": w, "trades": int(r[0]), "wins": int(r[1]), "pnl": round(r[2], 2),
