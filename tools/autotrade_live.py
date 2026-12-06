@@ -2110,9 +2110,9 @@ class Trader:
 
     def profiles_step(self) -> None:
         """Профиль одного трейдера (hl_profile; сохранённые и отобранные) —
-        раз в PROFILE_GAP_SEC, пока у кого-то нет профиля за эти сутки (UTC)
-        или он снят при других правилах отбора (или без первой фьючерсной
-        сделки); не ответил — повтор, до
+        раз в PROFILE_GAP_SEC, пока у кого-то нет профиля за эти сутки (UTC),
+        у сохранённого он снят при другом фильтре или профиль без первой
+        фьючерсной сделки; не ответил — повтор, до
         PROFILE_TRIES раз за сутки. Файл —
         profiles.json (600): {"traders": {кошелёк: профиль}} — до PROFILE_KEEP свежих."""
         now = self.clock()
@@ -2131,10 +2131,13 @@ class Trader:
                 if isinstance(raw, dict) else {}
         day = now // core.DAY_MS * core.DAY_MS
         rules = "; ".join(name for name, _, _ in core.trader_rules(day))
-        # Сохранённые — первыми; изменились правила отбора или профиль снят до
-        # поля first (первая фьючерсная сделка) — профиль снова (правила владельца 06.12.2026).
+        # Правило владельца 06.12.2026: изменился фильтр — профиль снова у всех
+        # сохранённых и у тех, кто появился из-за него (у них профиля за эти
+        # сутки нет); у прежних кандидатов — как обычно, раз в сутки. Сохранённые —
+        # первыми; профиль снят до поля first (первая фьючерсная сделка) — снова.
+        # Забаненных здесь нет (picked — без них): с Hyperliquid о них не берём.
         todo = [w for w in [*sorted(self.leaders), *sorted(set(self.picked) - set(self.leaders))]
-                if (num(profiles.get(w, {}).get("at")) < day or profiles.get(w, {}).get("rules") != rules
+                if (num(profiles.get(w, {}).get("at")) < day or (w in self.leaders and profiles.get(w, {}).get("rules") != rules)
                     or "first" not in profiles.get(w, {}))
                 and self._prof_fail.get((w, day), 0) < PROFILE_TRIES]
         if not todo:

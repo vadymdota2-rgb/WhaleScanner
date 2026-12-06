@@ -1766,10 +1766,18 @@ class SavedTradersTest(base.Base):
         self.now += 61_000
         tr.profiles_step()
         self.assertEqual(asked, ["0xs", "0xp"], "сохранённые — первыми, потом отобранные; по разу в сутки")
-        with mock.patch.object(lv.core, "TRADER_WINRATE", 90):   # правила отбора изменились — профили снова
+        with mock.patch.object(lv.core, "TRADER_WINRATE", 90):   # фильтр изменился
+            tr.picked["0xn"] = [1.0]   # появился из-за нового фильтра
+            for _ in range(4):
+                self.now += 61_000
+                tr.profiles_step()
+        self.assertEqual(asked, ["0xs", "0xp", "0xs", "0xn"],
+                         "фильтр изменился — снова у сохранённых и у новых; у прежнего кандидата — раз в сутки, не снова")
+        self.now += lv.core.DAY_MS
+        for _ in range(4):
             self.now += 61_000
             tr.profiles_step()
-        self.assertEqual(asked, ["0xs", "0xp", "0xs"])
+        self.assertEqual(asked[4:], ["0xs", "0xn", "0xp"], "новые сутки — у всех")
 
 
 class OkxBudgetTest(unittest.TestCase):
