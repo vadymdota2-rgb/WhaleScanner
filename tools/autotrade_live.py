@@ -12,7 +12,7 @@
 Правила владельца (28.11.2026, ночь; винрейт и «залётные» — 29.11; 03.12):
 - трейдеры — как рейтинг Hyperliquid во вкладке, за 30 дней до начала суток
   (UTC), список раз в сутки: от 5 до 200 закрытий (больше — бот), винрейт
-  от 98 % (точно, без округления), не забанен как бот, и каждую позицию
+  от 95 % (точно, без округления; 06.12, было 98), не забанен как бот, и каждую позицию
   закрывает полностью в течение 14 дней (ни одна не держалась дольше, сейчас
   нет открытой старше); не «залётный»: первая сделка — не позже 14 дней до
   суток, полностью закрыл от 3 позиций (заходы, а не строки закрытий) —
@@ -21,8 +21,10 @@
   позиция в убытке, не больше 2 раз (доливы в убыток — не фильтр, 06.12);
   ROI за 30 дней — от 10 % его капитала (03.12) — core.pick_traders
   (core.trader_rules);
-- сохранённые трейдеры (03.12, Kept): с кем у счёта больше 3 сделок в плюс,
-  — в списке навсегда, мимо фильтров; убрать — только владелец во вкладке;
+- торгуем ТОЛЬКО с сохранёнными (06.12, Kept): отобранные фильтром — кандидаты
+  (вкладка: всё о каждом, профиль Hyperliquid раз в сутки), владелец сохраняет
+  лучших и удаляет их во вкладке; с кем у счёта больше 3 сделок в плюс — сохранён
+  и так (03.12);
 - сигнал — новая позиция отобранного трейдера только с Hyperliquid:
   отобранные опрашиваются по кругу, пять кошельков в минуту (SCAN_SEC = 12,
   05.12; было два в минуту;
@@ -204,6 +206,7 @@ HL_DOWN_ALERT_MS = 3 * 60_000   # Hyperliquid молчит дольше — ст
 # (опрос по кругу у всех счетов в одну минуту — один запрос), каталог OKX —
 # 10 минут, цена OKX — 1 с.
 SHARED_HL_SEC = 10.0
+TOP_MAX = 100   # отобранных во вкладку (из них владелец сохраняет лучших)
 SNAP_MAX, SNAP_POS = 60, 20   # снимков трейдеров во вкладке и позиций в каждом
 HOT_TTL_MS = 10 * 60_000   # список трейдеров с копиями от счёта старше — счёта нет (Hot)
 SHARED_PATHS = {"/api/v5/public/instruments": 600.0, "/api/v5/market/ticker": 1.0}
@@ -881,6 +884,7 @@ class Signals:
 KEPT_MIN_WINS = 4          # больше 3 сделок в плюс с трейдером — на одном счёте (свой или друга)
 KEPT_SEC = 60              # список — пересчёт не чаще раза в минуту (и только когда сделки изменились)
 WALLET = re.compile(r"0x[0-9a-fA-F]{40}")
+ADDED = re.compile(r"0x[0-9A-Za-z]{1,64}")   # кошелёк, добавленный владельцем (kept_added.json пишет API)
 # Сделки удалённого счёта друга — сюда (<счёт>-<мс>.jsonl), а не в корзину:
 # сохранённый по ним трейдер остаётся навсегда (убрать — только владелец).
 KEPT_HISTORY = "kept_history"
@@ -913,16 +917,13 @@ def kept_rows(data_dir: str, until: float | None = None) -> dict[str, dict[str, 
     друзей — accounts/<id>/live/trades.jsonl, удалённых друзей —
     kept_history/*.jsonl): {кошелёк: {trades, wins,
     pnl $, accounts, since мс}} — у кого на каком-то счёте не меньше
-    KEPT_MIN_WINS сделок в плюс. Владелец удалил трейдера
+    KEPT_MIN_WINS сделок в плюс, и добавленные владельцем из отобранных
+    (kept_added.json: {кошелёк: когда мс}, пишет API; «manual»). Владелец удалил трейдера
     (kept_removed.json: {кошелёк: когда мс}, пишет API) — считаются только
     сделки, открытые после удаления. Статистика — по всем счетам. until (мс,
     бэктест) — только сделки, закрытые раньше (нет времени закрытия — открытые
     раньше): на прошлые сутки — без будущего."""
-    removed: dict[str, float] = {}
-    with contextlib.suppress(OSError, ValueError):
-        with open(os.path.join(data_dir, "kept_removed.json"), encoding="utf-8") as f:
-            got = json.load(f)
-        removed = {str(w): num(t) for w, t in got.items()} if isinstance(got, dict) else {}
+    removed, added = (stamps(os.path.join(data_dir, n)) for n in ("kept_removed.json", "kept_added.json"))
     paths = trade_files(data_dir)
     total: dict[str, dict[str, Any]] = {}
     best: dict[str, int] = {}
@@ -950,8 +951,24 @@ def kept_rows(data_dir: str, until: float | None = None) -> dict[str, dict[str, 
             row = total.setdefault(w, {"wallet": w, "trades": 0, "wins": 0, "pnl": 0.0, "accounts": 0, "since": r[3]})
             row.update(trades=row["trades"] + int(r[0]), wins=row["wins"] + int(r[1]), pnl=row["pnl"] + r[2],
                        accounts=row["accounts"] + 1, since=min(row["since"], r[3]))
-    return {w: {**row, "pnl": round(row["pnl"], 2), "since": int(row["since"])}
-            for w, row in total.items() if best.get(w, 0) >= KEPT_MIN_WINS}
+    out = {w: {**row, "pnl": round(row["pnl"], 2), "since": int(row["since"])}
+           for w, row in total.items() if best.get(w, 0) >= KEPT_MIN_WINS}
+    # Добавленные владельцем из отобранных (06.12.2026) — после последнего удаления.
+    for w, t in added.items():
+        if ADDED.fullmatch(w) and t > removed.get(w, -1.0) and (until is None or t < until):
+            row = total.get(w) or {"wallet": w, "trades": 0, "wins": 0, "pnl": 0.0, "accounts": 0, "since": t}
+            out[w] = {**row, "pnl": round(row["pnl"], 2), "since": int(row["since"]), "manual": True}
+    return out
+
+
+def stamps(path: str) -> dict[str, float]:
+    """Файл {кошелёк: когда мс} (kept_removed.json, kept_added.json — пишет API); нет или порча — пусто."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            got = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return {str(w): num(t) for w, t in got.items()} if isinstance(got, dict) else {}
 
 
 class Kept:
@@ -973,7 +990,8 @@ class Kept:
             except OSError:
                 return None
             return (p, st.st_mtime_ns, st.st_size)
-        return tuple(stamp(p) for p in [os.path.join(self.dir, "kept_removed.json"), *trade_files(self.dir)])
+        return tuple(stamp(p) for p in [os.path.join(self.dir, "kept_removed.json"), os.path.join(self.dir, "kept_added.json"),
+                                        *trade_files(self.dir)])
 
     def get(self) -> dict[str, dict[str, Any]]:
         """Сохранённые трейдеры сейчас (только для чтения)."""
@@ -2313,9 +2331,10 @@ class Trader:
         return out
 
     def profiles_step(self) -> None:
-        """Профиль одного отобранного трейдера (hl_profile) — раз в
-        PROFILE_GAP_SEC, пока у кого-то из отобранных нет профиля за эти сутки
-        (UTC); не ответил — повтор, до PROFILE_TRIES раз за сутки. Файл —
+        """Профиль одного трейдера (hl_profile; сохранённые и отобранные) —
+        раз в PROFILE_GAP_SEC, пока у кого-то нет профиля за эти сутки (UTC)
+        или он снят при других правилах отбора; не ответил — повтор, до
+        PROFILE_TRIES раз за сутки. Файл —
         profiles.json (600): {"traders": {кошелёк: профиль}} — до PROFILE_KEEP свежих."""
         now = self.clock()
         if now - self._prof_at < PROFILE_GAP_SEC * 1000:
@@ -2332,14 +2351,17 @@ class Trader:
             profiles = self._profiles = {w: p for w, p in raw.items() if isinstance(w, str) and isinstance(p, dict)} \
                 if isinstance(raw, dict) else {}
         day = now // core.DAY_MS * core.DAY_MS
-        todo = [w for w in sorted(self.leaders) if num(profiles.get(w, {}).get("at")) < day
+        rules = "; ".join(name for name, _, _ in core.trader_rules(day))
+        # Сохранённые — первыми; изменились правила отбора — профиль снова (правило владельца 06.12.2026).
+        todo = [w for w in [*sorted(self.leaders), *sorted(set(self.picked) - set(self.leaders))]
+                if (num(profiles.get(w, {}).get("at")) < day or profiles.get(w, {}).get("rules") != rules)
                 and self._prof_fail.get((w, day), 0) < PROFILE_TRIES]
         if not todo:
             return
         w = todo[0]
         self._prof_at = now
         try:
-            profiles[w] = hl_profile(self.hl, w, now)
+            profiles[w] = {**hl_profile(self.hl, w, now), "rules": rules}
         except (OkxError, OSError, ValueError) as e:
             self._prof_fail = {k: v for k, v in self._prof_fail.items() if k[1] == day}
             self._prof_fail[(w, day)] = self._prof_fail.get((w, day), 0) + 1
@@ -2563,10 +2585,12 @@ class Trader:
 
     def refresh_leaders(self) -> None:
         """Трейдеры: отобранные на сутки — раз в сутки (UTC), по их сделкам за
-        core.LEADER_DAYS до начала суток (core.pick_traders), и сохранённые
-        (Kept: больше 3 сделок в плюс с нами — мимо фильтров, правило
-        владельца 03.12.2026) — как только список сохранённых изменился. База
-        не ответила — прежний отбор, повтор на следующем шаге."""
+        core.LEADER_DAYS до начала суток (core.pick_traders) — кандидаты (во
+        вкладку, до TOP_MAX, с профилем); торгуем — только с сохранёнными
+        (Kept: добавленные владельцем из отобранных и больше 3 сделок в плюс
+        с нами — правила владельца 06.12 и 03.12.2026) — как только список
+        сохранённых изменился. База не ответила — прежний отбор, повтор на
+        следующем шаге."""
         now = self.clock()
         day = now // core.DAY_MS
         kept = self.kept.get() if self.kept is not None else {}
@@ -2583,7 +2607,7 @@ class Trader:
                     return
             else:
                 self.picked, self.leaders_day = picked, day
-                top = sorted(picked.items(), key=lambda kv: (-kv[1][1] / kv[1][0], -kv[1][0]))[:30]
+                top = sorted(picked.items(), key=lambda kv: (-kv[1][1] / kv[1][0], -kv[1][0]))[:TOP_MAX]
                 self.st["leaders"] = {"day": start, "count": len(picked), "wallets": wallets, "funnel": funnel,
                                       "top": [{"wallet": w, "trades": int(r[0]), "wins": int(r[1]), "pnl": round(r[2], 2),
                                                "hold_h": round(r[3] / core.HOUR_MS, 1), **trader_card(r)} for w, r in top]}
@@ -2593,14 +2617,15 @@ class Trader:
                            + "; если снять одно правило «залётных»: "
                            + ", ".join(f"без «{n}» — {k}" for n, k in funnel["without"]))
         if keys != self._kept_keys:
-            self.event(f"сохранённые трейдеры (больше {KEPT_MIN_WINS - 1} сделок в плюс с нами, мимо фильтров): "
-                       + (", ".join(f"{w[:10]}…" for w in sorted(keys)) or "нет"))
+            self.event("сохранённые трейдеры — торгуем только с ними: "
+                       + (", ".join(f"{w[:10]}…" for w in sorted(keys)) or "нет — бот не входит, добавьте из отобранных"))
         self._kept_keys = keys
-        # Сохранённые — с нашими итогами с ним (для порядка сигналов: сделок, в плюс, итог);
-        # отобранные сегодня — с его итогами за 30 дней.
-        self.leaders = {**{w: [float(r["trades"]), float(r["wins"]), r["pnl"], 0.0] for w, r in kept.items()}, **self.picked}
+        # Торгуем только с сохранёнными (правило владельца 06.12.2026): отобранные
+        # фильтром — кандидаты, владелец сохраняет лучших вручную. Порядок
+        # сигналов — по его итогам за 30 дней, если он в отборе, иначе — по нашим с ним.
+        self.leaders = {w: self.picked.get(w) or [float(r["trades"]), float(r["wins"]), r["pnl"], 0.0] for w, r in kept.items()}
         if isinstance(self.st.get("leaders"), dict):
-            self.st["leaders"]["kept"] = len(keys - set(self.picked))
+            self.st["leaders"]["kept"] = len(keys)
 
     def _skip(self, code: str, why: str) -> str:
         """Причина пропуска: текст — вкладке, код — в счётчик за сутки."""
@@ -2846,7 +2871,7 @@ class Trader:
         self.event(f"вход {inst} {'лонг' if side > 0 else 'шорт'} {fmt_dec(got)} по {fill_px} "
                    f"(≈{op['notional']:.0f} $, маржа {op['margin_pct']:g} %, вход трейдера {num(e.get('ref_px')):.6g}), "
                    f"выход — вместе с трейдером {str(op.get('wallet', ''))[:10]}…"
-                   + (f" (его винрейт {lead[1] / lead[0] * 100:.0f} %, сделок {lead[0]:.0f})" if lead else ""))
+                   + (f" (его винрейт {lead[1] / lead[0] * 100:.0f} %, сделок {lead[0]:.0f})" if lead and lead[0] > 0 else ""))
         self.save()
 
     def _side_of(self, p: dict[str, Any]) -> int:
@@ -3357,7 +3382,7 @@ class Accounts:
 # счёт (Trader.snap), только пока модуль включён.
 PROFILE_GAP_SEC = 60
 PROFILE_FILE = "profiles.json"
-PROFILE_KEEP = 80          # трейдеров в файле — свежие
+PROFILE_KEEP = 200         # трейдеров в файле — свежие (отобранные до TOP_MAX и сохранённые)
 PROFILE_TRIES = 3          # не ответил — снова через PROFILE_GAP_SEC, не больше раз за сутки
 PROFILE_ROWS = 30          # позиций, балансов спота, ордеров — не больше
 PERIOD = re.compile(r"[A-Za-z]{1,20}")

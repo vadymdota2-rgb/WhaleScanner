@@ -248,7 +248,8 @@ class Base(unittest.TestCase):
         self.book: dict[str, dict[str, list]] = {}   # кошелёк → бумага → [размер со знаком, средняя цена, плечо]
         self.book_acct: dict[str, float] = {}
         self.cross: set[str] = set()   # трейдеры на кросс-марже Hyperliquid (остальные — изолированная)
-        for patch in (mock.patch.object(lv.time, "sleep", lambda _s: None), mock.patch.object(lv, "SCAN_SEC", 0)):
+        for patch in (mock.patch.object(lv.time, "sleep", lambda _s: None), mock.patch.object(lv, "SCAN_SEC", 0),
+                      mock.patch.object(lv, "KEPT_SEC", 0)):
             patch.start()
             self.addCleanup(patch.stop)
 
@@ -281,6 +282,7 @@ class Base(unittest.TestCase):
         tr = lv.Trader(lv.Okx("KEY-x", "SECRET-very-private", "PASS-x", False, self.ex), lv.Signals(self.db), self.dir,
                        clock=lambda: self.now, log=self.logs.append, hl=self.hl)
         tr.scan_pos = PrimedScan()
+        tr.kept = lv.Kept(self.dir, clock=lambda: self.now / 1000)   # сохранённые — торгуем только с ними
         one = tr.scan
 
         def lap() -> list:
@@ -331,10 +333,13 @@ class Base(unittest.TestCase):
         self.his("0xt", coin, 0, sz, side, px, ago=MIN)
         tr.step()
 
-    def picked(self, wallet: str = "0xt", wins: int = 10, n: int = 10) -> None:
+    def picked(self, wallet: str = "0xt", wins: int = 10, n: int = 10, save: bool = True) -> None:
         """Его сделки до начала суток — по одной в 2 дня (давно торгует, в
         разные дни — не «залётный»): лонг 0,05 ETH открыт и через минуту
-        закрыт целиком — каждая сделка отдельный заход."""
+        закрыт целиком — каждая сделка отдельный заход. save — владелец
+        сохранил его (торгуем только с сохранёнными, правило 06.12.2026)."""
+        if save:
+            self.save_trader(wallet)
         con = sqlite3.connect(self.db)
         for i in range(n):
             ts = self.day - (i + 1) * 2 * lv.core.DAY_MS
@@ -347,6 +352,14 @@ class Base(unittest.TestCase):
                          "0.05", int((5.0 if i < wins else -1.0) * 1e9), int(ACCT * 1e9), 50_000_000, "A"))
         con.commit()
         con.close()
+
+    def save_trader(self, wallet: str) -> None:
+        """Владелец сохранил трейдера (kept_added.json — как пишет API)."""
+        path = os.path.join(self.dir, "kept_added.json")
+        added = json.load(open(path, encoding="utf-8")) if os.path.exists(path) else {}
+        added[wallet] = self.now - 1
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(added, f)
 
     def step(self, tr: lv.Trader, dt: int = MIN) -> None:
         self.now += dt
@@ -1262,9 +1275,10 @@ class ReviewTest(Base):
     """Ошибки, найденные построчной ревизией, — каждая закрыта проверкой."""
 
     def test_network_failure_after_entry_order_never_sends_second(self) -> None:
-        """Ордер входа ушёл, а проверка исполнения упала обрывом сети: на
-        следующем шаге новый сигнал другого трейдера — второго ордера входа
-        нет; своя позиция принята по метке."""
+        """Ордер входа ушёл, а проверка исполнения упала обрывом сети: пока
+        его итог не узнан, новый сигнал другого трейдера — второго ордера входа
+        нет; узнали — своя позиция принята по метке, а другой трейдер входит
+        в своё стойло."""
         tr = self.go()
         real = tr.okx.get_order
         tr.okx.get_order = mock.Mock(side_effect=OSError("обрыв"))  # type: ignore[method-assign]
@@ -1272,17 +1286,19 @@ class ReviewTest(Base):
             self.opened(tr)
         self.assertEqual(len(self.market_orders()), 1)
         self.assertEqual(self.state()["entering"]["inst"], "BTC-USDT-SWAP")
-        tr.okx.get_order = real  # type: ignore[method-assign]
+        tr.okx.get_order = mock.Mock(side_effect=lv.OkxError("net", "обрыв"))  # type: ignore[method-assign]
         shown, self.ex.pos = self.ex.pos, []   # биржа ещё не показывает позицию
         self.picked("0xu")
         self.his("0xu", "STX", 0, 1000.0, "B", 0.5)
         self.step(tr)
-        self.assertEqual(len(self.market_orders()), 1, "второго входа нет")
+        self.assertEqual(len(self.market_orders()), 1, "итог первого не узнан — второго входа нет")
+        tr.okx.get_order = real  # type: ignore[method-assign]
         self.ex.pos = shown
         self.step(tr)
-        self.assertEqual(self.open()["inst"], "BTC-USDT-SWAP")
+        self.assertEqual({o["inst"] for o in self.state()["opens"]}, {"BTC-USDT-SWAP", "STX-USDT-SWAP"})
         self.assertNotIn("entering", self.state())
-        self.assertEqual(len(self.market_orders()), 1)
+        self.assertEqual([m["instId"] for m in self.market_orders()], ["BTC-USDT-SWAP", "STX-USDT-SWAP"],
+                         "первый принят по метке (не повторён), другой трейдер — в своё стойло")
 
     def test_gateway_error_on_order_is_not_a_refusal(self) -> None:
         """Шлюз ответил 502 (не JSON), а ордер на бирже исполнился: это не
@@ -1508,7 +1524,7 @@ class DefaultsTest(Base):
         rules = {x.id: ast.unparse(n.value) for n in core_tree.body if isinstance(n, ast.Assign) for x in n.targets
                  if isinstance(x, ast.Name) and (x.id.startswith(("LEADER_", "TRADER_", "COPY_")))}
         self.assertEqual(rules, {"LEADER_DAYS": "30", "TRADER_MIN_TRADES": "5", "TRADER_MAX_TRADES": "200",
-                                 "TRADER_WINRATE": "98", "TRADER_MAX_HOLD_MS": "14 * 24 * 3600000", "TRADER_MIN_AGE_DAYS": "14",
+                                 "TRADER_WINRATE": "95", "TRADER_MAX_HOLD_MS": "14 * 24 * 3600000", "TRADER_MIN_AGE_DAYS": "14",
                                  "TRADER_MIN_DAYS": "2", "TRADER_MIN_POSITIONS": "3", "TRADER_MIN_PF": "2.0",
                                  "TRADER_DEPOSIT_PCT": "25", "TRADER_MAX_DEPOSITS": "2",
                                  "TRADER_MIN_ROI": "10", "COPY_CLOSE_PCT": "90", "COPY_MAX_LEV": "10",
@@ -1610,10 +1626,11 @@ class CopyTest(Base):
             "pf": t(100, 99, plus=9.0, minus=5.0), "pf2": t(100, 99, plus=10.0, minus=5.0), "none": t(0, 0, plus=0.0),
             "dep2": t(10, 10, dep=2), "dep3": t(10, 10, dep=3),
             "r975": t(200, 195, minus=1.0), "roi10": t(10, 10, acct=100.0), "roi9": t(10, 10, acct=101.0),
+            "r95": t(200, 190, minus=1.0), "r945": t(200, 189, minus=1.0),
             "noacct": t(10, 10, acct=0.0)}, 0)
-        self.assertEqual(sorted(pick), ["age14", "days2", "dep2", "five", "max", "ok", "pf2", "pos3", "r985", "r99",
+        self.assertEqual(sorted(pick), ["age14", "days2", "dep2", "five", "max", "ok", "pf2", "pos3", "r95", "r975", "r985", "r99",
                                         "roi10"],
-                         "5–200 закрытий, винрейт от 98 % точно (98,5 % — да, 97,5 % — нет), позиции закрыты за сутки; не «залётный»: "
+                         "5–200 закрытий, винрейт от 95 % точно (95 % — да, 94,5 % — нет), позиции закрыты за 14 дней; не «залётный»: "
                          "торгует от 14 дней, полностью закрыл от 3 позиций (2 — нет), закрывал их минимум в 2 разных днях, ни одной ликвидации, плюсов вдвое больше минусов, "
                          "пополнял счёт в убытке не больше 2 раз; ROI от 10 % "
                          "(10 $ при капитале 100 $ — да, 101 $ — нет; капитала нет — нет)")
@@ -1627,17 +1644,16 @@ class CopyTest(Base):
             "pfliq": t(100, 99, plus=9.0, minus=5.0, liq=1),
             "r975": t(200, 195, minus=1.0), "roi10": t(10, 10, acct=100.0), "roi9": t(10, 10, acct=101.0),
             "noacct": t(10, 10, acct=0.0)}, 0)
-        self.assertEqual(funnel["steps"], [["все кошельки с закрытиями", 23], ["5–200 закрытий", 20], ["винрейт от 98 %", 19],
-                                           ["позиции не дольше 14 дней", 18], ["торгует от 14 дней", 17],
-                                           ["полностью закрыл от 3 позиций", 16], ["закрывал позиции минимум в 2 разных днях", 15],
-                                           ["без ликвидаций", 13], ["плюсов не меньше 2 × минусов", 12],
-                                           ["пополнял счёт в убытке не больше 2 раз", 12],
-                                           ["ROI за 30 дней от 10 %", 10]],
+        self.assertEqual(funnel["steps"], [["все кошельки с закрытиями", 23], ["5–200 закрытий", 20], ["винрейт от 95 %", 20],
+                                           ["позиции не дольше 14 дней", 19], ["торгует от 14 дней", 18],
+                                           ["полностью закрыл от 3 позиций", 17], ["закрывал позиции минимум в 2 разных днях", 16],
+                                           ["без ликвидаций", 14], ["плюсов не меньше 2 × минусов", 13],
+                                           ["пополнял счёт в убытке не больше 2 раз", 13], ["ROI за 30 дней от 10 %", 11]],
                          "по шагам — сколько прошло правило и все прежние; последний — отобранные")
-        self.assertEqual(funnel["without"], [["торгует от 14 дней", 11], ["полностью закрыл от 3 позиций", 11],
-                                             ["закрывал позиции минимум в 2 разных днях", 11],
-                                             ["без ликвидаций", 11], ["плюсов не меньше 2 × минусов", 10],
-                                             ["пополнял счёт в убытке не больше 2 раз", 10]],
+        self.assertEqual(funnel["without"], [["торгует от 14 дней", 12], ["полностью закрыл от 3 позиций", 12],
+                                             ["закрывал позиции минимум в 2 разных днях", 12],
+                                             ["без ликвидаций", 12], ["плюсов не меньше 2 × минусов", 11],
+                                             ["пополнял счёт в убытке не больше 2 раз", 11]],
                          "без одного правила «залётных» — сколько было бы (pfliq не прошёл бы и так: два правила)")
         with mock.patch.object(lv.core, "TRADER_WINRATE", 80):   # другой порог — так же точно
             self.assertEqual(sorted(lv.core.pick_traders({"a": t(10, 8, minus=1.0), "b": t(200, 159, minus=1.0)}, 0)), ["a"],
@@ -2001,6 +2017,7 @@ class CopyTest(Base):
             self.ex.last["BTC-USDT-SWAP"] = 101_000.0   # цена хуже — сигнал ждёт
             tr2 = lv.Trader(lv.Okx("KEY-x", "SECRET-very-private", "PASS-x", False, self.ex), lv.Signals(self.db), self.dir,
                             clock=lambda: self.now, log=self.logs.append, hl=self.hl)   # перезапуск: позиции — из state.json
+            tr2.kept = lv.Kept(self.dir, clock=lambda: self.now / 1000)
             self.assertEqual(tr2.scan_pos, {"0xt": {}, "0xu": {}})
             calls = len(self.hl_calls)
             self.step(tr2, MIN)
@@ -2284,6 +2301,7 @@ class CopyTest(Base):
         for case in ("out", "late"):
             self.ex = FakeOkx()
             os.remove(self.db)
+            os.remove(os.path.join(self.dir, "kept_added.json"))   # заново: сохранён только 0xt
             shutil.rmtree(os.path.join(self.dir, "live"))
             tr = self.go()
             self.ex.last["BTC-USDT-SWAP"] = 101_000.0
@@ -2583,7 +2601,7 @@ class CopyTest(Base):
         self.assertEqual(self.state()["leaders"]["funnel"]["steps"][-3:], [["плюсов не меньше 2 × минусов", 1],
                                                                            ["пополнял счёт в убытке не больше 2 раз", 1],
                                                                            ["ROI за 30 дней от 10 %", 1]])
-        self.assertTrue(any("трейдеры на сутки: 1 из 1 кошельков" in e and "винрейт от 98 %" in e
+        self.assertTrue(any("трейдеры на сутки: 1 из 1 кошельков" in e and "винрейт от 95 %" in e
                             and "пополнял счёт в убытке не больше 2 раз" in e and "доливов в убыток" not in e
                             and "ROI за 30 дней от 10 %" in e
                             for e in self.state()["events"]), "в журнале — все правила отбора, и новые тоже")
@@ -2661,7 +2679,7 @@ class AccountsTest(Base):
 
     def accounts(self, vault: bytes | None = VAULT) -> lv.Accounts:
         return lv.Accounts(self.dir, lv.Signals(self.db), vault, clock=lambda: self.now, log=self.logs.append,
-                           hl=self.hl, transport=self.ex)
+                           hl=self.hl, transport=self.ex, kept=lv.Kept(self.dir, clock=lambda: self.now / 1000))
 
     def friend_state(self) -> dict:
         with open(os.path.join(self.home, "live", "state.json"), encoding="utf-8") as f:
@@ -3356,12 +3374,12 @@ class KeptTest(Base):
         tr.kept = kept
         tr.step()
         self.assertIn(self.W, tr.leaders, "мимо фильтров")
-        self.assertIn("0xt", tr.leaders, "отобранные — как прежде")
-        self.assertTrue(any("сохранённые трейдеры" in e and self.W[:10] in e for e in self.state()["events"]))
-        self.assertEqual(self.state()["leaders"]["kept"], 1)
+        self.assertIn("0xt", tr.leaders, "сохранённый владельцем из отобранных")
+        self.assertTrue(any("сохранённые трейдеры — торгуем только с ними" in e and self.W[:10] in e for e in self.state()["events"]))
+        self.assertEqual(self.state()["leaders"]["kept"], 2)
         with open(os.path.join(self.dir, "kept.json"), encoding="utf-8") as f:
-            self.assertEqual([r["wallet"] for r in json.load(f)["kept"]], [self.W])
-        with mock.patch.object(lv, "kept_rows", wraps=lv.kept_rows) as rows:
+            self.assertEqual([r["wallet"] for r in json.load(f)["kept"]], [self.W, "0xt"])
+        with mock.patch.object(lv, "kept_rows", wraps=lv.kept_rows) as rows, mock.patch.object(lv, "KEPT_SEC", 60):
             kept.get()
             t["now"] += lv.KEPT_SEC
             kept.get()
@@ -3371,10 +3389,10 @@ class KeptTest(Base):
             kept.get()
             self.assertEqual(rows.call_count, 0, "раньше минуты — из памяти")
             t["now"] += lv.KEPT_SEC
-            self.assertEqual(kept.get(), {})
+            self.assertEqual(list(kept.get()), ["0xt"], "удалённый — без него; сохранённый владельцем — на месте")
             self.assertEqual(rows.call_count, 1)
         self.step(tr)
-        self.assertNotIn(self.W, tr.leaders, "владелец удалил — фильтры снова решают")
+        self.assertNotIn(self.W, tr.leaders, "владелец удалил — с ним не торгуем")
 
     def test_new_kept_same_day_no_new_pick(self) -> None:
         """Сохранённый появился в те же сутки — в трейдерах сразу, а отбор на

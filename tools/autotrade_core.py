@@ -105,7 +105,7 @@ def okx_candidate(coin: str) -> tuple[str, float]:
 LEADER_DAYS = 30
 TRADER_MIN_TRADES = 5
 TRADER_MAX_TRADES = 200
-TRADER_WINRATE = 98   # правило владельца 03.12.2026 (было 99)
+TRADER_WINRATE = 95   # правило владельца 06.12.2026 (было 99, потом 98): лучших отбирает владелец вручную
 TRADER_MAX_HOLD_MS = 14 * 24 * 3_600_000   # правило владельца 06.12.2026 (было 7, потом 10 дней)
 TRADER_MIN_AGE_DAYS = 14
 TRADER_MIN_DAYS = 2

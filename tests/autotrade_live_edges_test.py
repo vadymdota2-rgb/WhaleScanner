@@ -1730,6 +1730,63 @@ class ProfileTest(base.Base):
             self.assertEqual(list(json.load(f)["traders"]), ["0xt"], "испорченный файл — с нуля")
 
 
+class SavedTradersTest(base.Base):
+    """Торгуем только с сохранёнными (правило владельца 06.12.2026): отобранные
+    фильтром — кандидаты; владелец сохраняет лучших (kept_added.json) и удаляет
+    (kept_removed.json); больше 3 сделок в плюс с нами — сохранён и так."""
+
+    def test_picked_but_not_saved_is_not_traded(self) -> None:
+        tr = self.go()
+        self.picked("0xu", save=False)
+        tr.leaders_day = -1   # новые сутки — 0xu в отборе
+        self.step(tr)
+        self.assertIn("0xu", tr.picked)
+        self.assertNotIn("0xu", tr.leaders, "отобран, но не сохранён — не торгуем")
+        self.his("0xu", "STX", 0, 1000.0, "B", 0.5)
+        self.step(tr)
+        self.assertEqual(self.market_orders(), [])
+        self.save_trader("0xu")
+        self.step(tr)
+        self.assertIn("0xu", tr.leaders)
+        entries = [m["instId"] for m in self.market_orders() if str(m.get("clOrdId", "")).startswith("wtin")]
+        self.assertEqual(entries, ["STX-USDT-SWAP"], "сохранён — входим по его позиции")
+        self.assertEqual(self.state()["leaders"]["kept"], 2, "сохранённых — двое")
+
+    def test_saved_list_add_remove_and_backtest_without_future(self) -> None:
+        with open(os.path.join(self.dir, "kept_added.json"), "w", encoding="utf-8") as f:
+            json.dump({"0xa": 100, "0xb": 300, "0xc": 100, "не кошелёк": 100}, f)
+        with open(os.path.join(self.dir, "kept_removed.json"), "w", encoding="utf-8") as f:
+            json.dump({"0xb": 200, "0xc": 200}, f)
+        rows = lv.kept_rows(self.dir)
+        self.assertEqual(sorted(rows), ["0xa", "0xb"], "удалён после добавления — нет; добавлен снова — да; мусор — нет")
+        self.assertEqual(rows["0xa"], {"wallet": "0xa", "trades": 0, "wins": 0, "pnl": 0.0, "accounts": 0, "since": 100,
+                                       "manual": True})
+        self.assertEqual(sorted(lv.kept_rows(self.dir, until=250)), ["0xa"], "бэктест: добавлен позже суток — без него")
+        self.assertEqual(lv.stamps(os.path.join(self.dir, "нет.json")), {})
+
+    def test_profiles_for_saved_first_and_again_when_rules_change(self) -> None:
+        tr = self.go()
+        tr.snap = True
+        asked: list[str] = []
+
+        def hl(payload: dict) -> Any:
+            if payload["type"] == "userFills":
+                asked.append(payload["user"])
+            return HL_SAMPLE["xyz" if payload.get("dex") else payload["type"]]
+        tr.hl = hl
+        tr.leaders, tr.picked = {"0xs": [1.0]}, {"0xp": [1.0], "0xs": [1.0]}
+        tr.profiles_step()
+        self.now += 61_000
+        tr.profiles_step()
+        self.now += 61_000
+        tr.profiles_step()
+        self.assertEqual(asked, ["0xs", "0xp"], "сохранённые — первыми, потом отобранные; по разу в сутки")
+        with mock.patch.object(lv.core, "TRADER_WINRATE", 90):   # правила отбора изменились — профили снова
+            self.now += 61_000
+            tr.profiles_step()
+        self.assertEqual(asked, ["0xs", "0xp", "0xs"])
+
+
 class OkxBudgetTest(unittest.TestCase):
     """Публичные запросы OKX с адреса сервера (правило владельца 05.12.2026:
     «в приоритете запросы на OKX для автоторговли»): служба не ждёт и только
