@@ -1445,7 +1445,10 @@ HL_SAMPLE = {
     "userFills": [{"coin": "BTC", "px": "100000", "sz": "0.1", "side": "B", "time": 1000, "dir": "Open Long", "closedPnl": "0", "fee": "2"},
                   {"coin": "BTC", "px": "101000", "sz": "0.1", "side": "A", "time": 2000, "dir": "Close Long", "closedPnl": "100", "fee": "2"},
                   {"coin": "ETH", "px": "3000", "sz": "1", "side": "A", "time": 3000, "dir": "Liquidated Isolated Long",
-                   "closedPnl": "-50", "fee": "1"}, "мусор"],
+                   "closedPnl": "-50", "fee": "1"},
+                  {"coin": "@107", "px": "40", "sz": "10", "side": "A", "time": 500, "dir": "Sell", "closedPnl": "70", "fee": "1"},
+                  {"coin": "PURR/USDC", "px": "1", "sz": "10", "side": "A", "time": 4000, "dir": "Sell", "closedPnl": "-9", "fee": "1"},
+                  "мусор"],
     "frontendOpenOrders": [{"coin": "BTC", "side": "A", "sz": "0.5", "limitPx": "90000", "triggerPx": "90500",
                             "orderType": "Stop Market", "reduceOnly": True, "isTrigger": True}],
     "delegatorSummary": {"delegated": "12.5", "undelegated": "0", "totalPendingWithdrawal": "0", "nPendingWithdrawals": 0},
@@ -1468,13 +1471,16 @@ class ProfileTest(base.Base):
                                                         5000.0, -3.5]]})
         self.assertEqual(got["perp"]["xyz"], {"acct": 0.0, "ntl": 0.0, "margin": 0.0, "withdrawable": 0.0, "pos": []})
         self.assertEqual(got["spot"], [["HYPE", 10.0, 1.0, 300.0], ["USDC", 14.6, 0.0, 0.0]], "ненулевые, крупные первыми")
-        self.assertEqual(got["portfolio"], {"day": {"acct": 110.0, "pnl": 10.0, "vlm": 5000.0},
-                                            "allTime": {"acct": 0.0, "pnl": 900.0, "vlm": 1000000.0},
-                                            "perpAllTime": {"acct": 0.0, "pnl": 3.0, "vlm": 0.0}})
+        self.assertEqual(got["portfolio"], {"day": {"acct": 110.0, "pnl": 10.0, "start": 100.0, "vlm": 5000.0},
+                                            "allTime": {"acct": 0.0, "pnl": 900.0, "start": 0.0, "vlm": 1000000.0},
+                                            "perpAllTime": {"acct": 0.0, "pnl": 3.0, "start": 0.0, "vlm": 0.0}},
+                         "капитал на начало периода — первая точка истории (для ROI)")
         self.assertEqual(got["first"], 700, "первая фьючерсная — где итог фьючерсов впервые не ноль, раньше сделок")
         self.assertEqual(got["fills"], {"n": 3, "from": 1000, "to": 3000, "closes": 2, "wins": 1, "win_pct": 50.0,
-                                        "pnl": 50.0, "fees": 5.0, "volume": 23100.0, "liq": 1,
-                                        "coins": [["BTC", 2, 100.0], ["ETH", 1, -50.0]]})
+                                        "pnl": 50.0, "plus": 100.0, "minus": 50.0, "fees": 5.0, "volume": 23100.0, "liq": 1,
+                                        "coins": [["BTC", 2, 100.0], ["ETH", 1, -50.0]]},
+                         "только фьючерсные сделки (спот @107 и PURR/USDC — не в счёт, правило владельца 06.12.2026)")
+        self.assertEqual(got["v"], lv.PROFILE_V)
         self.assertEqual(got["orders"], [["BTC", "sell", 0.5, 90000.0, 90500.0, "Stop Market", True]])
         self.assertEqual(got["stake"], {"delegated": 12.5, "undelegated": 0.0, "totalPendingWithdrawal": 0.0})
         self.assertEqual(lv.hl_weight({"type": "userFills"}), lv.HL_FILLS_WEIGHT)
@@ -1532,16 +1538,16 @@ class ProfileTest(base.Base):
         tr2.snap, tr2.hl, tr2.leaders = True, hl, {"0xt": [1.0]}
         tr2.profiles_step()
         self.assertEqual(len(asked), 10)
-        # Профиль снят до поля first (первая фьючерсная сделка) — снова, а не через сутки.
+        # Профиль прежнего вида (PROFILE_V) — снова, а не через сутки.
         with open(path, encoding="utf-8") as f:
             got = json.load(f)
-        del got["traders"]["0xt"]["first"]
+        got["traders"]["0xt"]["v"] = lv.PROFILE_V - 1
         with open(path, "w", encoding="utf-8") as f:
             json.dump(got, f)
         tr3 = self.trader()
         tr3.snap, tr3.hl, tr3.leaders = True, hl, {"0xt": [1.0]}
         tr3.profiles_step()
-        self.assertEqual(len(asked), 15, "профиль без первой фьючерсной сделки — снова")
+        self.assertEqual(len(asked), 15, "профиль прежнего вида — снова")
 
     def test_failure_retried_then_given_up_for_the_day(self) -> None:
         tr = self.go()

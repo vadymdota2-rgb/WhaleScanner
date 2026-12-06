@@ -2111,8 +2111,8 @@ class Trader:
     def profiles_step(self) -> None:
         """Профиль одного трейдера (hl_profile; сохранённые и отобранные) —
         раз в PROFILE_GAP_SEC, пока у кого-то нет профиля за эти сутки (UTC),
-        у сохранённого он снят при другом фильтре или профиль без первой
-        фьючерсной сделки; не ответил — повтор, до
+        у сохранённого он снят при другом фильтре или профиль прежнего вида
+        (PROFILE_V); не ответил — повтор, до
         PROFILE_TRIES раз за сутки. Файл —
         profiles.json (600): {"traders": {кошелёк: профиль}} — до PROFILE_KEEP свежих."""
         now = self.clock()
@@ -2134,11 +2134,11 @@ class Trader:
         # Правило владельца 06.12.2026: изменился фильтр — профиль снова у всех
         # сохранённых и у тех, кто появился из-за него (у них профиля за эти
         # сутки нет); у прежних кандидатов — как обычно, раз в сутки. Сохранённые —
-        # первыми; профиль снят до поля first (первая фьючерсная сделка) — снова.
+        # первыми; профиль прежнего вида (PROFILE_V) — снова.
         # Забаненных здесь нет (picked — без них): с Hyperliquid о них не берём.
         todo = [w for w in [*sorted(self.leaders), *sorted(set(self.picked) - set(self.leaders))]
                 if (num(profiles.get(w, {}).get("at")) < day or (w in self.leaders and profiles.get(w, {}).get("rules") != rules)
-                    or "first" not in profiles.get(w, {}))
+                    or profiles.get(w, {}).get("v") != PROFILE_V)
                 and self._prof_fail.get((w, day), 0) < PROFILE_TRIES]
         if not todo:
             return
@@ -3177,6 +3177,9 @@ PROFILE_KEEP = 200         # трейдеров в файле — свежие (
 PROFILE_TRIES = 3          # не ответил — снова через PROFILE_GAP_SEC, не больше раз за сутки
 PROFILE_ROWS = 30          # позиций, балансов спота, ордеров — не больше
 PERIOD = re.compile(r"[A-Za-z]{1,20}")
+# Вид профиля: другой — профиль снова сразу, а не через сутки (2 — сделки
+# только фьючерсные, плюсы и минусы, капитал на начало периода; 06.12.2026).
+PROFILE_V = 2
 
 
 def _rows(v: object) -> list[dict[str, Any]]:
@@ -3229,15 +3232,26 @@ def profile_portfolio(rows: object) -> dict[str, dict[str, float]]:
         return num(h[-1][1]) if isinstance(h, list) and h and isinstance(h[-1], list) and len(h[-1]) == 2 else 0.0
     ok = [r for r in (rows if isinstance(rows, list) else [])
           if isinstance(r, list) and len(r) == 2 and isinstance(r[0], str) and PERIOD.fullmatch(r[0]) and isinstance(r[1], dict)]
+    def first(d: dict[str, Any], key: str) -> float:
+        h = d.get(key)
+        return num(h[0][1]) if isinstance(h, list) and h and isinstance(h[0], list) and len(h[0]) == 2 else 0.0
     return {r[0]: {"acct": round(last(r[1], "accountValueHistory"), 2), "pnl": round(last(r[1], "pnlHistory"), 2),
+                   "start": round(first(r[1], "accountValueHistory"), 2),   # капитал на начало периода — для ROI
                    "vlm": round(num(r[1].get("vlm")), 2)} for r in ok[:12]}
 
 
+def perp_fills(rows: object) -> list[dict[str, Any]]:
+    """Фьючерсные сделки из userFills (основная площадка и xyz); спот — «@…»
+    и «…/…» — не в счёт (правило владельца 06.12.2026: «спот не интересует»)."""
+    return [f for f in _rows(rows) if (c := _txt(f.get("coin"), 40)) and not c.startswith("@") and "/" not in c]
+
+
 def profile_fills(rows: object) -> dict[str, Any]:
-    """Последние сделки (userFills, до 2000): сколько, с какого по какое
-    время, закрытий, в плюс, винрейт %, итог закрытий $, комиссии $, оборот $,
-    ликвидаций; бумаги — самые частые (сделок и итог)."""
-    fills = _rows(rows)
+    """Последние фьючерсные сделки (из userFills — до 2000 вместе со спотом;
+    спот не в счёт): сколько, с какого по какое время, закрытий, в плюс,
+    винрейт %, итог закрытий $, сумма плюсов и минусов $ (профит-фактор),
+    комиссии $, оборот $, ликвидаций; бумаги — самые частые (сделок и итог)."""
+    fills = perp_fills(rows)
     closes = [num(f.get("closedPnl")) for f in fills if num(f.get("closedPnl")) != 0]
     wins = sum(x > 0 for x in closes)
     coins: dict[str, list[float]] = {}
@@ -3249,7 +3263,8 @@ def profile_fills(rows: object) -> dict[str, Any]:
     top = sorted(((k, int(v[0]), round(v[1], 2)) for k, v in coins.items() if k), key=lambda x: -x[1])[:10]
     return {"n": len(fills), "from": int(min(times, default=0)), "to": int(max(times, default=0)),
             "closes": len(closes), "wins": wins, "win_pct": round(100 * wins / len(closes), 1) if closes else 0.0,
-            "pnl": round(sum(closes), 2), "fees": round(sum(num(f.get("fee")) for f in fills), 2),
+            "pnl": round(sum(closes), 2), "plus": round(sum(x for x in closes if x > 0), 2),
+            "minus": round(-sum(x for x in closes if x < 0), 2), "fees": round(sum(num(f.get("fee")) for f in fills), 2),
             "volume": round(sum(abs(num(f.get("px")) * num(f.get("sz"))) for f in fills), 2),
             "liq": sum("Liquidat" in _txt(f.get("dir"), 40) for f in fills), "coins": [list(t) for t in top]}
 
@@ -3262,8 +3277,7 @@ def profile_first(port: object, fills: object) -> int:
     точность — до двух недель, позже настоящей), и самая ранняя фьючерсная
     из последних сделок (userFills; спот — «@…» и «…/…» — не в счёт): у
     трейдера, у которого сделок меньше 2000, — точно. Ничего — 0."""
-    times = [num(f.get("time")) for f in _rows(fills)
-             if num(f.get("time")) > 0 and (c := _txt(f.get("coin"), 40)) and not c.startswith("@") and "/" not in c]
+    times = [num(f.get("time")) for f in perp_fills(fills) if num(f.get("time")) > 0]
     for r in port if isinstance(port, list) else ():
         if isinstance(r, list) and len(r) == 2 and r[0] == "perpAllTime" and isinstance(r[1], dict):
             h = r[1].get("pnlHistory")
@@ -3289,7 +3303,7 @@ def hl_profile(hl: Callable[[dict[str, Any]], Any], wallet: str, now: int) -> di
     spot = profile_spot(hl({"type": "spotClearinghouseState", **q}))
     port, fills = hl({"type": "portfolio", **q}), hl({"type": "userFills", **q})
     return {"at": now, "perp": perp, "spot": spot, "portfolio": profile_portfolio(port),
-            "fills": profile_fills(fills), "first": profile_first(port, fills),
+            "fills": profile_fills(fills), "first": profile_first(port, fills), "v": PROFILE_V,
             "orders": profile_orders(hl({"type": "frontendOpenOrders", **q})),
             "stake": {k: round(num(stake.get(k)), 4) for k in ("delegated", "undelegated", "totalPendingWithdrawal")}
             if isinstance(stake, dict) else {}}
