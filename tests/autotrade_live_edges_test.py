@@ -1473,10 +1473,10 @@ class ProfileTest(base.Base):
                                                         5000.0, -3.5]]})
         self.assertEqual(got["perp"]["xyz"], {"acct": 0.0, "ntl": 0.0, "margin": 0.0, "withdrawable": 0.0, "pos": []})
         self.assertEqual(got["spot"], [["HYPE", 10.0, 1.0, 300.0], ["USDC", 14.6, 0.0, 0.0]], "ненулевые, крупные первыми")
-        self.assertEqual(got["portfolio"], {"day": {"acct": 110.0, "pnl": 10.0, "start": 100.0, "avg": 105.0, "vlm": 5000.0},
-                                            "allTime": {"acct": 0.0, "pnl": 900.0, "start": 0.0, "avg": 0.0, "vlm": 1000000.0},
-                                            "perpAllTime": {"acct": 70.0, "pnl": 3.0, "start": 0.0, "avg": 60.0, "vlm": 0.0}},
-                         "капитал на начало периода — первая точка истории, средний — по точкам с деньгами (для ROI)")
+        self.assertEqual(got["portfolio"], {"day": {"acct": 110.0, "pnl": 10.0, "avg": 105.0, "vlm": 5000.0},
+                                            "allTime": {"acct": 0.0, "pnl": 900.0, "avg": 0.0, "vlm": 1000000.0},
+                                            "perpAllTime": {"acct": 70.0, "pnl": 3.0, "avg": 60.0, "vlm": 0.0}},
+                         "средний капитал — по точкам с деньгами (для ROI за всё время)")
         self.assertEqual(got["first"], 700, "первая фьючерсная — где итог фьючерсов впервые не ноль, раньше сделок")
         self.assertEqual(got["fills"], {"n": 3, "from": 1000, "to": 3000, "closes": 2, "wins": 1, "win_pct": 50.0,
                                         "pnl": 50.0, "plus": 100.0, "minus": 50.0, "fees": 5.0, "volume": 23100.0, "liq": 1,

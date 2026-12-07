@@ -3278,30 +3278,33 @@ def profile_spot(st: object) -> list[list[Any]]:
 
 def profile_portfolio(rows: object) -> dict[str, dict[str, float]]:
     """История счёта (portfolio): по периодам (day, week, month, allTime и
-    только фьючерсы — perp…) — капитал на конец, итог за период, оборот."""
+    только фьючерсы — perp…) — капитал на конец, итог за период, средний
+    капитал (для ROI за всё время), оборот."""
     def last(d: dict[str, Any], key: str) -> float:
         h = d.get(key)
         return num(h[-1][1]) if isinstance(h, list) and h and isinstance(h[-1], list) and len(h[-1]) == 2 else 0.0
     ok = [r for r in (rows if isinstance(rows, list) else [])
           if isinstance(r, list) and len(r) == 2 and isinstance(r[0], str) and PERIOD.fullmatch(r[0]) and isinstance(r[1], dict)]
-    def first(d: dict[str, Any], key: str) -> float:
-        h = d.get(key)
-        return num(h[0][1]) if isinstance(h, list) and h and isinstance(h[0], list) and len(h[0]) == 2 else 0.0
 
     def avg(d: dict[str, Any]) -> float:
         h = d.get("accountValueHistory")
         xs = [num(x[1]) for x in (h if isinstance(h, list) else []) if isinstance(x, list) and len(x) == 2 and num(x[1]) > 0]
         return sum(xs) / len(xs) if xs else 0.0
     return {r[0]: {"acct": round(last(r[1], "accountValueHistory"), 2), "pnl": round(last(r[1], "pnlHistory"), 2),
-                   "start": round(first(r[1], "accountValueHistory"), 2),   # капитал на начало периода — для ROI
                    "avg": round(avg(r[1]), 2),   # средний капитал периода (точки с деньгами) — для ROI за всё время
                    "vlm": round(num(r[1].get("vlm")), 2)} for r in ok[:12]}
 
 
+def is_perp(f: dict[str, Any]) -> bool:
+    """Фьючерсная сделка (основная площадка и xyz); спот — «@…» и «…/…» — нет
+    (правило владельца 06.12.2026: «спот не интересует»)."""
+    c = _txt(f.get("coin"), 40)
+    return bool(c) and not c.startswith("@") and "/" not in c
+
+
 def perp_fills(rows: object) -> list[dict[str, Any]]:
-    """Фьючерсные сделки из userFills (основная площадка и xyz); спот — «@…»
-    и «…/…» — не в счёт (правило владельца 06.12.2026: «спот не интересует»)."""
-    return [f for f in _rows(rows) if (c := _txt(f.get("coin"), 40)) and not c.startswith("@") and "/" not in c]
+    """Фьючерсные сделки из ответа userFills/userFillsByTime."""
+    return [f for f in _rows(rows) if is_perp(f)]
 
 
 def profile_fills(rows: object) -> dict[str, Any]:
@@ -3343,7 +3346,6 @@ def hist_page(h: object, fills: object, now: int) -> dict[str, Any]:
     closes, wins, plus, minus, first = (int(num(h.get("closes"))), int(num(h.get("wins"))), num(h.get("plus")),
                                         num(h.get("minus")), int(num(h.get("from"))))
     rows = _rows(fills)
-    perp = {id(f) for f in perp_fills(rows)}
     new_next, new_edge = nxt, set(edge)
     for f in rows:
         t, tid = int(num(f.get("time"))), str(f.get("tid"))
@@ -3353,8 +3355,8 @@ def hist_page(h: object, fills: object, now: int) -> dict[str, Any]:
             new_next, new_edge = t, set()
         if t == new_next:
             new_edge.add(tid)
-        if id(f) not in perp:
-            continue
+        if not is_perp(f):
+            continue   # спот — время двигает, в историю не идёт
         first = min(first, t) if first > 0 else t
         c = num(f.get("closedPnl"))
         if c != 0:
