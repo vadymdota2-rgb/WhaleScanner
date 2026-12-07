@@ -1038,10 +1038,6 @@ ORPHAN_SEC = 3600                  # каталог счёта, которого
 # Файлы с ключом OKX (открытым или зашифрованным): перед удалением — затереть.
 KEY_FILES = ("key.inbox", "key.inbox.tmp", "key.next", "key.next.tmp", "key.vault", "key.vault.tmp")
 RSS_MAX_MB = 550                   # служба (с 500 счетами друзей) больше — перезапуск через systemd (MemoryMax 768)
-# Бэктест удалён (правило владельца 06.12.2026: «с него толку 0»): его файлы,
-# оставшиеся в каталоге модуля, — убрать (Janitor).
-BACKTEST_LEFTOVERS = ("latest", "prev", "run", "cache", "last_run.log", "last_run.log.1", "backtest_status.json",
-                      "backtest_status.json.tmp", "run.request")
 
 
 def rss_mb() -> float:
@@ -1066,8 +1062,7 @@ def shred(path: str) -> None:
 class Janitor:
     """Раз в 10 минут: истёкшие запреты бумаг — убрать; журнал — с ротацией
     (старая копия — не старше OLD_LOG_DAYS); обрывки записи (*.tmp старше
-    часа) и файлы удалённого бэктеста (BACKTEST_LEFTOVERS) — убрать; сборка
-    мусора. Сделки (trades.jsonl) не
+    часа) — убрать; сборка мусора. Сделки (trades.jsonl) не
     трогаются — это история счёта. Если служба всё равно разрослась
     больше RSS_MAX_MB — выход: systemd поднимет её заново (позиция — на
     бирже, состояние — в файле, ничего не теряется)."""
@@ -1089,13 +1084,6 @@ class Janitor:
         else:
             self.prune(os.path.join(self.dir, "live"), now)   # своего трейдера нет — его каталог всё равно чистим
         self.prune(self.dir, now)
-        for name in BACKTEST_LEFTOVERS:   # бэктест удалён — его файлы не нужны
-            path = os.path.join(self.dir, name)
-            if os.path.isdir(path) and not os.path.islink(path):
-                shutil.rmtree(path, ignore_errors=True)
-            else:
-                with contextlib.suppress(OSError):
-                    os.remove(path)
         gc.collect()
         mb = self.rss()
         if tr is not None:
@@ -2137,6 +2125,13 @@ class Trader:
             profiles = self._profiles = {w: p for w, p in raw.items() if isinstance(w, str) and isinstance(p, dict)} \
                 if isinstance(raw, dict) else {}
         day = now // core.DAY_MS * core.DAY_MS
+        if self._pick is not None and (gone := [w for w in profiles if w not in self.leaders and w not in self.picked]):
+            # Профили — только сохранённых и кандидатов: забаненных и выбывших — вон
+            # (о забаненных с Hyperliquid не берём и не храним — правило владельца 06.12.2026).
+            for w in gone:
+                del profiles[w]
+            with contextlib.suppress(OSError):
+                write_private(path, json.dumps({"at": now, "traders": profiles}, ensure_ascii=False).encode())
         rules = "; ".join(name for name, _, _ in core.trader_rules(day))
         # Правило владельца 06.12.2026: изменился фильтр — профиль снова у всех
         # сохранённых и у тех, кто появился из-за него (у них профиля за эти
@@ -3524,6 +3519,8 @@ def main(argv: list[str] | None = None) -> int:
     with contextlib.suppress(OSError):  # каталоги модуля — только владельцу (ставились 755 прежней установкой)
         os.chmod(a.dir, 0o700)
         os.chmod(live_dir, 0o700)
+    with contextlib.suppress(OSError):  # каталог счетов друзей (API создавал его 755) — тоже
+        os.chmod(os.path.join(a.dir, "accounts"), 0o700)
     with contextlib.suppress(OSError):  # созданные до umask — тоже только владельцу
         for e in os.scandir(live_dir):
             if e.is_file(follow_symlinks=False):

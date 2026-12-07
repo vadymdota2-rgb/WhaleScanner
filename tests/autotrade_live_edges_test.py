@@ -1551,6 +1551,30 @@ class ProfileTest(base.Base):
         tr3.profiles_step()
         self.assertEqual(len(asked), 15, "профиль прежнего вида — снова")
 
+    def test_banned_and_dropped_profiles_removed(self) -> None:
+        """Профили — только сохранённых и кандидатов: забаненных и выбывших из
+        отбора служба стирает из файла (о забаненных с Hyperliquid не берём и не
+        храним — правило владельца 06.12.2026), даже когда снимать некого;
+        отбор ещё не известен (база не ответила при старте) — ничего не стирает."""
+        tr = self.go()
+        tr.snap = True
+        day = self.now // lv.core.DAY_MS * lv.core.DAY_MS
+        rules = "; ".join(name for name, _, _ in lv.core.trader_rules(day))
+        fresh = {"at": self.now, "rules": rules, "v": lv.PROFILE_V}
+        path = os.path.join(self.dir, lv.PROFILE_FILE)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"traders": {"0xs": fresh, "0xc": fresh, "0xban": {"at": 1}, "0xgone": {"at": 1}}}, f)
+        tr.hl = lambda _p: self.fail("снимать некого — запросов нет")
+        tr.leaders, tr.picked, tr._pick = {"0xs": [1.0]}, {"0xc": [1.0]}, None
+        tr.profiles_step()
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(sorted(json.load(f)["traders"]), ["0xban", "0xc", "0xgone", "0xs"], "отбор не известен — не стираем")
+        tr._pick = (day, {"0xc": [1.0], "0xban": [1.0]}, {"steps": [], "without": []}, 2)
+        self.now += 61_000
+        tr.profiles_step()
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(sorted(json.load(f)["traders"]), ["0xc", "0xs"], "забаненный и выбывший — вон")
+
     def test_failure_retried_then_given_up_for_the_day(self) -> None:
         tr = self.go()
         tr.snap = True

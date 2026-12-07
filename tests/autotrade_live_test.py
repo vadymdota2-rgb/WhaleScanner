@@ -1404,24 +1404,13 @@ class ReviewTest(Base):
 
 
 class JanitorTest(Base):
-    def test_cleans_logs_and_backtest_leftovers_and_asks_restart_when_fat(self) -> None:
-        """Журнал — с ротацией; файлы удалённого бэктеста (06.12.2026) — вон;
-        разрослась — просит перезапуск, но не посреди входа."""
+    def test_cleans_logs_and_asks_restart_when_fat(self) -> None:
+        """Журнал — с ротацией; разрослась — просит перезапуск, но не посреди входа."""
         tr = self.go()
         live_log = os.path.join(tr.dir, "live.log")
         with open(live_log, "wb") as f:
             f.write(b"x" * (lv.LOG_MAX_BYTES + 1))
         os.utime(live_log, (self.now / 1000, self.now / 1000))   # свежий: его копия .1 — не «старше 30 дней»
-        for name in lv.BACKTEST_LEFTOVERS:
-            path = os.path.join(self.dir, name)
-            if "." in name:
-                with open(path, "w", encoding="utf-8") as f:
-                    f.write("{}")
-            else:
-                os.makedirs(os.path.join(path, "sub"))
-        link = os.path.join(self.dir, "latest")
-        shutil.rmtree(link)
-        os.symlink(tr.dir, link)   # ссылка — убрать саму ссылку, не каталог, куда она ведёт
         now = self.now / 1000
         jan = lv.Janitor(self.dir, rss=lambda: 120.0)
         self.assertTrue(jan.due(now))
@@ -1429,9 +1418,6 @@ class JanitorTest(Base):
         self.assertFalse(jan.due(now + 1))
         self.assertTrue(os.path.exists(live_log + ".1"))
         self.assertFalse(os.path.exists(live_log))
-        self.assertEqual([n for n in lv.BACKTEST_LEFTOVERS if os.path.lexists(os.path.join(self.dir, n))], [],
-                         "файлы бэктеста — убраны")
-        self.assertTrue(os.path.isdir(tr.dir), "по ссылке — не стёрто")
         self.assertEqual(tr.st["janitor"]["rss_mb"], 120.0)
         fat = lv.Janitor(self.dir, rss=lambda: lv.RSS_MAX_MB + 1)
         self.assertTrue(fat.run(tr, now))

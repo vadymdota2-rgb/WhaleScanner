@@ -39,8 +39,8 @@ export PYTHONDONTWRITEBYTECODE=1        # никакого __pycache__ в кат
 ## 1. Версии — дошёл ли автодеплой
 
 ```bash
-git -C ~/WhaleScanner log --oneline -1     # ожидается «Проверка на сервере: рейтинг, история, возраст счёта …» или новее
-git -C ~/WalletTracker log --oneline -1    # ожидается «Ревизия всего модуля: одна проверка кошелька владельца …» или новее
+git -C ~/WhaleScanner log --oneline -1     # ожидается «Профили: забаненных и выбывших — вон …» или новее
+git -C ~/WalletTracker log --oneline -1    # ожидается «Замок списка друзей — 600 …» или новее
 systemctl show whale-autotrade -p ActiveEnterTimestamp   # служба перезапускается сама, когда меняется её код
 git -C ~/WhaleScanner log -1 --format=%ci -- tools/autotrade_live.py tools/autotrade_core.py
 git -C ~/WhaleScanner status --short | head; git -C ~/WalletTracker status --short | head   # изменённых файлов нет (?? — данные бота, это нормально)
@@ -396,7 +396,9 @@ PY
 Ожидается: права 600; сегодняшние профили у сохранённых и кандидатов
 (новые сутки — за ~минуту на трейдера); у всех — вид 3 и первая фьючерсная
 сделка (прежнего вида — 0 через час после обновления: служба переснимает
-их сразу, сохранённых первыми). Кошельки — только первые 10 знаков.
+их сразу, сохранённых первыми); профилей — только у сохранённых и
+кандидатов (забаненных и выбывших служба стирает из файла). Кошельки —
+только первые 10 знаков.
 
 ## 4е. Сохранённые: рейтинг за весь период, история, возраст счёта (только чтение)
 
@@ -406,9 +408,9 @@ PY
 читает файлы модуля через `wt_autotrade` (он ничего не пишет).
 
 ```bash
-cd ~/WalletTracker && python3 - <<'PY'
+cd "$T" && PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=~/WalletTracker python3 - <<'PY'
 import json, os, time
-import wt_autotrade as at
+import wt_autotrade as at   # из временного каталога и без __pycache__: в каталоге API ничего не пишется
 d = at.DATA_DIR
 day = int(time.time() * 1000) // 86_400_000 * 86_400_000
 p = os.path.join(d, "perp_history.json")
@@ -443,13 +445,13 @@ PY
 
 ## 5. Бэктеста нет — его файлы убраны
 
-Бэктест удалён (06.12.2026). Служба сама убирает его прежние файлы раз в 10
-минут (`BACKTEST_LEFTOVERS`) и процессов не запускает:
+Бэктест удалён (06.12.2026); его прежние файлы служба убрала (проверено
+07.12.2026 — автоочистка снята) и процессов не запускает:
 
 ```bash
 D=~/WalletTracker/autotrade_data
 ls -d "$D/latest" "$D/prev" "$D/run" "$D/cache" "$D/last_run.log" "$D/backtest_status.json" "$D/run.request" 2>/dev/null \
-  || echo "файлов бэктеста нет"   # через 10 минут после обновления — ожидается это
+  || echo "файлов бэктеста нет"   # ожидается это
 pgrep -af 'autotrade_(replay|backtest)' || echo "процессов бэктеста нет"
 cat "$D/switch.json" 2>/dev/null || echo "switch.json нет — модуль выключен («Старт» не нажимали)"
 journalctl -u whale-api --since "-2 day" --no-pager | grep '\[AUTO\]' | tail -n 20
@@ -494,12 +496,13 @@ find "$D/accounts" -maxdepth 2 \( -name 'key.*' -o -name live \) -printf '%m %u 
 find "$D/accounts" -name key.inbox -mmin +1 2>/dev/null | head   # ожидается пусто: входящий ключ служба стирает сразу
 ```
 
-Ожидается: `autotrade_data/` и `live/` — 700 (служба закрывает их сама при
-каждом запуске), `accounts.json`, `switch.json`, `kept_removed.json` — 600
+Ожидается: `autotrade_data/`, `live/` и `accounts/` — 700 (служба закрывает
+их сама при каждом запуске), `accounts.lock` — 600 (API закрывает при
+следующем добавлении или «Старте» друга), `accounts.json`, `switch.json`, `kept_removed.json` — 600
 (API пишет их так с 05.12; старые 644 закроются при следующей записи —
 «Старт», «Стоп», добавление друга), файлы состояния и сделок — 600, `key.vault` и
-`key.next` — 600; учёт бюджетов (`hl_budget.json`, `okx_budget.json`) — 660
-или 600 (если API под другим пользователем и не может их открыть — в его
+`key.next` — 600; учёт бюджетов (`hl_budget.json`, `okx_budget.json`) — 660,
+640 или 600 (если API под другим пользователем и не может их открыть — в его
 журнале строка «общий учёт … недоступен»: доложить). Содержимое ключей не
 открывать.
 
