@@ -5,7 +5,7 @@
 ключей, без денег.
 
 Проверяется: подпись запросов OKX и поиск адреса ключа; отбор трейдеров;
-вход по рынку (цена не хуже «его вход ± 0,6 %»), ожидание цены 2 часа за
+вход по рынку (цена не хуже «его вход ± 0,7 %»), ожидание цены 2 часа за
 всеми трейдерами; размер по его ликвидации, плечо 10×; доливки и частичные
 закрытия вслед за ним, выход целиком (закрыл, развернул, 90 %); зеркало
 раз в 30 секунд по Hyperliquid; выход по рынку только своего объёма, повтор
@@ -476,7 +476,7 @@ class TradeTest(Base):
     """Вход по сигналу копирования и общие правила счёта."""
 
     def test_entry_size_leverage_and_account_reads(self) -> None:
-        """Вход: по рынку (цена не хуже «его вход × 1,006»), 50 контрактов,
+        """Вход: по рынку (цена не хуже «его вход × 1,007»), 50 контрактов,
         изолированная маржа, плечо 10;
         позиции счёта — все виды (без фильтра), во вкладку — только бумага и
         итог; ручная позиция владельца на другой бумаге входу не мешает."""
@@ -537,7 +537,7 @@ class TradeTest(Base):
 
     def test_short_in_long_short_mode_and_pepe_scale(self) -> None:
         """Шорт kPEPE (на Hyperliquid 1 kPEPE = 1000 PEPE, цена 0,01): режим
-        long/short — posSide short; вход по рынку (цена не ниже его входа ÷ 1000 × 0,994); размер
+        long/short — posSide short; вход по рынку (цена не ниже его входа ÷ 1000 × 0,993); размер
         — его плечо 0,5 (2 500 000 kPEPE × 0,01 / 50 000) от 20 000 — 10 000 $ =
         100 контрактов по 100 $."""
         self.ex = FakeOkx("long_short_mode")
@@ -752,7 +752,7 @@ class ExitTest(Base):
 
 
 class EntryOrderTest(Base):
-    """Ордер входа — рыночный (цена OKX не хуже 0,6 % от его входа): исполнен
+    """Ордер входа — рыночный (цена OKX не хуже 0,7 % от его входа): исполнен
     — позиция; ещё исполняется — ждём; биржа сняла с частью — позиция на
     исполненную часть, без сделки — входа нет."""
 
@@ -776,7 +776,7 @@ class EntryOrderTest(Base):
             e = self.entry()
             self.assertEqual((e["ordType"], e.get("px"), e["side"]), ("market", None, "buy" if side == "B" else "sell"))
             self.assertEqual((self.state()["entering"]["last"], self.state()["entering"]["ordered"]), (now, e["sz"]))
-            self.assertTrue(any("по рынку" in x and f"цена {now:.6g}" in x and "не хуже 0.6 %" in x for x in self.state()["events"]))
+            self.assertTrue(any("по рынку" in x and f"цена {now:.6g}" in x and "не хуже 0.7 %" in x for x in self.state()["events"]))
             e.update(state="filled", accFillSz="50", avgPx="100000", fillTime=str(T0))
             self.ex.pos = [{"instId": "BTC-USDT-SWAP", "pos": "50" if side == "B" else "-50", "posSide": "net",
                             "avgPx": "100000", "markPx": "100000"}]
@@ -1470,10 +1470,10 @@ class DefaultsTest(Base):
                  "COPY_POLL_SEC", "COPY_WAIT_MS", "MATCH_TOL", "OPENS_KEEP", "SCAN_SEC")
         got = {x.id: ast.literal_eval(n.value) if isinstance(n.value, ast.Constant) else ast.unparse(n.value)
                for n in tree.body if isinstance(n, ast.Assign) for x in n.targets if isinstance(x, ast.Name) and x.id in names}
-        self.assertEqual(got, {"MAX_OPEN": 3, "OPENS_KEEP": 12, "COPY_CHASE": 0.006, "COPY_MIN_STEP": 0.05,
+        self.assertEqual(got, {"MAX_OPEN": 3, "OPENS_KEEP": 12, "COPY_CHASE": 0.007, "COPY_MIN_STEP": 0.05,
                                "MAKER_WAIT_MS": 20000, "LEVERAGE": "core.COPY_MAX_LEV", "MARGIN_FRAC": 0.05, "COPY_POLL_SEC": 30,
                                "COPY_WAIT_MS": "10 * 60000", "MATCH_TOL": 0.1, "SCAN_SEC": 12},
-                         "копирование трейдеров: 3 стойла, вход по рынку не хуже 0,6 %, ждём 10 минут, опрос — "
+                         "копирование трейдеров: 3 стойла, вход по рынку не хуже 0,7 %, ждём 10 минут, опрос — "
                          "пять трейдеров в минуту (правила владельца 05.12.2026); выхода по времени нет")
         self.assertEqual(lv.core.COPY_MAX_LEV, 10)
         with open(lv.core.__file__, encoding="utf-8") as f:
@@ -1926,7 +1926,7 @@ class CopyTest(Base):
                              "по часам: в минуту m — номер m mod 3")
             self.assertEqual((self.market_orders(), tr.watch), ([], {}), "позиции первого опроса — не сигнал")
             book["0xu"] = [("BTC", "0.5", "0", "10", "5000")]   # открыл BTC: 25 % капитала при 10×
-            self.ex.last["BTC-USDT-SWAP"] = 101_000.0             # цена хуже 0,6 % — ждём
+            self.ex.last["BTC-USDT-SWAP"] = 101_000.0             # цена хуже 0,7 % — ждём
             while not tr.watch and len(self.hl_calls) < 40:
                 self.step(tr, 20_000)
             self.assertEqual((list(tr.watch), self.market_orders()), ([("BTC", 1, "0xu")], []))
@@ -2199,24 +2199,24 @@ class CopyTest(Base):
         self.assertTrue(any("урезано до 0.1 % суточного оборота монеты 3.0 млн $" in e for e in self.state()["events"]))
         self.assertEqual((lv.core.MIN_VOLUME_USD, lv.core.MAX_VOLUME_SHARE), (3_000_000, 0.001))
 
-    def test_entry_not_worse_than_his_by_0_6_pct(self) -> None:
-        """Правило владельца 05.12.2026 (было 0,8 %, потом 0,5 %): цена хуже его входа больше чем на
-        0,6 % — ждём; вернулась — входим рыночным ордером; лучше его входа —
+    def test_entry_not_worse_than_his_by_0_7_pct(self) -> None:
+        """Правило владельца 07.12.2026 (было 0,8 %, потом 0,5 %, 0,6 %): цена хуже его входа больше чем на
+        0,7 % — ждём; вернулась — входим рыночным ордером; лучше его входа —
         входим сразу; шорт — зеркально; цена вернулась позже 10 минут — нет."""
         tr = self.go()
         self.ex.last["BTC-USDT-SWAP"] = 101_000.0
         self.his("0xt", "BTC", 0, 0.5, "B", 100_000.0, ago=MIN)
         tr.step()
         self.assertEqual((self.market_orders(), self.state()["last_skip"]["code"]), ([], "chase"))
-        self.assertIn("хуже входа трейдера 100000 больше чем на 0.6 %", self.state()["last_skip"]["why"])
-        self.ex.last["BTC-USDT-SWAP"] = 100_650.0      # +0,65 % — ещё ждём
+        self.assertIn("хуже входа трейдера 100000 больше чем на 0.7 %", self.state()["last_skip"]["why"])
+        self.ex.last["BTC-USDT-SWAP"] = 100_750.0      # +0,75 % — ещё ждём
         self.step(tr)
         self.assertEqual(self.market_orders(), [])
-        self.ex.last["BTC-USDT-SWAP"] = 100_600.0      # ровно +0,6 % — можно
+        self.ex.last["BTC-USDT-SWAP"] = 100_700.0      # ровно +0,7 % — можно
         self.step(tr)
         [m] = self.market_orders()
         self.assertEqual((m["side"], m["ordType"], m.get("px")), ("buy", "market", None))
-        self.assertTrue(any("(не хуже 0.6 % от входа трейдера; стойло 1: изолированная маржа" in e for e in self.state()["events"]))
+        self.assertTrue(any("(не хуже 0.7 % от входа трейдера; стойло 1: изолированная маржа" in e for e in self.state()["events"]))
         for last, ago, want in ((99_000.0, MIN, 1), (101_000.0, 11 * MIN, 0)):
             self.ex = FakeOkx()
             os.remove(self.db)
@@ -2231,7 +2231,7 @@ class CopyTest(Base):
         shutil.rmtree(os.path.join(self.dir, "live"))
         tr = self.go()
         self.his("0xt", "BTC", 0, 0.5, "A", 100_000.0, ago=MIN)
-        for last, want in ((99_350.0, []), (99_400.0, ["sell"])):     # шорт: не ниже его входа × 0,994
+        for last, want in ((99_250.0, []), (99_300.0, ["sell"])):     # шорт: не ниже его входа × 0,993
             self.ex.last["BTC-USDT-SWAP"] = last
             self.step(tr)
             self.assertEqual([o["side"] for o in self.market_orders()], want, last)
