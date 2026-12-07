@@ -215,9 +215,6 @@ MUTS = [
     ('or (w in self.leaders and profiles.get(w, {}).get("rules") != rules)', 'or False', "профиль: фильтр изменился — у сохранённых снова"),
     ('or (w in self.leaders and profiles.get(w, {}).get("rules") != rules)', 'or (profiles.get(w, {}).get("rules") != rules)',
      "профиль: фильтр изменился — у прежних кандидатов не снова (раз в сутки)"),
-    ('    return bool(c) and not c.startswith("@") and "/" not in c', '    return bool(c) and "/" not in c', "фьючерсные сделки: спот «@…» — не в счёт"),
-    ('    return bool(c) and not c.startswith("@") and "/" not in c', '    return bool(c) and not c.startswith("@")', "фьючерсные сделки: спот «…/…» — не в счёт"),
-    ('    return bool(c) and not c.startswith("@") and "/" not in c', '    return not c.startswith("@") and "/" not in c', "фьючерсные сделки: без бумаги — не в счёт"),
     ('    fills = perp_fills(rows)\n', '    fills = _rows(rows)\n', "последние сделки профиля — только фьючерсные"),
     ('"plus": round(sum(x for x in closes if x > 0), 2)', '"plus": round(sum(closes), 2)', "профиль: сумма плюсов"),
     ('"minus": round(-sum(x for x in closes if x < 0), 2)', '"minus": round(-sum(closes), 2)', "профиль: сумма минусов"),
@@ -229,7 +226,8 @@ MUTS = [
     ('        if t <= 0 or t < nxt or (t == nxt and tid in edge):', '        if t < nxt or (t == nxt and tid in edge):', "история: сделка без времени — мимо"),
     ('        if t <= 0 or t < nxt or (t == nxt and tid in edge):', '        if t <= 0 or t < nxt:', "история: на стыке страниц — без повторов"),
     ('            new_next, new_edge = t, set()\n        if t == new_next:', '            new_next = t\n        if t == new_next:', "история: стык — только сделки последней миллисекунды"),
-    ('        if not is_perp(f):\n            continue', '        if False:\n            continue', "история: спот — не в счёт"),
+    ('        if not perp_fill(f):\n            continue', '        if False:\n            continue', "история: спот — не в счёт"),
+    ('    return core.is_perp(_txt(f.get("coin"), 40))', '    return True', "сделки профиля и истории — только фьючерсные"),
     ('            closes, wins = closes + 1, wins + (c > 0)', '            closes, wins = closes + 1, wins + 1', "история: в плюс — только плюсовые"),
     ('            plus, minus = (plus + c, minus) if c > 0 else (plus, minus - c)', '            plus, minus = (plus + c, minus)', "история: минусы — отдельно"),
     ('    if full and new_next == nxt:', '    if False:', "история: страница в одну миллисекунду — не зациклиться"),
@@ -465,6 +463,9 @@ MUTS = [
 ]
 
 CORE_MUTS = [
+    ('    return bool(coin) and not coin.startswith("@") and "/" not in coin', '    return bool(coin) and "/" not in coin', "фьючерс: спот «@…» — нет"),
+    ('    return bool(coin) and not coin.startswith("@") and "/" not in coin', '    return bool(coin) and not coin.startswith("@")', "фьючерс: спот «…/…» — нет"),
+    ('    return bool(coin) and not coin.startswith("@") and "/" not in coin', '    return not coin.startswith("@") and "/" not in coin', "фьючерс: без имени — нет"),
     ('    ok = bool(OKX_PATH.fullmatch(ep))', '    ok = True', 'учёт OKX: пустой и чужой путь — без записи'),
     ('        cell[1] += 1\n', '', 'учёт OKX: запрос службы — её столбец'),
     ('    return {"auto_at": now_ms, "ep": keep}, ok', '    return {"auto_at": 0, "ep": keep}, ok', 'учёт OKX: признак жизни — в запись'),

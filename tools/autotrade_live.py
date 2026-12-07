@@ -100,10 +100,13 @@ AUTOTRADE_VAULT_KEY из /etc/whale-autotrade.env — он есть только
 «Старт»/«Стоп» (accounts/<id>/switch.json) и своё состояние
 (accounts/<id>/live). Ключ с правом вывода — не принимается.
 
-Состояние — в каталоге модуля (WT_AUTOTRADE_DIR/live): state.json (для
+Состояние счёта — в каталоге модуля (WT_AUTOTRADE_DIR/live): state.json (для
 вкладки; там же позиции сохранённых с прошлого опроса), trades.jsonl
-(закрытые сделки), live.log.
-Ключи туда не пишутся.
+(закрытые сделки), live.log. Общее на все счета — в самом каталоге:
+kept.json (сохранённые), profiles.json (профили трейдеров с Hyperliquid),
+perp_history.json (их фьючерсы за весь период — рейтинг), last_trades.json
+(последняя сделка трейдера), service.json (служба жива), hl_budget.json и
+okx_budget.json (общий учёт запросов). Ключи туда не пишутся.
 
     python3 tools/autotrade_live.py --db ~/WhaleScanner/hyperliquid.db
 """
@@ -1293,7 +1296,9 @@ class Trader:
         self.scan_pos: dict[str, dict[str, Decimal]] = {
             w: {c: Decimal(v) for c, v in p.items()} for w, p in self.st["scan_pos"].items()}
         self.scan_out: list[tuple[str, int, str]] = []       # ждущие сигналы, чей трейдер уже вышел (снять)
-        self.leaders: dict[str, list[float]] = {}   # трейдеры на сутки: кошелёк → итоги core.trader_results
+        # Сохранённые трейдеры — торгуем только с ними: кошелёк → [сделок, в плюс, итог…]
+        # (его итоги отбора за 30 дней, если он в отборе; иначе — наши сделки с ним).
+        self.leaders: dict[str, list[float]] = {}
         self.leaders_day = -1                       # сутки (UTC), на которые отобраны
         self.picked: dict[str, list[float]] = {}    # отобранные фильтрами на эти сутки
         self.kept: Kept | None = None               # сохранённые трейдеры (общие на все счета службы)
@@ -1364,7 +1369,6 @@ class Trader:
                 used.add(op["slot"])
         if not isinstance(st.get("entering"), dict):
             st.pop("entering", None)
-        st.pop("fee_rate", None)   # комиссии счёта для бэктеста — бэктест удалён
         st["scan_pos"] = scan_base(st.get("scan_pos"))
         st["error"] = st["error"] if isinstance(st.get("error"), str) else ""
         return st
@@ -2407,8 +2411,8 @@ class Trader:
                 continue
             seen.add(key)
             out.append(s)
-        out.sort(key=lambda s: (-self.leaders.get(s["wallet"], [1.0, 0.0])[1] / max(1.0, self.leaders.get(s["wallet"], [1.0, 0.0])[0]),
-                                -self.leaders.get(s["wallet"], [0.0])[0]))
+        out.sort(key=lambda s: (-self.leaders[s["wallet"]][1] / max(1.0, self.leaders[s["wallet"]][0]),
+                                -self.leaders[s["wallet"]][0]))
         return out
 
     def refresh_leaders(self) -> None:
@@ -3295,16 +3299,15 @@ def profile_portfolio(rows: object) -> dict[str, dict[str, float]]:
                    "vlm": round(num(r[1].get("vlm")), 2)} for r in ok[:12]}
 
 
-def is_perp(f: dict[str, Any]) -> bool:
-    """Фьючерсная сделка (основная площадка и xyz); спот — «@…» и «…/…» — нет
-    (правило владельца 06.12.2026: «спот не интересует»)."""
-    c = _txt(f.get("coin"), 40)
-    return bool(c) and not c.startswith("@") and "/" not in c
+def perp_fill(f: dict[str, Any]) -> bool:
+    """Фьючерсная сделка (core.is_perp: основная площадка и xyz; спот — «@…»
+    и «…/…» — нет; правило владельца 06.12.2026: «спот не интересует»)."""
+    return core.is_perp(_txt(f.get("coin"), 40))
 
 
 def perp_fills(rows: object) -> list[dict[str, Any]]:
     """Фьючерсные сделки из ответа userFills/userFillsByTime."""
-    return [f for f in _rows(rows) if is_perp(f)]
+    return [f for f in _rows(rows) if perp_fill(f)]
 
 
 def profile_fills(rows: object) -> dict[str, Any]:
@@ -3355,7 +3358,7 @@ def hist_page(h: object, fills: object, now: int) -> dict[str, Any]:
             new_next, new_edge = t, set()
         if t == new_next:
             new_edge.add(tid)
-        if not is_perp(f):
+        if not perp_fill(f):
             continue   # спот — время двигает, в историю не идёт
         first = min(first, t) if first > 0 else t
         c = num(f.get("closedPnl"))
