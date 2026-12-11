@@ -402,6 +402,13 @@ class OwnerAndMainTest(base.Base):
         os.makedirs(os.path.join(self.dir, "live", "sub"))   # не файл — права не трогаем
         for d in (self.dir, os.path.join(self.dir, "live")):
             os.chmod(d, 0o755)   # noqa: S103 — как ставила прежняя установка (проверка, что служба закроет)
+        switches = [os.path.join(self.dir, "switch.json"), os.path.join(self.dir, "accounts", "0a1b2c3d", "switch.json")]
+        os.makedirs(os.path.join(self.dir, "accounts", "0a1b2c3d"), exist_ok=True)
+        os.makedirs(os.path.join(self.dir, "accounts", "не-счёт"), exist_ok=True)
+        for sw in switches:
+            with open(sw, "w", encoding="utf-8") as f:
+                f.write('{"on": false}')
+            os.chmod(sw, 0o644)   # как писала прежняя версия
         tr = mock.Mock(st={})
         tr.step.side_effect = RuntimeError("шаг упал")
         friends = mock.Mock()
@@ -435,6 +442,9 @@ class OwnerAndMainTest(base.Base):
             self.assertGreater(json.load(f)["auto_at"], 0, "признак жизни службы — в общем учёте Hyperliquid")
         for d in (self.dir, os.path.join(self.dir, "live")):
             self.assertEqual(os.stat(d).st_mode & 0o777, 0o700, f"{d}: каталог модуля — только владельцу")
+        for sw in switches:
+            self.assertEqual(os.stat(sw).st_mode & 0o777, 0o600, f"{sw}: «Старт»/«Стоп» — только владельцу")
+        self.assertEqual(lv.glob_switches(os.path.join(self.dir, "нет")), [], "счетов друзей нет — нечего")
         with open(os.path.join(self.dir, core.OKX_BUDGET_FILE), encoding="utf-8") as f:
             self.assertEqual(json.load(f), {"auto_at": mock.ANY, "ep": {}}, "и в учёте OKX — без записи запроса")
         self.assertEqual(core.okx_budget_path, os.path.join(self.dir, core.OKX_BUDGET_FILE))
@@ -1000,7 +1010,6 @@ class DroppedTraderTest(base.Base):
         for _ in range(20):
             self.step(tr, 86_400_000)       # 20 суток — он держит
         self.assertEqual((len(self.market_orders()), self.open()["size"]), (n, 50.0), "выхода по времени нет")
-        self.assertGreater(lv.core.TRADER_MAX_HOLD_MS, 0)
         self.his("0xt", "BTC", 0.5, 0.5, "A", 100_000.0)   # вышел — и мы
         self.step(tr)
         self.assertIsNone(self.open())

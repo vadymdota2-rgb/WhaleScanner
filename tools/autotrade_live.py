@@ -3504,6 +3504,15 @@ def scan_base(raw: object) -> dict[str, dict[str, str]]:
     return out
 
 
+def glob_switches(data_dir: str) -> list[str]:
+    """«Старт»/«Стоп» счетов друзей: accounts/<id>/switch.json."""
+    try:
+        return sorted(os.path.join(e.path, "switch.json") for e in os.scandir(os.path.join(data_dir, "accounts"))
+                      if e.is_dir(follow_symlinks=False) and ACCOUNT_ID.fullmatch(e.name))
+    except OSError:
+        return []
+
+
 def mtimes(paths: list[str]) -> list[float]:
     return [os.path.getmtime(p) if os.path.exists(p) else 0.0 for p in paths]
 
@@ -3588,6 +3597,10 @@ def main(argv: list[str] | None = None) -> int:
         os.chmod(live_dir, 0o700)
     with contextlib.suppress(OSError):  # каталог счетов друзей (API создавал его 755) — тоже
         os.chmod(os.path.join(a.dir, "accounts"), 0o700)
+    # «Старт»/«Стоп» свой и друзей (прежняя запись — 644): только владельцу.
+    for sw in [os.path.join(a.dir, "switch.json"), *glob_switches(a.dir)]:
+        with contextlib.suppress(OSError):
+            os.chmod(sw, 0o600)
     with contextlib.suppress(OSError):  # созданные до umask — тоже только владельцу
         for e in os.scandir(live_dir):
             if e.is_file(follow_symlinks=False):

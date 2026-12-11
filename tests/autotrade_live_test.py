@@ -1488,7 +1488,7 @@ class DefaultsTest(Base):
                  if isinstance(x, ast.Name) and (x.id.startswith(("LEADER_", "TRADER_", "COPY_")))}
         self.assertEqual(rules, {"LEADER_DAYS": "180", "TRADER_MIN_POSITIONS": "25", "TRADER_MIN_AGE_DAYS": "60",
                                  "TRADER_ACTIVE_DAYS": "14", "TRADER_SHORT_MS": "20 * 60000", "TRADER_SHORT_PCT": "50",
-                                 "TRADER_MIN_EDGE_PCT": "0.3", "TRADER_MAX_HOLD_MS": "14 * 24 * 3600000",
+                                 "TRADER_MIN_EDGE_PCT": "0.3",
                                  "TRADER_MAX_LOSS_PCT": "25", "TRADER_AVGDOWN_PART": "3", "TRADER_DEPOSIT_PCT": "25",
                                  "TRADER_MAX_DEPOSITS": "2", "TRADER_MAX_TURNOVER": "50", "TRADER_MIN_PF": "1.5",
                                  "TRADER_MIN_DSR": "50", "TRADER_TWIN_CORR": "0.6", "COPY_CLOSE_PCT": "90",
@@ -1590,29 +1590,29 @@ class CopyTest(Base):
                  "liq": t(liq=1), "bomb": t(worst=0.2501), "worst25": t(worst=0.25), "avgdown": t(down=10), "down9": t(down=9),
                  "dep3": t(dep=3), "dep2": t(dep=2), "robot": t(turn=450_001.0), "turn": t(turn=450_000.0),
                  "noacct": t(acct=0.0), "pf": t(plus=1.4, minus=1.0), "pf15": t(plus=1.5, minus=1.0),
-                 "noplus": t(plus=0.0, minus=0.0), "dsr49": t(dsr=0.49), "dsr50": t(dsr=0.5)}
+                 "noplus": t(plus=0.0, minus=0.0), "dsr49": t(dsr=0.49), "dsr50": t(dsr=0.5),
+                 "opens": t(pos=0, plus=0.0, minus=0.0)}   # одни открытия — не «с закрытиями»
         self.assertEqual(sorted(lv.core.pick_traders(cases, 0)),
-                         sorted(["age60", "dep2", "down9", "dsr50", "edge", "last14", "ok", "pf15", "pos25", "short14", "turn",
-                                    "worst25"]),
+                         sorted(["age60", "dep2", "down9", "dsr50", "edge", "last14", "long", "ok", "pf15", "pos25", "short14",
+                                    "turn", "worst25"]),
                          "правила 11.12.2026 — каждое точно на пороге: 25 позиций, 60 дней, 14 дней, меньше половины коротких, "
-                         "ход от 0,3 %, 14 дней держит, без ликвидаций, убыток позиции до 25 %, доливы в минус реже трети, "
+                         "ход от 0,3 %, долгие позиции — можно (правило снято 11.12.2026), без ликвидаций, убыток позиции до 25 %, доливы в минус реже трети, "
                          "пополнения до 2, оборот до 50 капиталов в сутки (капитал известен), профит-фактор от 1,5, умение от 50 %")
         funnel = lv.core.trader_funnel(cases, 0)
         self.assertEqual(funnel["steps"], [["все кошельки с закрытиями", 28], ["от 25 закрытых позиций за 180 дней", 27],
                                            ["торгует от 60 дней", 26], ["торговал за последние 14 дней", 25],
                                            ["не скальпер: позиций короче 20 минут — меньше 50 %", 24],
-                                           ["запас на опоздание: ход в его пользу от 0,3 % за позицию".replace("0,3", "0.3"), 22],
-                                           ["позиции не дольше 14 дней", 21], ["без ликвидаций", 20],
-                                           ["убыток позиции не больше 25 % капитала", 19],
-                                           ["не усредняет убытки: доливал в минус реже чем в каждой третьей позиции", 18],
-                                           ["пополнял счёт в убытке не больше 2 раз", 17],
-                                           ["оборот не больше 50 капиталов в сутки", 15], ["профит-фактор от 1.5", 13],
-                                           ["умение доказано: дефлированный Шарп от 50 %", 12]],
+                                           ["запас на опоздание: ход в его пользу от 0.3 % за позицию", 22],
+                                           ["без ликвидаций", 21], ["убыток позиции не больше 25 % капитала", 20],
+                                           ["не усредняет убытки: доливал в минус реже чем в каждой третьей позиции", 19],
+                                           ["пополнял счёт в убытке не больше 2 раз", 18],
+                                           ["оборот не больше 50 капиталов в сутки", 16], ["профит-фактор от 1.5", 14],
+                                           ["умение доказано: дефлированный Шарп от 50 %", 13]],
                          "по шагам — сколько прошло правило и все прежние; последний — отобранные")
-        self.assertEqual(funnel["without"], [["торгует от 60 дней", 13], ["без ликвидаций", 13],
-                                             ["убыток позиции не больше 25 % капитала", 13],
-                                             ["не усредняет убытки: доливал в минус реже чем в каждой третьей позиции", 13],
-                                             ["пополнял счёт в убытке не больше 2 раз", 13], ["профит-фактор от 1.5", 14]],
+        self.assertEqual(funnel["without"], [["торгует от 60 дней", 14], ["без ликвидаций", 14],
+                                             ["убыток позиции не больше 25 % капитала", 14],
+                                             ["не усредняет убытки: доливал в минус реже чем в каждой третьей позиции", 14],
+                                             ["пополнял счёт в убытке не больше 2 раз", 14], ["профит-фактор от 1.5", 15]],
                          "без одного правила «залётных» — сколько было бы (noplus не прошёл бы и так: ни плюсов, ни умения — нет)")
         self.assertEqual(lv.core.position_after(None, "1", "B"), None)
         self.assertEqual(lv.core.position_after(0, "x", "B"), None)
@@ -1682,8 +1682,9 @@ class CopyTest(Base):
             self.assertEqual(core.copy_size(1_000.0, notional, 5, acct, cross=True), (0.0, 10), (notional, acct))
 
     def test_selection_from_db(self) -> None:
-        """Отбор из базы: позиция 14 дней и 1 ч — не трейдер дня; забаненный бот — нет;
-        позиции по минуте — скальпер (копия не успеет); по 2 часа с ходом +1 % — да."""
+        """Отбор из базы: забаненный бот — нет; позиции по минуте — скальпер
+        (копия не успеет); по 2 часа с ходом +1 % — да, и с одной позицией на
+        14 дней и 1 ч — тоже (правило «не дольше 14 дней» снято 11.12.2026)."""
         make_db(self.db, [])
         tr = self.trader()
         self.picked("0xt")
@@ -1703,8 +1704,10 @@ class CopyTest(Base):
         self.on()
         tr.step()
         st = self.state()["leaders"]
-        self.assertEqual((st["count"], [w["wallet"] for w in st["top"]]), (1, ["0xt"]), "скальпер, бот и долгая позиция — нет")
-        self.assertEqual((st["top"][0]["trades"], st["top"][0]["wins"], st["top"][0]["hold_h"]), (30, 30, 2.0))
+        self.assertEqual((st["count"], sorted(w["wallet"] for w in st["top"])), (2, ["0xlong", "0xt"]), "скальпер и бот — нет")
+        tops = {w["wallet"]: w for w in st["top"]}
+        self.assertEqual((tops["0xt"]["trades"], tops["0xt"]["wins"], tops["0xt"]["hold_h"]), (30, 30, 2.0))
+        self.assertEqual(tops["0xlong"]["hold_h"], 337.0, "держал 337 ч — можно")
 
     def test_copy_size_lev_and_follow(self) -> None:
         """Трейдер: лонг 0,5 BTC по 100 000 при плече 10 и капитале 20 000 —
@@ -2659,6 +2662,16 @@ class GeniusTest(Base):
         solo = {"a": vec()}
         core.score(solo, {"a": skill}, {}, start)
         self.assertGreater(solo["a"][21], 0.5, "один кандидат — планка 0; BTC нет — беты нет")
+        late = [0.01 if d % 2 else -0.004 for d in range(30)]
+        young = {"a": vec()}
+        flat = {d: (d * day, 30000.0) for d in range(start // day - 30, start // day)}   # база — 30 суток, BTC стоит
+        core.score(young, {"a": dict(zip(range(start // day - 30, start // day), late, strict=True))}, flat, start)
+        m, sd, _sk, _ku = core.moments(late)
+        self.assertAlmostEqual(young["a"][20], m / sd, msg="сутки до начала базы — не нули: окно — с первой цены BTC")
+        one = {"a": vec()}
+        core.score(one, {"a": {start // day - 1: 0.01, start // day - 2: -0.002}}, {start // day - 1: (0, 1.0)}, start)
+        m, sd, _sk, _ku = core.moments([-0.002, 0.01])
+        self.assertAlmostEqual(one["a"][20], m / sd, msg="база — сутки: окно не короче двух суток")
         self.assertEqual((core.moments([]), core.moments([2.0]), core.moments([1.0, 1.0])),
                          ((0.0, 0.0, 0.0, 3.0), (2.0, 0.0, 0.0, 3.0), (1.0, 0.0, 0.0, 3.0)))
         self.assertEqual((core.corr([1.0, 1.0], [1.0, 2.0]), core.sr_bar([0.3])), (0.0, 0.0))
@@ -2668,6 +2681,11 @@ class GeniusTest(Base):
 
     def test_background_selection_pending_ready_and_failure(self) -> None:
         make_db(self.db, [(1, "0xopen", "ETH", 1, self.day - MIN, 0, "1")])   # одни открытия — не «с закрытиями»
+        con = sqlite3.connect(self.db)
+        con.execute("INSERT INTO hl_fills(tid, wallet, coin, dir_code, ts, notional_nanos, sz, start_pos_nanos, side, px) "
+                    "VALUES (2, '0xbtc', 'BTC', 1, ?, 0, '1', 0, 'B', '30000')", (self.day - 3 * lv.core.DAY_MS,))
+        con.commit()
+        con.close()
         self.picked("0xt", save=False)
         start = self.day
         sig = lv.Signals(self.db, background=True)
@@ -2678,6 +2696,8 @@ class GeniusTest(Base):
         self.assertEqual((sorted(picked), wallets), (["0xt"], 1))
         self.assertEqual(funnel["steps"][-1][1], 1)
         self.assertEqual((sig.twins(start), sig.twins(start + lv.core.DAY_MS)), ({}, {}))
+        self.assertEqual(sig._btc, {start // lv.core.DAY_MS - 3: (self.day - 3 * lv.core.DAY_MS, 30000.0)},
+                         "цена BTC той же базы — для беты в умении")
         gate = threading.Event()
         slow = lv.Signals(self.db, background=True)
         with mock.patch.object(slow, "_leaders_now", side_effect=lambda s: gate.wait(30) and None):
@@ -2698,7 +2718,7 @@ class GeniusTest(Base):
                 bad.leaders(start)
             self.assertNotIsInstance(e.exception, lv.Pending)
             self.assertIn("нет базы бота", str(e.exception))
-        with mock.patch.object(lv.time, "monotonic", return_value=lv.time.monotonic() + lv.LEADER_RETRY_SEC + 1), \
+        with mock.patch.object(lv.time, "monotonic", return_value=lv.time.monotonic() + 301), \
                 self.assertRaises(lv.Pending):
             bad.leaders(start)   # прошло 5 минут — снова в фоне
         self.join(bad)

@@ -102,7 +102,8 @@ def okx_candidate(coin: str) -> tuple[str, float]:
 # - нет запаса на опоздание — средний ход цены в его пользу за позицию (от его
 #   средней входа до средней выхода) меньше TRADER_MIN_EDGE_PCT %: минута
 #   опоздания и комиссии съедают около 0,15–0,2 %;
-# - позиции дольше TRADER_MAX_HOLD_MS (правило владельца 06.12.2026);
+# - (правило «позиции не дольше 14 дней» снято 11.12.2026: на полугодии хоть
+#   одна долгая позиция есть почти у всех; копия держит, сколько держит он);
 # - ликвидации — хоть одна;
 # - «бомба» — убыток одной позиции больше TRADER_MAX_LOSS_PCT % его капитала
 #   при её открытии;
@@ -129,7 +130,6 @@ TRADER_ACTIVE_DAYS = 14
 TRADER_SHORT_MS = 20 * 60_000
 TRADER_SHORT_PCT = 50
 TRADER_MIN_EDGE_PCT = 0.3
-TRADER_MAX_HOLD_MS = 14 * 24 * 3_600_000   # правило владельца 06.12.2026 (было 7, потом 10 дней)
 TRADER_MAX_LOSS_PCT = 25
 TRADER_AVGDOWN_PART = 3
 TRADER_DEPOSIT_PCT = 25
@@ -312,7 +312,6 @@ def trader_rules(start: int) -> list[tuple[str, bool, Callable[[list[float]], bo
              lambda r: 100 * r[14] < TRADER_SHORT_PCT * r[12]),
             (f"запас на опоздание: ход в его пользу от {TRADER_MIN_EDGE_PCT:g} % за позицию", False,
              lambda r: r[16] > 0 and 100 * r[15] >= TRADER_MIN_EDGE_PCT * r[16]),
-            (f"позиции не дольше {TRADER_MAX_HOLD_MS // DAY_MS} дней", False, lambda r: r[3] <= TRADER_MAX_HOLD_MS),
             ("без ликвидаций", True, lambda r: r[6] == 0),
             (f"убыток позиции не больше {TRADER_MAX_LOSS_PCT} % капитала", True, lambda r: 100 * r[17] <= TRADER_MAX_LOSS_PCT),
             ("не усредняет убытки: доливал в минус реже чем в каждой третьей позиции", True,
@@ -384,7 +383,10 @@ def score(res: dict[str, list[float]], daily: dict[str, dict[int, float]], btc: 
     планка — по прошедшим все прочие. → близнецы {кошелёк: на кого из
     стоящих выше похож}."""
     rules = trader_rules(start)[:-1]
-    span = range(start // DAY_MS - LEADER_DAYS, start // DAY_MS)
+    # Сутки — только те, за которые в базе есть данные (первая цена BTC): база
+    # моложе окна — без нулей до её начала (они искажают оценку); не меньше двух.
+    lo, hi = start // DAY_MS - LEADER_DAYS, start // DAY_MS
+    span = range(max(lo, min(min(btc, default=lo), hi - 2)), hi)
     px = {d: v[1] for d, v in btc.items()}
     b = [px[d] / px[d - 1] - 1 if px.get(d) and px.get(d - 1) else 0.0 for d in span]
     mb = statistics.fmean(b)
