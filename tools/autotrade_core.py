@@ -13,6 +13,7 @@ import os
 import re
 import sqlite3
 import ssl
+import statistics
 import time
 import urllib.request
 from collections.abc import Callable, Iterable
@@ -83,47 +84,62 @@ def okx_candidate(coin: str) -> tuple[str, float]:
     return (OKX_ALIASES.get(base, base) if ":" in coin else base), 1.0
 
 
-# Трейдеры для копирования (правила владельца 29.11.2026) — кандидаты
-# торговли (торгуем только с сохранёнными владельцем, 06.12.2026). Отбор — как рейтинг Hyperliquid во вкладке
-# (Wallet-Tracker whale_api.load_perp_rank): сделка — каждая строка закрытия
-# (closed_pnl не 0, flat или код 3–7), плюсовая — closed_pnl > 0;
-# от TRADER_MIN_TRADES до TRADER_MAX_TRADES сделок (больше — бот), винрейт
-# от TRADER_WINRATE % — точно, без округления (97,9 % — нет, хоть во вкладке
-# и «98 %»; до 50 закрытий это значит — ни одного убытка), забаненные боты — нет.
-# Плюс стиль: ни одна его позиция не держалась дольше TRADER_MAX_HOLD_MS, и
-# сейчас нет открытой старше. Окно — LEADER_DAYS до начала суток (UTC), без
-# будущего; список — раз в сутки.
-# Против «залётных» (правило владельца 29.11.2026: «недавно торганул 6 раз в
-# плюс, а потом его ликвидировало»): торгует давно — первая сделка не позже
-# TRADER_MIN_AGE_DAYS до суток отбора; не одним заходом — полностью закрыл
-# от TRADER_MIN_POSITIONS позиций (заходы, а не строки: одна позиция, закрытая
-# пятью частями, — один заход; правило владельца 06.12.2026), и не в одни
-# сутки — в TRADER_MIN_DAYS разных (UTC): шесть плюсов за вечер — не стиль, а удача; ни одной ликвидации за окно; прибыль закрытий — не
-# меньше TRADER_MIN_PF × убытков (9 мелких плюсов не прячут один огромный минус).
-LEADER_DAYS = 30
-TRADER_MIN_TRADES = 5
-TRADER_MAX_TRADES = 200
-TRADER_WINRATE = 95   # правило владельца 06.12.2026 (было 99, потом 98): лучших отбирает владелец вручную
+# Трейдеры для копирования — кандидаты торговли (торгуем только с
+# сохранёнными владельцем, 06.12.2026). Правило владельца 11.12.2026 («отбор,
+# который бы сделал гений»): вопрос не «кто заработал больше всех», а «за кем
+# наша копия — с опозданием и комиссией — заработает и дальше». Окно —
+# LEADER_DAYS до начала суток (UTC), без будущего; список — раз в сутки; всё —
+# из базы бота (ни одного запроса к Hyperliquid). Позиция — заход от нуля до
+# нуля (или разворота), сколькими частями ни закрывалась бы.
+#
+# Отсев (trader_rules):
+# - мало истории — меньше TRADER_MIN_POSITIONS полностью закрытых позиций
+#   (меньше — ещё удача, а не умение);
+# - молодой — первая сделка окна позже TRADER_MIN_AGE_DAYS до суток отбора;
+# - бросил — последняя сделка раньше TRADER_ACTIVE_DAYS до суток отбора;
+# - скальпер — позиций короче TRADER_SHORT_MS TRADER_SHORT_PCT % и больше
+#   (копия через минуту не успеет);
+# - нет запаса на опоздание — средний ход цены в его пользу за позицию (от его
+#   средней входа до средней выхода) меньше TRADER_MIN_EDGE_PCT %: минута
+#   опоздания и комиссии съедают около 0,15–0,2 %;
+# - позиции дольше TRADER_MAX_HOLD_MS (правило владельца 06.12.2026);
+# - ликвидации — хоть одна;
+# - «бомба» — убыток одной позиции больше TRADER_MAX_LOSS_PCT % его капитала
+#   при её открытии;
+# - усредняет убытки — доливал в убыточную позицию (цена долива хуже его
+#   средней) в каждой TRADER_AVGDOWN_PART-й позиции и чаще;
+# - пополнял счёт, пока позиция в убытке, больше TRADER_MAX_DEPOSITS раз
+#   (капитал вырос на TRADER_DEPOSIT_PCT % от капитала при открытии — копия
+#   так не может: стойло не пополняется);
+# - робот или маркет-мейкер — оборот больше TRADER_MAX_TURNOVER его капиталов
+#   (на самой ранней сделке окна) в сутки; капитал неизвестен — не пройдено;
+# - профит-фактор (плюсы закрытий / минусы) ниже TRADER_MIN_PF;
+# - умение не доказано — дефлированный коэффициент Шарпа (score) ниже
+#   TRADER_MIN_DSR %: дневной доход (закрытия / его капитал) за окно за вычетом
+#   беты к BTC (рост рынка — не умение), с поправкой на асимметрию и толстые
+#   хвосты (Mertens, 2002) и на то, что лучших выбираем из многих (Bailey и
+#   López de Prado, 2014).
+# Порядок кандидатов — по нему же; похожий на кого-то выше (корреляция
+# дневного дохода больше TRADER_TWIN_CORR) — «близнец»: один трейдер с двойным
+# риском.
+LEADER_DAYS = 180
+TRADER_MIN_POSITIONS = 25
+TRADER_MIN_AGE_DAYS = 60
+TRADER_ACTIVE_DAYS = 14
+TRADER_SHORT_MS = 20 * 60_000
+TRADER_SHORT_PCT = 50
+TRADER_MIN_EDGE_PCT = 0.3
 TRADER_MAX_HOLD_MS = 14 * 24 * 3_600_000   # правило владельца 06.12.2026 (было 7, потом 10 дней)
-TRADER_MIN_AGE_DAYS = 14
-TRADER_MIN_DAYS = 2
-TRADER_MIN_POSITIONS = 2   # правила владельца 06.12.2026: заходы, а не строки закрытий; от 2 (было 3)
-TRADER_MIN_PF = 2.0
-# Не спасает позиции пополнениями (правило владельца 30.11.2026): его капитал
-# на Hyperliquid вырос на TRADER_DEPOSIT_PCT % и больше от капитала при
-# открытии позиции, пока эта позиция в убытке, — он докладывал деньги (копия
-# так не может: стойло не пополняется). «Пара — ок»: таких позиций за 30 дней
-# — не больше TRADER_MAX_DEPOSITS.
+TRADER_MAX_LOSS_PCT = 25
+TRADER_AVGDOWN_PART = 3
 TRADER_DEPOSIT_PCT = 25
 TRADER_MAX_DEPOSITS = 2
-# Доливов в убыточную позицию (усреднения) фильтр не считает — правило
-# владельца 06.12.2026: «вообще не нужный фильтр» (было: не больше 3 в позиции).
-# Доходность (правило владельца 03.12.2026: «фильтр по ROI»): итог его
-# закрытий за окно — не меньше TRADER_MIN_ROI % от его капитала на самой
-# ранней сделке окна. Винрейт 98 % на копейках от большого капитала — не тот,
-# за кем стоит идти: стойло — доля его капитала, и наш доход — его ROI.
-# Капитала нет (старые записи базы) — правило не пройдено.
-TRADER_MIN_ROI = 10
+TRADER_MAX_TURNOVER = 50
+TRADER_MIN_PF = 1.5
+TRADER_MIN_DSR = 50
+TRADER_TWIN_CORR = 0.6
+TWINS_MAX = 200   # близнецов ищем среди первых (попарное сравнение — не на всех)
+GAMMA = 0.5772156649015329   # постоянная Эйлера — Маскерони (ожидание максимума)
 
 
 def size_nanos(sz: Any) -> int | None:
@@ -154,25 +170,40 @@ def _num(v: Any) -> float:
     return x if math.isfinite(x) else 0.0
 
 
-def trader_results(rows: Iterable[Any], until: int, since: int | None = None) -> dict[str, list[float]]:
+def trader_results(rows: Iterable[Any], until: int, since: int | None = None,
+                   daily: dict[str, dict[int, float]] | None = None,
+                   btc: dict[int, tuple[int, float]] | None = None) -> dict[str, list[float]]:
     """Сделки кошельков (кошелёк, бумага, время, код, flat, closed_pnl,
     start_pos, размер, сторона[, цена, его капитал нано]) по кошельку, бумаге
-    и времени → {кошелёк: [сделок, плюсовых, итог $, самая долгая позиция мс,
-    первая сделка мс, разных суток (UTC) с полными закрытиями позиций, ликвидаций, сумма плюсов $, сумма
-    минусов $, позиций с пополнением в убытке, его капитал $ на самой
-    ранней сделке окна (0 —
-    неизвестен), время этой сделки мс, полностью закрытых позиций]}. Полное
-    закрытие — сделка, после которой позиция 0 или развёрнута: один заход,
-    сколькими бы частями он ни закрывался. Пополнение в убытке — сделка по открытой
+    и времени → {кошелёк: [0 сделок, 1 плюсовых, 2 итог $, 3 самая долгая
+    позиция мс, 4 первая сделка мс, 5 разных суток (UTC) с полными закрытиями,
+    6 ликвидаций, 7 сумма плюсов $, 8 сумма минусов $, 9 позиций с
+    пополнением в убытке, 10 его капитал $ на самой ранней сделке окна (0 —
+    неизвестен), 11 время этой сделки мс, 12 полностью закрытых позиций,
+    13 последняя сделка мс, 14 позиций короче TRADER_SHORT_MS, 15 сумма хода
+    цены в его пользу за позицию (доля), 16 позиций с известным ходом, 17
+    наибольший убыток позиции (доля его капитала при открытии), 18 позиций с
+    доливом в убыток, 19 оборот $, 20 коэффициент Шарпа, 21 дефлированный
+    Шарп (20–21 — score; до него 0 и −1)]}.
+
+    Полное закрытие — сделка, после которой позиция 0 или развёрнута: один
+    заход, сколькими бы частями он ни закрывался. Ход позиции — от его
+    средней входа до его средней выхода (частичные закрытия — тоже), только
+    у позиций, открытых в окне. Пополнение в убытке — сделка по открытой
     позиции, когда она в убытке (по цене этой сделки от его средней), а его
     капитал больше капитала при её открытии на TRADER_DEPOSIT_PCT % и больше
-    (позиция считается один раз). Длительность — от
-    сделки, открывшей позицию (было 0), до сделки, после которой 0 или
-    разворот; открытая к until — до until; была уже в начале окна since
-    (первая сделка по бумаге — с ненулевой позиции до неё) — держится как
-    минимум с since (по умолчанию — until − LEADER_DAYS). Позиции до сделки
-    нет в базе (старые записи) — её длительность не считается. Ликвидация —
-    закрытие с кодом 6–8 в минус (ADL в плюс — не его ошибка, не ликвидация)."""
+    (позиция считается один раз). Долив в убыток — позиция выросла сделкой по
+    цене хуже его средней. Длительность — от сделки, открывшей позицию (было
+    0), до сделки, после которой 0 или разворот; открытая к until — до until;
+    была уже в начале окна since (первая сделка по бумаге — с ненулевой
+    позиции до неё) — держится как минимум с since (по умолчанию — until −
+    LEADER_DAYS). Позиции до сделки нет в базе (старые записи) — её
+    длительность не считается. Ликвидация — закрытие с кодом 6–8 в минус (ADL
+    в плюс — не его ошибка, не ликвидация).
+
+    daily — сюда дневной доход кошелька {сутки: доля капитала} (закрытия /
+    его капитал на той сделке); btc — цена BTC на последней сделке суток
+    {сутки: (время мс, цена)} — для беты в score."""
     since = until - LEADER_DAYS * DAY_MS if since is None else since
     out: dict[str, list[float]] = {}
     days: dict[str, set[int]] = {}
@@ -182,14 +213,18 @@ def trader_results(rows: Iterable[Any], until: int, since: int | None = None) ->
     fresh = False   # первая сделка кошелька по бумаге в окне
     avg, acct0 = 0.0, 0.0   # его средняя цена позиции и капитал при её открытии (0 — неизвестны)
     dep = False   # пополнял ли в этой позиции
+    down = False  # доливал ли в убыток в этой позиции
+    pos_pnl = exit_q = exit_v = 0.0   # итог позиции $, закрыто (нано) и на сколько $·нано
 
     def hold(r: list[float], till: int) -> None:
         if opened is not None and pos:
             r[3] = max(r[3], till - opened)
 
     for wallet, coin, ts, code, flat, nanos, start, sz, side, *more in rows:
-        r = out.setdefault(str(wallet), [0, 0, 0.0, 0, int(ts), 0, 0, 0.0, 0.0, 0, 0.0, 0, 0])
+        r = out.setdefault(str(wallet), [0, 0, 0.0, 0, int(ts), 0, 0, 0.0, 0.0, 0, 0.0, 0, 0,
+                                         0, 0, 0.0, 0, 0.0, 0, 0.0, 0.0, -1.0])
         r[4] = min(r[4], int(ts))
+        r[13] = max(r[13], int(ts))
         px, acct = (_num(more[0]), _num(more[1]) / NANOS) if len(more) >= 2 else (0.0, 0.0)
         if acct > 0 and (r[10] <= 0 or int(ts) < r[11]):
             r[10], r[11] = acct, int(ts)   # капитал на самой ранней сделке окна — база ROI
@@ -197,6 +232,7 @@ def trader_results(rows: Iterable[Any], until: int, since: int | None = None) ->
             if key is not None:
                 hold(out[key[0]], until)
             key, pos, opened, fresh, avg, acct0, dep = (str(wallet), str(coin)), None, None, True, 0.0, 0.0, False
+            down, pos_pnl, exit_q, exit_v = False, 0.0, 0.0, 0.0
         pnl = int(nanos or 0)
         if pnl != 0 or flat == 1 or int(code or 0) >= CLOSE_LONG:
             r[0] += 1
@@ -205,15 +241,30 @@ def trader_results(rows: Iterable[Any], until: int, since: int | None = None) ->
             r[7 if pnl > 0 else 8] += abs(pnl) / NANOS
         if int(code or 0) >= LIQ_LONG and pnl < 0:
             r[6] += 1   # ликвидация (6, 7) или иная (8); ADL в плюс — нет
+        if pnl != 0 and acct > 0 and daily is not None:
+            day = daily.setdefault(str(wallet), {})
+            day[int(ts) // DAY_MS] = day.get(int(ts) // DAY_MS, 0.0) + pnl / NANOS / acct
+        if btc is not None and coin == "BTC" and px > 0 and int(ts) >= btc.get(int(ts) // DAY_MS, (-1, 0.0))[0]:
+            btc[int(ts) // DAY_MS] = (int(ts), px)
+        n = size_nanos(sz)
+        r[19] += (n or 0) / NANOS * px
         was = int(start) if start is not None else pos if pos is not None else 0 if code in (OPEN_LONG, OPEN_SHORT) else None
         after = position_after(was, sz, side)
         if was is None or after is None:
             pos, opened, fresh, avg, acct0, dep = None, None, False, 0.0, 0.0, False
+            down, pos_pnl, exit_q, exit_v = False, 0.0, 0.0, 0.0
             continue
+        pos_pnl += pnl / NANOS if was != 0 else 0.0
         losing = was != 0 and avg > 0 and px > 0 and was * (px - avg) < 0
         if losing and not dep and acct0 > 0 and acct * 100 >= acct0 * (100 + TRADER_DEPOSIT_PCT):
             dep = True
             r[9] += 1   # позиция в убытке, а капитал вырос — пополнял (позиция — один раз)
+        same = after != 0 and was != 0 and (after > 0) == (was > 0)
+        if losing and same and abs(after) > abs(was):
+            down = True   # долил в убыточную — усредняет против себя
+        if same and abs(after) < abs(was):
+            exit_q, exit_v = exit_q + abs(was) - abs(after), exit_v + (abs(was) - abs(after)) * px
+        old_avg, old_acct0, old_open = avg, acct0, opened
         if after != 0 and (was == 0 or (was > 0) != (after > 0)):
             avg, acct0, dep = px, acct, False   # новая позиция: его цена и капитал
         elif abs(after) > abs(was) and avg > 0 and px > 0:
@@ -228,6 +279,16 @@ def trader_results(rows: Iterable[Any], until: int, since: int | None = None) ->
             days.setdefault(str(wallet), set()).add(int(ts) // DAY_MS)
             if opened is not None:
                 r[3] = max(r[3], int(ts) - opened)        # закрыта или развёрнута
+            exit_q, exit_v = exit_q + abs(was), exit_v + abs(was) * px
+            if old_avg > 0 and px > 0:   # открыта в окне — ход и длительность известны
+                r[15] += (1 if was > 0 else -1) * (exit_v / exit_q - old_avg) / old_avg
+                r[16] += 1
+                if old_open is not None and int(ts) - old_open < TRADER_SHORT_MS:
+                    r[14] += 1
+            if old_acct0 > 0 and pos_pnl < 0:
+                r[17] = max(r[17], -pos_pnl / old_acct0)
+            r[18] += down
+            down, pos_pnl, exit_q, exit_v = False, 0.0, 0.0, 0.0
             opened = int(ts) if after != 0 else None
         elif was == 0 and after != 0:
             opened = int(ts)
@@ -242,25 +303,118 @@ def trader_results(rows: Iterable[Any], until: int, since: int | None = None) ->
 def trader_rules(start: int) -> list[tuple[str, bool, Callable[[list[float]], bool]]]:
     """Правила отбора трейдеров на сутки с началом start, по порядку:
     [название, правило против «залётных», проверка итогов trader_results].
-    Сделок от TRADER_MIN_TRADES до TRADER_MAX_TRADES, винрейт от
-    TRADER_WINRATE (точно, без округления), позиции не дольше
-    TRADER_MAX_HOLD_MS; не «залётный»: первая сделка не позже
-    TRADER_MIN_AGE_DAYS до start, полностью закрыл от TRADER_MIN_POSITIONS
-    позиций, и не в одни сутки — в TRADER_MIN_DAYS разных (UTC), ни одной
-    ликвидации, плюсов не меньше TRADER_MIN_PF × минусов, пополнял счёт, пока
-    позиция в убытке, не больше TRADER_MAX_DEPOSITS раз; ROI за окно
-    (итог закрытий / капитал на самой ранней сделке) — от TRADER_MIN_ROI %."""
-    return [(f"{TRADER_MIN_TRADES}–{TRADER_MAX_TRADES} закрытий", False, lambda r: TRADER_MIN_TRADES <= r[0] <= TRADER_MAX_TRADES),
-            (f"винрейт от {TRADER_WINRATE} %", False, lambda r: 100 * r[1] >= TRADER_WINRATE * r[0]),
-            (f"позиции не дольше {TRADER_MAX_HOLD_MS // DAY_MS} дней", False, lambda r: r[3] <= TRADER_MAX_HOLD_MS),
+    Последнее — умение (дефлированный Шарп, score): считается только у
+    прошедших все прежние."""
+    return [(f"от {TRADER_MIN_POSITIONS} закрытых позиций за {LEADER_DAYS} дней", False, lambda r: r[12] >= TRADER_MIN_POSITIONS),
             (f"торгует от {TRADER_MIN_AGE_DAYS} дней", True, lambda r: r[4] <= start - TRADER_MIN_AGE_DAYS * DAY_MS),
-            (f"полностью закрыл от {TRADER_MIN_POSITIONS} позиций", True, lambda r: r[12] >= TRADER_MIN_POSITIONS),
-            (f"закрывал позиции минимум в {TRADER_MIN_DAYS} разных днях", True, lambda r: r[5] >= TRADER_MIN_DAYS),
+            (f"торговал за последние {TRADER_ACTIVE_DAYS} дней", False, lambda r: r[13] >= start - TRADER_ACTIVE_DAYS * DAY_MS),
+            (f"не скальпер: позиций короче {TRADER_SHORT_MS // 60_000} минут — меньше {TRADER_SHORT_PCT} %", False,
+             lambda r: 100 * r[14] < TRADER_SHORT_PCT * r[12]),
+            (f"запас на опоздание: ход в его пользу от {TRADER_MIN_EDGE_PCT:g} % за позицию", False,
+             lambda r: r[16] > 0 and 100 * r[15] >= TRADER_MIN_EDGE_PCT * r[16]),
+            (f"позиции не дольше {TRADER_MAX_HOLD_MS // DAY_MS} дней", False, lambda r: r[3] <= TRADER_MAX_HOLD_MS),
             ("без ликвидаций", True, lambda r: r[6] == 0),
-            (f"плюсов не меньше {TRADER_MIN_PF:g} × минусов", True, lambda r: r[7] >= TRADER_MIN_PF * r[8]),
+            (f"убыток позиции не больше {TRADER_MAX_LOSS_PCT} % капитала", True, lambda r: 100 * r[17] <= TRADER_MAX_LOSS_PCT),
+            ("не усредняет убытки: доливал в минус реже чем в каждой третьей позиции", True,
+             lambda r: TRADER_AVGDOWN_PART * r[18] < r[12]),
             (f"пополнял счёт в убытке не больше {TRADER_MAX_DEPOSITS} раз", True, lambda r: r[9] <= TRADER_MAX_DEPOSITS),
-            (f"ROI за {LEADER_DAYS} дней от {TRADER_MIN_ROI} %", False,
-             lambda r: r[10] > 0 and 100 * r[2] >= TRADER_MIN_ROI * r[10])]
+            (f"оборот не больше {TRADER_MAX_TURNOVER} капиталов в сутки", False,
+             lambda r: r[10] > 0 and r[19] <= TRADER_MAX_TURNOVER * r[10] * LEADER_DAYS),
+            (f"профит-фактор от {TRADER_MIN_PF:g}", True, lambda r: r[7] > 0 and r[7] >= TRADER_MIN_PF * r[8]),
+            (f"умение доказано: дефлированный Шарп от {TRADER_MIN_DSR} %", False, lambda r: 100 * r[21] >= TRADER_MIN_DSR)]
+
+
+# ── умение: дефлированный коэффициент Шарпа ──────────────────────────────────
+
+def moments(xs: list[float]) -> tuple[float, float, float, float]:
+    """Среднее, выборочное отклонение, асимметрия и эксцесс (у нормального —
+    3). Меньше двух или без разброса — (среднее, 0, 0, 3)."""
+    if len(xs) < 2:
+        return (xs[0] if xs else 0.0), 0.0, 0.0, 3.0
+    m = statistics.fmean(xs)
+    sd = statistics.stdev(xs)
+    if sd <= 1e-12:
+        return m, 0.0, 0.0, 3.0
+    z = [(x - m) / sd for x in xs]
+    return m, sd, statistics.fmean(v ** 3 for v in z), statistics.fmean(v ** 4 for v in z)
+
+
+def sharpe_se(sr: float, n: int, skew: float, kurt: float) -> float:
+    """Ошибка оценки коэффициента Шарпа по n наблюдениям с поправкой на
+    асимметрию и эксцесс (Mertens, 2002): минус-перекос и толстые хвосты —
+    оценка ненадёжнее."""
+    return math.sqrt(max(1e-12, (1 - skew * sr + (kurt - 1) / 4 * sr * sr) / max(1, n - 1)))
+
+
+def sr_bar(srs: list[float]) -> float:
+    """Лучший коэффициент Шарпа, которого среди N кандидатов ждём и без
+    всякого умения (Bailey и López de Prado, 2014): планка."""
+    if len(srs) < 2:
+        return 0.0
+    nd = statistics.NormalDist()
+    n = len(srs)
+    return math.sqrt(statistics.pvariance(srs)) * ((1 - GAMMA) * nd.inv_cdf(1 - 1 / n) + GAMMA * nd.inv_cdf(1 - 1 / (n * math.e)))
+
+
+def corr(a: list[float], b: list[float]) -> float:
+    """Корреляция Пирсона; без разброса — 0."""
+    ma, mb = statistics.fmean(a), statistics.fmean(b)
+    va = sum((x - ma) ** 2 for x in a)
+    vb = sum((y - mb) ** 2 for y in b)
+    if va <= 0 or vb <= 0:
+        return 0.0
+    return sum((x - ma) * (y - mb) for x, y in zip(a, b, strict=True)) / math.sqrt(va * vb)
+
+
+def skill_pool(res: dict[str, list[float]], start: int) -> list[str]:
+    """У кого score считает умение: прошли все правила, кроме «против
+    залётных» и самого умения. Их дневной доход служба собирает вторым
+    проходом (полгода дневного дохода всех кошельков — лишняя память)."""
+    rules = trader_rules(start)[:-1]
+    return [w for w, r in res.items() if all(ok(r) for _, anti, ok in rules if not anti)]
+
+
+def score(res: dict[str, list[float]], daily: dict[str, dict[int, float]], btc: dict[int, tuple[int, float]],
+          start: int) -> dict[str, str]:
+    """Умение: дневной доход за LEADER_DAYS до start за вычетом беты к BTC →
+    коэффициент Шарпа (r[20]) и вероятность, что он выше лучшего, какого
+    ждём и без умения среди прошедших все прочие правила (r[21]). Считается у
+    прошедших все правила, кроме «против залётных» и самого умения (чтобы
+    отбор по шагам честно показывал, сколько было бы без каждого из них);
+    планка — по прошедшим все прочие. → близнецы {кошелёк: на кого из
+    стоящих выше похож}."""
+    rules = trader_rules(start)[:-1]
+    span = range(start // DAY_MS - LEADER_DAYS, start // DAY_MS)
+    px = {d: v[1] for d, v in btc.items()}
+    b = [px[d] / px[d - 1] - 1 if px.get(d) and px.get(d - 1) else 0.0 for d in span]
+    mb = statistics.fmean(b)
+    vb = sum((y - mb) ** 2 for y in b)
+    series: dict[str, list[float]] = {}
+    se: dict[str, float] = {}
+    for w in skill_pool(res, start):
+        r = res[w]
+        mine = daily.get(w, {})
+        x = [mine.get(d, 0.0) for d in span]
+        mx = statistics.fmean(x)
+        beta = sum((xi - mx) * (yi - mb) for xi, yi in zip(x, b, strict=True)) / vb if vb > 0 else 0.0
+        e = [xi - beta * yi for xi, yi in zip(x, b, strict=True)]
+        m, sd, skew, kurt = moments(e)
+        r[20] = m / sd if sd > 0 else 0.0
+        series[w], se[w] = e, sharpe_se(r[20], len(e), skew, kurt)
+    pool = [w for w in series if all(ok(res[w]) for _, _, ok in rules)]
+    bar = sr_bar([res[w][20] for w in pool])
+    for w in series:
+        res[w][21] = 0.5 * (1 + math.erf((res[w][20] - bar) / se[w] / math.sqrt(2)))
+    order = sorted((w for w in pool if 100 * res[w][21] >= TRADER_MIN_DSR), key=lambda w: (-res[w][21], -res[w][20]))
+    twins: dict[str, str] = {}
+    lead: list[str] = []
+    for w in order[:TWINS_MAX]:
+        twin = next((u for u in lead if corr(series[w], series[u]) > TRADER_TWIN_CORR), None)
+        if twin is None:
+            lead.append(w)
+        else:
+            twins[w] = twin
+    return twins
 
 
 def pick_traders(res: dict[str, list[float]], start: int) -> dict[str, list[float]]:

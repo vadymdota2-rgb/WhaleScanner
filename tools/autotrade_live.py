@@ -835,22 +835,40 @@ LEADER_SQL = ("SELECT f.wallet, f.coin, f.ts, f.dir_code, f.flat, f.closed_pnl_n
               "f.px, f.account_value_nanos "
               "FROM hl_fills f WHERE f.ts >= ? AND f.ts < ? ORDER BY f.wallet, f.coin, f.ts, f.tid")
 LEADER_SQL_BAN = LEADER_SQL.replace(" ORDER BY", " AND NOT EXISTS (SELECT 1 FROM hl_banned b WHERE b.wallet = f.wallet) ORDER BY")
+# Второй проход — один кошелёк (дневной доход — только тем, у кого считаем умение).
+WALLET_SQL = LEADER_SQL.replace("f.ts >= ? AND f.ts < ?", "f.wallet = ? AND f.ts >= ? AND f.ts < ?")
+
+
+class Pending(OSError):
+    """Отбор на сутки ещё считается в фоне (Signals, background): пока —
+    прежний список кандидатов; торговля не ждёт."""
+
+
+LEADER_RETRY_SEC = 300   # фоновый отбор не вышел (нет базы) — снова не раньше чем через 5 минут
 
 
 class Signals:
     """Сделки кошельков из базы бота (только чтение) — только для отбора
     трейдеров на сутки; входы и ведение копий — с Hyperliquid. Соединение —
-    на запрос (бот мог пересоздать базу)."""
+    на запрос (бот мог пересоздать базу). background — отбор за
+    core.LEADER_DAYS дней считается в своём потоке (служба: полгода базы —
+    не на шаге торговли); без него — сразу (проверки)."""
 
-    def __init__(self, db: str) -> None:
+    def __init__(self, db: str, background: bool = False) -> None:
         self.db = db
+        self.background = background
         # Отбор на сутки — один на все счета (свой и друзей): тот же отрезок —
-        # из памяти (LEADER_CACHE_SEC), а не 30 дней базы заново на каждый счёт.
+        # из памяти (LEADER_CACHE_SEC), а не полгода базы заново на каждый счёт.
         self._leaders: tuple[tuple[int, int], float, dict[str, list[float]]] | None = None
+        self._daily: dict[str, dict[int, float]] = {}   # дневной доход кошельков того же отрезка (core.score)
+        self._btc: dict[int, tuple[int, float]] = {}     # цена BTC на конец суток того же отрезка
         self._lock = threading.Lock()   # счета друзей — из потоков: отбор считает один, остальные ждут
-        # Отобранные и отбор по шагам — тоже один раз на все счета (500 счетов
-        # не пересчитывают правила по всем кошелькам каждый в полночь).
-        self._picked: tuple[dict[str, list[float]], int, tuple[dict[str, list[float]], dict[str, list[list[Any]]]]] | None = None
+        # Отобранные, отбор по шагам и близнецы — тоже один раз на все счета (500
+        # счетов не пересчитывают правила по всем кошелькам каждый в полночь).
+        self._picked: tuple[dict[str, list[float]], int,
+                            tuple[dict[str, list[float]], dict[str, list[list[Any]]], dict[str, str]]] | None = None
+        self._job: threading.Thread | None = None
+        self._fail: tuple[int, str, float] | None = None   # фоновый отбор: сутки, сбой, когда
 
     def leader_results(self, since: int, until: int) -> dict[str, list[float]]:
         """Итоги кошельков за [since, until) — для отбора трейдеров
@@ -860,16 +878,46 @@ class Signals:
         with self._lock:
             return self._leader_results(since, until)
 
+    def twins(self, start: int) -> dict[str, str]:
+        """Близнецы отбора на сутки start (core.score): {кошелёк: на кого из
+        стоящих выше похож}; отбора ещё нет — пусто."""
+        with self._lock:
+            return dict(self._picked[2][2]) if self._picked is not None and self._picked[1] == start else {}
+
     def leaders(self, start: int) -> tuple[dict[str, list[float]], dict[str, list[list[Any]]], int]:
         """Отбор на сутки с началом start: (отобранные core.pick_traders, отбор
         по шагам core.trader_funnel, сколько кошельков с закрытиями — без одних
-        открытий) — один на
-        все счета: те же итоги — из памяти. Отобранные — только для чтения."""
+        открытий) — один на все счета: те же итоги — из памяти. Отобранные —
+        только для чтения. В фоне (background): готов — из памяти; нет —
+        запустить и Pending (прежний список — у вызывающего); фон не вышел —
+        его OSError (не чаще раза в LEADER_RETRY_SEC — снова)."""
+        if not self.background:
+            return self._leaders_now(start)
+        with self._lock:
+            if self._picked is not None and self._picked[1] == start:
+                res, _, (picked, funnel, _tw) = self._picked
+                return picked, funnel, sum(1 for r in res.values() if r[0] > 0)
+            if self._fail is not None and self._fail[0] == start and time.monotonic() - self._fail[2] < LEADER_RETRY_SEC:
+                raise OSError(self._fail[1])
+            if self._job is None or not self._job.is_alive():
+                self._job = threading.Thread(target=self._leaders_job, args=(start,), name="leaders", daemon=True)
+                self._job.start()
+        raise Pending(f"отбор за {core.LEADER_DAYS} дней считается в фоне — пока прежний список")
+
+    def _leaders_job(self, start: int) -> None:
+        try:
+            self._leaders_now(start)
+        except (OSError, sqlite3.Error) as e:
+            with self._lock:
+                self._fail = (start, str(e)[:300], time.monotonic())
+
+    def _leaders_now(self, start: int) -> tuple[dict[str, list[float]], dict[str, list[list[Any]]], int]:
         res = self.leader_results(start - core.LEADER_DAYS * core.DAY_MS, start)
         with self._lock:
             if self._picked is None or self._picked[0] is not res or self._picked[1] != start:
-                self._picked = (res, start, (core.pick_traders(res, start), core.trader_funnel(res, start)))
-            picked, funnel = self._picked[2]
+                twins = core.score(res, self._daily, self._btc, start)
+                self._picked = (res, start, (core.pick_traders(res, start), core.trader_funnel(res, start), twins))
+            picked, funnel, _tw = self._picked[2]
         return picked, funnel, sum(1 for r in res.values() if r[0] > 0)
 
     def _leader_results(self, since: int, until: int) -> dict[str, list[float]]:
@@ -877,13 +925,20 @@ class Signals:
                 and time.monotonic() - self._leaders[1] < LEADER_CACHE_SEC:
             return self._leaders[2]
         con = core.open_ro(self.db)
+        daily: dict[str, dict[int, float]] = {}
+        btc: dict[int, tuple[int, float]] = {}
         try:
             bots = con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'hl_banned'").fetchone()
             sql = LEADER_SQL_BAN if bots else LEADER_SQL
-            got = core.trader_results(con.execute(sql, (since, until)), until, since)
+            got = core.trader_results(con.execute(sql, (since, until)), until, since, None, btc)
+            # Дневной доход — вторым проходом, только тем, у кого score считает умение
+            # (полгода дневного дохода всех кошельков разом — лишняя память службы).
+            for w in core.skill_pool(got, until):
+                core.trader_results(con.execute(WALLET_SQL, (w, since, until)), until, since, daily)
         finally:
             con.close()
         self._leaders = ((since, until), time.monotonic(), got)
+        self._daily, self._btc = daily, btc
         return got
 
 
@@ -2430,7 +2485,8 @@ class Trader:
             try:
                 picked, funnel, wallets = self.sig.leaders(start)
             except (OSError, sqlite3.Error) as e:
-                self._log_once("leaders", f"[AUTO-LIVE] трейдеры не отобраны — {e}; повтор")
+                self._log_once("leaders", f"[AUTO-LIVE] {e}" if isinstance(e, Pending)
+                               else f"[AUTO-LIVE] трейдеры не отобраны — {e}; повтор")
                 if keys == self._kept_keys and ban == self._ban:
                     return
             else:
@@ -2445,12 +2501,15 @@ class Trader:
             self.picked = {w: r for w, r in picked.items() if w not in ban}
             # Кандидаты — до TOP_MAX без сохранённых; сохранённые из отбора — сверх
             # (их карточка — в развороте; во вкладке — своим списком, 06.12.2026).
-            order = sorted(self.picked.items(), key=lambda kv: (-kv[1][1] / kv[1][0], -kv[1][0]))
+            # Порядок — по умению (дефлированный Шарп, правило владельца 11.12.2026).
+            order = sorted(self.picked.items(), key=lambda kv: (-kv[1][21], -kv[1][20], kv[0]))
+            twins = self.sig.twins(start)
             top = [kv for kv in order if kv[0] not in keys][:TOP_MAX] + [kv for kv in order if kv[0] in keys]
             self.st["leaders"] = {"day": start, "count": len(self.picked), "banned": len(picked) - len(self.picked),
                                   "wallets": wallets, "funnel": funnel,
                                   "top": [{"wallet": w, "trades": int(r[0]), "wins": int(r[1]), "pnl": round(r[2], 2),
-                                           "hold_h": round(r[3] / core.HOUR_MS, 1), **trader_card(r)} for w, r in top]}
+                                           "hold_h": round(r[3] / core.HOUR_MS, 1), **trader_card(r),
+                                           **({"twin": twins[w]} if w in twins else {})} for w, r in top]}
         if ban != self._ban:
             self.event(f"в бане владельца: {len(ban)} — не кандидаты, не опрашиваем")
         if keys != self._kept_keys:
@@ -3409,13 +3468,21 @@ def hl_profile(hl: Callable[[dict[str, Any]], Any], wallet: str, now: int) -> di
 
 
 def trader_card(r: list[float]) -> dict[str, Any]:
-    """Всё о трейдере из отбора (core.trader_results за 30 дней) — для
-    разворота во вкладке: первая сделка окна, суток с полными закрытиями,
-    полностью закрытых позиций, ликвидаций, сумма плюсов и минусов $,
-    позиций с пополнением в убытке, капитал на первой сделке окна $, ROI %."""
+    """Всё о трейдере из отбора (core.trader_results за core.LEADER_DAYS) —
+    для разворота во вкладке: первая и последняя сделка окна, суток с
+    полными закрытиями, полностью закрытых позиций, ликвидаций, сумма плюсов
+    и минусов $, позиций с пополнением в убытке, капитал на первой сделке
+    окна $, ROI %, доля коротких позиций %, средний ход в его пользу %,
+    наибольший убыток позиции % капитала, позиций с доливом в убыток, оборот
+    в капиталах за сутки, коэффициент Шарпа (дневной) и дефлированный %."""
+    known = r[16] > 0
     return {"first": int(r[4]), "days": int(r[5]), "entries": int(r[12]), "liq": int(r[6]),
             "plus": round(r[7], 2), "minus": round(r[8], 2), "deps": int(r[9]), "acct": round(r[10], 2),
-            "roi": round(100 * r[2] / r[10], 1) if r[10] > 0 else 0.0}
+            "roi": round(100 * r[2] / r[10], 1) if r[10] > 0 else 0.0,
+            "last": int(r[13]), "short": round(100 * r[14] / r[12], 1) if r[12] > 0 else 0.0,
+            "edge": round(100 * r[15] / r[16], 2) if known else 0.0, "worst": round(100 * r[17], 1),
+            "down": int(r[18]), "turn": round(r[19] / r[10] / core.LEADER_DAYS, 1) if r[10] > 0 else 0.0,
+            "sr": round(r[20], 3), "dsr": round(100 * r[21], 1) if r[21] >= 0 else None}
 
 
 def scan_base(raw: object) -> dict[str, dict[str, str]]:
@@ -3533,7 +3600,7 @@ def main(argv: list[str] | None = None) -> int:
     okx_budget = core.okx_budget_path = os.path.join(a.dir, core.OKX_BUDGET_FILE)
     shared = Shared()   # Hyperliquid и публичный OKX — один запрос на все счета
     shared.last.load(os.path.join(a.dir, LAST_FILE))
-    sig = Signals(a.db)   # один на все счета: отбор на сутки — общий
+    sig = Signals(a.db, background=True)   # один на все счета: отбор на сутки — общий, в своём потоке
     kept = Kept(a.dir)    # сохранённые трейдеры — одни на все счета
     friends = Accounts(a.dir, sig, vault_key(os.environ), os.environ.get("OKX_SIMULATED") == "1",
                        shared=shared, workers=ACCOUNT_WORKERS, kept=kept)

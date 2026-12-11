@@ -33,7 +33,7 @@ IMPORTS = {
     "live": STD | {"argparse", "autotrade_core", "base64", "concurrent.futures", "datetime", "functools", "gc",
                    "hashlib", "hmac", "http.client", "shutil", "sqlite3", "sys", "threading", "urllib.error",
                    "urllib.parse", "urllib.request"},
-    "core": STD | {"fcntl", "sqlite3", "ssl", "urllib.request"},
+    "core": STD | {"fcntl", "sqlite3", "ssl", "statistics", "urllib.request"},
 }
 BANNED_CALLS = {"eval", "exec", "compile", "__import__", "input", "breakpoint", "globals", "locals", "vars", "setattr",
                 "delattr"}

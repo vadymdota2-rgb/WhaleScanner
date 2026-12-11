@@ -281,7 +281,7 @@ class TraderEdgeTest(base.Base):
         self.assertIn(w, tr.leaders)
         self.assertNotIn("leaders", tr.st)
         self.assertTrue(any("сохранённые трейдеры" in e for e in tr.st["events"]))
-        row = [5.0, 5.0, 1.0, 0.0, 0.0, 2.0, 0.0, 1.0, 0.0, 0.0, 100.0, 0.0, 5.0]
+        row = [5.0, 5.0, 1.0, 0.0, 0.0, 2.0, 0.0, 1.0, 0.0, 0.0, 100.0, 0.0, 5.0, 0.0, 0.0, 0.05, 5.0, 0.0, 0.0, 10.0, 0.4, 0.9]
         tr._pick = (0, {"0xu": row, "0xv": row}, {"steps": [], "without": []}, 9)
         ban.add("0xu")
         with mock.patch.object(tr.sig, "leaders", side_effect=lv.sqlite3.OperationalError("занята")):
@@ -1372,11 +1372,21 @@ class TraderCardTest(base.Base):
         tr = self.go()
         tr.step()
         [top] = self.state()["leaders"]["top"]
-        first = self.day - 20 * lv.core.DAY_MS - MIN
-        self.assertEqual({k: top[k] for k in ("first", "days", "entries", "liq", "plus", "minus", "deps", "acct", "roi")},
-                         {"first": first, "days": 10, "entries": 10, "liq": 0, "plus": 50.0, "minus": 0.0, "deps": 0,
-                          "acct": 200.0, "roi": 25.0}, "10 заходов по +5 $ при капитале 200 $ — ROI 25 %")
-        self.assertEqual(lv.trader_card([1, 1, 5.0, 0, 0, 1, 0, 5.0, 0.0, 0, 0.0, 0, 1])["roi"], 0.0, "капитала нет — 0")
+        day = lv.core.DAY_MS
+        first = self.day - 150 * day + 29 * MIN - 2 * 3_600_000
+        self.assertEqual({k: top[k] for k in ("first", "last", "days", "entries", "liq", "plus", "minus", "deps", "acct", "roi",
+                                              "short", "edge", "worst", "down", "turn")},
+                         {"first": first, "last": self.day - 5 * day, "days": 30, "entries": 30, "liq": 0, "plus": 180.0,
+                          "minus": 0.0, "deps": 0, "acct": 200.0, "roi": 90.0, "short": 0.0, "edge": 1.0, "worst": 0.0,
+                          "down": 0, "turn": 0.2},
+                         "30 заходов по +5–7 $ при капитале 200 $ — ROI 90 %; ход 2000 → 2020 — +1 %; оборот 6030 $ "
+                         "за 180 дней — 0,2 капитала в сутки")
+        self.assertGreater(top["sr"], 0)
+        self.assertGreaterEqual(top["dsr"], 50)
+        row = [1, 1, 5.0, 0, 0, 1, 0, 5.0, 0.0, 0, 0.0, 0, 0, 0, 0, 0.0, 0, 0.0, 0, 0.0, 0.0, -1.0]
+        self.assertEqual({k: lv.trader_card(row)[k] for k in ("roi", "short", "edge", "turn", "dsr")},
+                         {"roi": 0.0, "short": 0.0, "edge": 0.0, "turn": 0.0, "dsr": None},
+                         "капитала, позиций и умения нет — нули, а умения — «нет»")
 
     def test_owner_snapshot_of_picked_trader(self) -> None:
         tr = self.go()
@@ -1800,7 +1810,7 @@ class SavedTradersTest(base.Base):
         self.now += 61_000
         tr.profiles_step()
         self.assertEqual(asked, ["0xs", "0xp"], "сохранённые — первыми, потом отобранные; по разу в сутки")
-        with mock.patch.object(lv.core, "TRADER_WINRATE", 90):   # фильтр изменился
+        with mock.patch.object(lv.core, "TRADER_MIN_PF", 1.6):   # фильтр изменился
             tr.picked["0xn"] = [1.0]   # появился из-за нового фильтра
             for _ in range(4):
                 self.now += 61_000

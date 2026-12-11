@@ -130,10 +130,12 @@ c = lv.core
 copy = (c.COPY_CLOSE_PCT, c.COPY_MAX_LEV, c.COPY_CROSS_SHARE, c.ISO_MAX_SHARE, c.ISO_MAX_LEV)
 if copy != (90, 10, 0.5, 0.5, 5):
     bad["копия — закрыл 90 % — всё; кросс: плечо 10, половина стойла; изолированная: до половины стойла, плечо до 5×"] = copy
-lead = (c.LEADER_DAYS, c.TRADER_MIN_TRADES, c.TRADER_MAX_TRADES, c.TRADER_WINRATE, c.TRADER_MAX_HOLD_MS,
-        c.TRADER_MIN_AGE_DAYS, c.TRADER_MIN_DAYS, c.TRADER_MIN_POSITIONS, c.TRADER_MIN_PF, c.TRADER_MIN_ROI)
-if lead != (30, 5, 200, 95, 1_209_600_000, 14, 2, 2, 2.0, 10):
-    bad["отбор трейдеров (позиции — не дольше 14 дней, от 2 заходов)"] = (lead, (30, 5, 200, 95, 1_209_600_000, 14, 2, 2, 2.0, 10))
+lead = (c.LEADER_DAYS, c.TRADER_MIN_POSITIONS, c.TRADER_MIN_AGE_DAYS, c.TRADER_ACTIVE_DAYS, c.TRADER_SHORT_MS,
+        c.TRADER_SHORT_PCT, c.TRADER_MIN_EDGE_PCT, c.TRADER_MAX_HOLD_MS, c.TRADER_MAX_LOSS_PCT, c.TRADER_AVGDOWN_PART,
+        c.TRADER_MAX_DEPOSITS, c.TRADER_MAX_TURNOVER, c.TRADER_MIN_PF, c.TRADER_MIN_DSR, c.TRADER_TWIN_CORR)
+want_lead = (180, 25, 60, 14, 1_200_000, 50, 0.3, 1_209_600_000, 25, 3, 2, 50, 1.5, 50, 0.6)
+if lead != want_lead or hasattr(c, "TRADER_WINRATE"):
+    bad["отбор трейдеров (11.12.2026: полгода, умение, без винрейта)"] = (lead, want_lead)
 if (c.BRAKE_TOL, c.MIN_VOLUME_USD, c.MAX_VOLUME_SHARE) != (0.10, 3_000_000, 0.001):
     bad["стоп-кран 10 %, ликвидность 3 млн $, вход до 0,1 % оборота"] = (c.BRAKE_TOL, c.MIN_VOLUME_USD, c.MAX_VOLUME_SHARE)
 if (lv.AMBIGUOUS_CODES, lv.TRANSIENT_CODES) != ({"50004", "50026"}, {"50001", "50011", "50013", "50061"}):
@@ -153,15 +155,18 @@ EOF
 отбора), бот сидит с ним до упора и выходит только вместе с ним.
 
 Ожидается «правила — как у владельца» (28.11.2026, ночь — копирование
-трейдеров; 29.11, 30.11, 03.12): трейдеры — как рейтинг Hyperliquid во вкладке,
-за 30 дней до начала суток (UTC), список раз в сутки: 5–200 закрытий (больше —
-бот), винрейт от 95 % (точно, без округления; 06.12, было 98), не забанен как бот, не «залётный»
-(торгует от 14 дней, полностью закрыл от 2 позиций (06.12, было 3) — заходы, а не
-строки закрытий, — минимум в 2 разных днях, без ликвидаций, плюсы ≥ 2 ×
-минусы), не спасает позиции деньгами (доливы в убыток — не фильтр, 06.12),
-ROI за 30 дней — от 10 % капитала, и
-каждую позицию закрывает полностью в течение 14 дней (06.12; было 7, потом
-10; сейчас нет открытой старше 14 дней); торгуем ТОЛЬКО с сохранёнными (06.12):
+трейдеров; 29.11, 30.11, 03.12, 06.12, 11.12): кандидаты — отбор за 180 дней до
+начала суток (UTC), раз в сутки, в фоне (11.12): от 25 закрытых позиций,
+торгует от 60 дней и торговал за последние 14, не скальпер (позиций короче
+20 минут — меньше половины), запас на опоздание (ход цены в его пользу от
+0,3 % за позицию), без ликвидаций, убыток позиции не больше 25 % капитала,
+доливал в минус реже чем в каждой третьей позиции, пополнял счёт в убытке не
+больше 2 раз, оборот не больше 50 капиталов в сутки, профит-фактор от 1,5,
+умение доказано (дефлированный Шарп от 50 %); винрейта в правилах нет; порядок
+кандидатов — по умению, похожий на стоящего выше — с пометкой; забаненные
+боты — нет; каждую позицию закрывает полностью в течение 14 дней (06.12; было 7, потом
+10; сейчас нет открытой старше 14 дней); сохранённых владелец добавляет из
+кандидатов или вручную по адресу (11.12); торгуем ТОЛЬКО с сохранёнными (06.12):
 отобранные — кандидаты, владелец сохраняет их во вкладке (kept_added.json) и
 удаляет (kept_removed.json), других правил сохранения нет; забаненных им
 кандидатов (kept_banned.json) не опрашиваем и не показываем; сохранённые —
@@ -330,17 +335,17 @@ PY
 Ожидается: служба жива. Путей может не быть (окно — 2 секунды, запросы
 редкие) — это норма. Файла нет — служба не запущена или каталог без прав.
 
-## 4г. Заходы — сколько трейдеров при каждом пороге (только чтение)
+## 4г. Отбор за 180 дней — шаги, время и память (только чтение)
 
-Правила «полностью закрыл от 2 позиций» и «закрывал позиции минимум в 2
-разных днях» (разделы 130–131 устройства): заход — позиция, закрытая целиком
-(или развёрнутая), сколькими бы частями ни закрывалась. Сколько трейдеров,
-прошедших **все остальные** правила, осталось бы при пороге заходов 1…7 и
-суток 1…4. База — только на чтение, ничего не пишется.
+Отбор кандидатов — правила владельца 11.12.2026 (раздел 155 устройства):
+полгода базы, умение (дефлированный Шарп), без винрейта. Служба считает его
+в фоне, раз в сутки. Здесь — тот же расчёт вручную: сколько отсеяло каждое
+правило, сколько он идёт и сколько памяти берёт. База — только на чтение,
+ничего не пишется. Кошельки не печатаются.
 
 ```bash
 cd "$T" && python3 -I - <<'PY'
-import os, sys, time
+import os, resource, sys, time
 sys.path.insert(0, os.path.expanduser("~/WhaleScanner/tools"))
 import autotrade_core as core, autotrade_live as live
 db = os.path.expanduser("~/WhaleScanner/hyperliquid.db")
@@ -349,23 +354,35 @@ since = start - core.LEADER_DAYS * core.DAY_MS
 con = core.open_ro(db)
 banned = con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'hl_banned'").fetchone()
 t0 = time.time()
-res = core.trader_results(con.execute(live.LEADER_SQL_BAN if banned else live.LEADER_SQL, (since, start)), start, since)
+daily, btc = {}, {}
+res = core.trader_results(con.execute(live.LEADER_SQL_BAN if banned else live.LEADER_SQL, (since, start)), start, since, None, btc)
+pool = core.skill_pool(res, start)   # дневной доход — вторым проходом, как у службы
+for w in pool:
+    core.trader_results(con.execute(live.WALLET_SQL, (w, since, start)), start, since, daily)
 con.close()
-rules = core.trader_rules(start)
-other = [ok for name, _, ok in rules if not name.startswith(("полностью закрыл", "закрывал позиции"))]
-assert len(other) == len(rules) - 2, "правила заходов не найдены по названию"
-base = {w: r for w, r in res.items() if all(ok(r) for ok in other)}
-print(f"кошельков с закрытиями: {len(res)}; прошли все правила, кроме заходов: {len(base)}; {time.time() - t0:.0f} с")
-print(f"отобрано сейчас (от {core.TRADER_MIN_POSITIONS} заходов, в {core.TRADER_MIN_DAYS} сутках):",
-      len(core.pick_traders(res, start)))
-for k in range(1, 8):
-    print(f"  заходов ≥ {k}: " + ", ".join(f"суток ≥ {d} — {sum(r[12] >= k and r[5] >= d for r in base.values())}"
-                                         for d in range(1, 5)))
-print("у прошедших (заходов, суток, закрытий):", sorted((int(r[12]), int(r[5]), int(r[0])) for r in base.values())[:40])
+t1 = time.time()
+twins = core.score(res, daily, btc, start)
+picked = core.pick_traders(res, start)
+funnel = core.trader_funnel(res, start)
+print(f"окно {core.LEADER_DAYS} дней; база {t1 - t0:.0f} с, умение и правила {time.time() - t1:.0f} с; "
+      f"память процесса до {resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024} МБ; суток с ценой BTC {len(btc)}; "
+      f"кошельков в окне {len(res)}, умение считали у {len(pool)}")
+for name, n in funnel["steps"]:
+    print(f"  {n:>7}  {name}")
+for name, n in funnel["without"]:
+    print(f"  без «{name}» — {n}")
+print(f"отобрано {len(picked)}, из них «похожих» {sum(w in twins for w in picked)}")
+top = sorted(picked.values(), key=lambda r: -r[21])[:10]
+print("лучшие (позиций, умение %, ход %, ROI %, худшая позиция %):",
+      [(int(r[12]), round(100 * r[21]), round(100 * r[15] / r[16], 2), round(100 * r[2] / r[10]), round(100 * r[17], 1))
+       for r in top])
 PY
 ```
 
-Доложить все строки вывода как есть (кошельки не печатаются).
+Ожидается: шаги идут по убыванию; последняя строка шагов — «умение
+доказано: дефлированный Шарп от 50 %»; суток с ценой BTC — около 180; время
+и память — доложить как есть (служба считает это в своём потоке, торговлю
+не держит; предел службы — 768 МБ).
 
 ## 4д. Профили трейдеров — раз в сутки (только чтение)
 
