@@ -489,6 +489,28 @@ def hl_rows(wallet: str, fills: Iterable[Any], acct: float) -> list[tuple[Any, .
     return [x[:11] for x in out]
 
 
+# Пограничные (правило владельца 12.12.2026: в базе бота сделок трейдера
+# бывает меньше, чем на самом деле): не прошли по базе ровно одно правило о
+# количестве данных — позиций за 180 дней, «торгует от 60 дней», «торговал за
+# последние 14 дней» — а все прочие, кроме умения (его у них нет), прошли.
+# Служба перепроверяет их по полным сделкам с Hyperliquid — до NEAR_MAX за
+# сутки, у кого в базе больше позиций, — первыми.
+NEAR_RULES = (0, 1, 2)
+NEAR_MAX = 20
+
+
+def near_miss(res: dict[str, list[float]], start: int) -> dict[str, str]:
+    """Пограничные отбора на сутки start: {кошелёк: правило, которое он не
+    прошёл по базе} — до NEAR_MAX, больше позиций в базе — первыми."""
+    rules = trader_rules(start)[:-1]
+    out: dict[str, str] = {}
+    for w, r in res.items():
+        bad = [i for i, (_, _, ok) in enumerate(rules) if not ok(r)]
+        if len(bad) == 1 and bad[0] in NEAR_RULES:
+            out[w] = rules[bad[0]][0]
+    return {w: out[w] for w in sorted(out, key=lambda w: (-res[w][12], w))[:NEAR_MAX]}
+
+
 def pick_traders(res: dict[str, list[float]], start: int) -> dict[str, list[float]]:
     """Отобранные из trader_results на сутки с началом start — прошли все trader_rules."""
     rules = trader_rules(start)

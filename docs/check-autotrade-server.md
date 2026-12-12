@@ -39,8 +39,8 @@ export PYTHONDONTWRITEBYTECODE=1        # никакого __pycache__ в кат
 ## 1. Версии — дошёл ли автодеплой
 
 ```bash
-git -C ~/WhaleScanner log --oneline -1     # ожидается «Автоторговля: кандидаты — перепроверка по полным сделкам Hyperliquid» или новее
-git -C ~/WalletTracker log --oneline -1    # ожидается «Автоторговля: вкладка — кандидаты, перепроверенные по Hyperliquid» или новее
+git -C ~/WhaleScanner log --oneline -1     # ожидается «Автоторговля: отбор — пограничные по полным сделкам Hyperliquid, цифры кандидатов — с Hyperliquid» или новее
+git -C ~/WalletTracker log --oneline -1    # ожидается «Автоторговля: вкладка — найденные по Hyperliquid пограничные, разворот по полным сделкам» или новее
 systemctl show whale-autotrade -p ActiveEnterTimestamp   # служба перезапускается сама, когда меняется её код
 git -C ~/WhaleScanner log -1 --format=%ci -- tools/autotrade_live.py tools/autotrade_core.py
 git -C ~/WhaleScanner status --short | head; git -C ~/WalletTracker status --short | head   # изменённых файлов нет (?? — данные бота, это нормально)
@@ -481,8 +481,13 @@ except (OSError, ValueError) as e:
     cards = {}
     print("kept_cards.json нет или испорчен:", e)
 kept = {k["wallet"] for k in at.kept(d)}
-print("сохранённых:", len(kept), "без карточки:", len(kept - set(cards)), "лишних (должно быть 0):", len(set(cards) - kept))
-for w, c in cards.items():
+ld = json.load(open(os.path.join(d, "live", "state.json"), encoding="utf-8")).get("leaders") or {}
+cand = {r["wallet"] for r in ld.get("top", [])} | {o["wallet"] for o in ld.get("hl_out", [])}
+rest = set(cards) - kept - cand
+print("сохранённых:", len(kept), "без карточки:", len(kept - set(cards)), "| карточек кандидатов и отсеянных:", len(set(cards) & cand),
+      "| прочих (пограничные, не больше", ld.get("near_total"), "):", len(rest))
+for w, c in sorted(cards.items(), key=lambda kv: (kv[0] not in kept, kv[0] not in cand)):
+    print("сохранённый" if w in kept else "кандидат/отсеян" if w in cand else "пограничный", end=" ")
     day = time.strftime("%Y-%m-%d", time.gmtime(c.get("day", 0) / 1000))
     fr = time.strftime("%Y-%m-%d", time.gmtime(c["from"] / 1000)) if c.get("from") else "—"
     span = (c.get("day", 0) - c.get("from", 0)) // 86_400_000 if c.get("from") else "—"
@@ -500,22 +505,29 @@ import json, os
 import wt_autotrade as at
 d = os.path.join(at.DATA_DIR, "live", "state.json")
 ld = json.load(open(d, encoding="utf-8")).get("leaders") or {}
-print("отобрано по базе:", ld.get("count"), "| подтверждены по Hyperliquid:", ld.get("hl_ok"), "| проверяются:", ld.get("hl_wait"))
+print("отобрано по базе:", ld.get("count"), "| подтверждены по Hyperliquid:", ld.get("hl_ok"), "| проверяются:", ld.get("hl_wait"),
+      "| пограничных:", ld.get("near_total"), "найдено:", ld.get("hl_near"), "ещё проверяем:", ld.get("near_wait"))
 for r in ld.get("top", []):
-    print("кандидат", r["wallet"][:10] + "…", r.get("hl"), "| позиций", r.get("entries"), "| умение", r.get("dsr"), "| ROI", r.get("roi"))
+    print("кандидат", r["wallet"][:10] + "…", r.get("hl"), "| позиций", r.get("entries"), "| умение", r.get("dsr"), "| ROI", r.get("roi"),
+          "| худшая", r.get("worst"), ("| найден среди пограничных, по базе не прошёл: " + r["near"]) if r.get("near") else "")
 for o in ld.get("hl_out", []):
     print("отсеян по Hyperliquid", o["wallet"][:10] + "…", "—", "; ".join(o["fails"]))
 PY
 ```
 
 Перепроверка: сумма «подтверждены + проверяются + отсеяны» = «отобрано по
-базе»; через час после начала суток «проверяются» — 0 (кандидаты — первыми,
+базе»; у кандидата «ok» цифры — из его карточки выше (полные сделки), у
+«wait» — из базы; пограничные (раздел 160) — до 20, «ещё проверяем» к концу
+первого-второго часа суток — 0, найденные — в кандидатах с правилом, которое
+они не прошли по базе, и их карточка выше — без «не прошёл бы» и «не
+проверить»; через час после начала суток «проверяются» — 0 (кандидаты — первыми,
 до 10 минут на каждого после его профиля); у каждого отсеянного — правило
 из карточки этого кошелька выше. ROI карточки — от капитала на первую
 сделку окна (история капитала в профиле): у кандидатов с полным окном ROI
 карточки близок к ROI отбора по базе — сравнить и доложить расхождения.
 
-Ожидается: права 600; карточка у каждого сохранённого, вид 2 (раздел 158:
+Карточки теперь и у кандидатов, и у пограничных (разделы 159–160): «прочих» —
+не больше числа пограничных. Ожидается: права 600; карточка у каждого сохранённого, вид 2 (раздел 158:
 после обновления служба пересчитывает прежние в те же сутки — до 10 минут
 на трейдера, страница в минуту), сутки — сегодняшние; лишних — 0; у
 каждого «последняя» — его свежая сделка (не раньше, чем он на самом деле

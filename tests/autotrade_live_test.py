@@ -1593,6 +1593,14 @@ class CopyTest(Base):
                  "noacct": t(acct=0.0), "pf": t(plus=1.4, minus=1.0), "pf15": t(plus=1.5, minus=1.0),
                  "noplus": t(plus=0.0, minus=0.0), "dsr49": t(dsr=0.49), "dsr50": t(dsr=0.5),
                  "opens": t(pos=0, plus=0.0, minus=0.0)}   # одни открытия — не «с закрытиями»
+        near = {**cases, "two": t(pos=24, first=-59 * day)}
+        self.assertEqual(list(lv.core.near_miss(near, 0).items()),
+                         [("idle", "торговал за последние 14 дней"), ("young", "торгует от 60 дней"),
+                          ("pos24", "от 25 закрытых позиций за 180 дней")],
+                         "пограничные: не прошли по базе ровно одно правило о количестве данных; больше позиций — первыми; "
+                         "два правила, другое правило или одни открытия — нет")
+        with mock.patch.object(lv.core, "NEAR_MAX", 2):
+            self.assertEqual(list(lv.core.near_miss(near, 0)), ["idle", "young"], "не больше NEAR_MAX")
         self.assertEqual(sorted(lv.core.pick_traders(cases, 0)),
                          sorted(["age60", "dep2", "down9", "dsr50", "edge", "last14", "long", "ok", "pf15", "pos25", "short14",
                                     "turn", "worst25"]),
@@ -3117,6 +3125,56 @@ class KeptCardTest(Base):
         tr2.picked = {"0xv": tr2.picked["0xv"]}
         tr2.cards_step()
         self.assertEqual(set(self.cards()), {"0xv"})
+
+    def test_near_miss_found_by_full_trades_and_candidates_by_card_numbers(self) -> None:
+        """«Доведи до идеала» (12.12.2026): база — сито, Hyperliquid — правда.
+        Пограничный по базе (20 позиций — «от 25» не прошёл) по полным сделкам
+        проходит все правила — кандидат с пометкой; не проходит — не показан.
+        У проверенного кандидата цифры — с Hyperliquid, а не из базы."""
+        make_db(self.db, [])
+        self.picked("0xu", save=False)               # кандидат: в базе 30 позиций
+        self.picked("0xn", n=20, save=False)         # пограничный: в базе 20
+        self.picked("0xm", n=21, save=False)         # пограничный: по полным сделкам — ликвидация
+        start, day = self.day, lv.core.DAY_MS
+        tr = self.trader()
+        tr.leaders_day = -1
+        tr.refresh_leaders()
+        self.assertEqual(tr.near, {"0xm": "от 25 закрытых позиций за 180 дней", "0xn": "от 25 закрытых позиций за 180 дней"})
+        ld = self.state_of(tr)
+        self.assertEqual(([r["wallet"] for r in ld["top"]], ld["hl_near"], ld["near_total"], ld["near_wait"]), (["0xu"], 0, 2, 2),
+                         "пограничные — не в кандидатах, пока не проверены")
+        good = self.positions([start - (i + 1) * 4 * day for i in range(40)])
+        bad = [*good, {"coin": "ETH", "time": start - 3 * day, "dir": "Liquidated Isolated Long", "closedPnl": "-5",
+                       "startPosition": "0.05", "sz": "0.05", "side": "A", "px": "1900", "tid": "liq"}]
+        asked: list[dict] = []
+        tr.hl = self.fake_hl({"0xu": good, "0xn": good, "0xm": bad}, asked)
+        tr._profiles = {w: {"perp": {"main": {"acct": 1000.0}}} for w in ("0xu", "0xn", "0xm")}
+        self.steps(tr, 6)
+        self.assertEqual([q["user"] for q in asked], ["0xu", "0xu", "0xm", "0xm", "0xn", "0xn"],
+                         "кандидаты — первыми, затем пограничные (больше позиций в базе — первыми)")
+        cards = self.cards()
+        self.assertEqual((cards["0xn"]["fails"], cards["0xn"]["unsure"], cards["0xm"]["fails"]), ([], [], ["без ликвидаций"]))
+        ld = self.state_of(tr)
+        top = {r["wallet"]: r for r in ld["top"]}
+        self.assertEqual(set(top), {"0xu", "0xn"}, "пограничный прошёл по полным сделкам — кандидат; не прошёл — нет")
+        self.assertEqual((top["0xn"]["near"], top["0xn"]["hl"], "near" in top["0xu"]), ("от 25 закрытых позиций за 180 дней", "ok", False))
+        self.assertEqual((top["0xu"]["entries"], top["0xu"]["hl"], top["0xu"]["dsr"]), (40, "ok", cards["0xu"]["dsr"]),
+                         "проверенный кандидат — цифры с Hyperliquid (40 позиций), а не из базы (30)")
+        self.assertEqual((ld["hl_near"], ld["near_wait"], ld["hl_ok"], ld["hl_wait"], ld["hl_out"]), (1, 0, 1, 0, []))
+        self.assertEqual(lv.card_row("0xz", {"dsr": None, "sr": 0.5, "entries": True, "trades": "x", "pnl": 2.0}, {"hl": "ok"}),
+                         ((1.0, -0.5, "0xz"), {"wallet": "0xz", "pnl": 2.0, "sr": 0.5, "hl": "ok"}),
+                         "умения нет — в конец; не числа — мимо")
+        fresh = {"at": self.now, "v": lv.PROFILE_V}
+        tr._profiles, tr._prof_at = {"0xu": fresh, "0xm": fresh, "0xgone": fresh}, 0
+        tr.hl = mock.Mock(side_effect=OSError("нет"))
+        tr.profiles_step()
+        self.assertEqual(set(tr._profiles), {"0xu", "0xm"}, "профили кандидатов и пограничных — храним, выбывших — нет")
+        self.assertEqual(tr.hl.call_args[0][0]["user"], "0xn", "профиль пограничного — тоже (капитал на начало окна)")
+        ban = os.path.join(self.dir, "kept_banned.json")
+        with open(ban, "w", encoding="utf-8") as f:
+            json.dump({"0xn": self.now}, f)
+        tr.refresh_leaders()
+        self.assertNotIn("0xn", tr.near, "забаненный — не пограничный")
 
     def state_of(self, tr: lv.Trader) -> dict:
         return tr.st["leaders"]

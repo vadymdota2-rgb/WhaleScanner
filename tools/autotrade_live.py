@@ -870,6 +870,7 @@ class Signals:
         self._job: threading.Thread | None = None
         self._fail: tuple[int, str, float] | None = None   # фоновый отбор: сутки, сбой, когда
         self._bar: tuple[int, float] = (-1, 0.0)           # планка умения: сутки отбора, планка
+        self._near: tuple[int, dict[str, str]] = (-1, {})   # пограничные: сутки отбора, {кошелёк: правило}
 
     def leader_results(self, since: int, until: int) -> dict[str, list[float]]:
         """Итоги кошельков за [since, until) — для отбора трейдеров
@@ -892,6 +893,16 @@ class Signals:
         """Цена BTC на конец суток — того же отрезка, что отбор (для беты)."""
         with self._lock:
             return dict(self._btc)
+
+    def near(self, start: int) -> dict[str, str]:
+        """Пограничные отбора на сутки start (core.near_miss): {кошелёк:
+        правило, которое он не прошёл по базе бота}; отбора нет — пусто."""
+        with self._lock:
+            if self._picked is None or self._picked[1] != start:
+                return {}
+            if self._near[0] != start:
+                self._near = (start, core.near_miss(self._picked[0], start))
+            return dict(self._near[1])
 
     def twins(self, start: int) -> dict[str, str]:
         """Близнецы отбора на сутки start (core.score): {кошелёк: на кого из
@@ -1359,6 +1370,7 @@ class Trader:
         self.leaders: dict[str, list[float]] = {}
         self.leaders_day = -1                       # сутки (UTC), на которые отобраны
         self.picked: dict[str, list[float]] = {}    # отобранные фильтрами на эти сутки
+        self.near: dict[str, str] = {}   # пограничные по базе (core.near_miss): {кошелёк: правило} — перепроверка по Hyperliquid
         self.kept: Kept | None = None               # сохранённые трейдеры (общие на все счета службы)
         self._kept_keys: frozenset[str] = frozenset()
         self._ban: frozenset[str] = frozenset()     # забаненные владельцем (Kept.banned) — не кандидаты
@@ -2199,7 +2211,8 @@ class Trader:
             profiles = self._profiles = {w: p for w, p in raw.items() if isinstance(w, str) and isinstance(p, dict)} \
                 if isinstance(raw, dict) else {}
         day = now // core.DAY_MS * core.DAY_MS
-        if self._pick is not None and (gone := [w for w in profiles if w not in self.leaders and w not in self.picked]):
+        if self._pick is not None and (gone := [w for w in profiles if w not in self.leaders and w not in self.picked
+                                                and w not in self.near]):
             # Профили — только сохранённых и кандидатов: забаненных и выбывших — вон
             # (о забаненных с Hyperliquid не берём и не храним — правило владельца 06.12.2026).
             for w in gone:
@@ -2212,7 +2225,8 @@ class Trader:
         # сутки нет); у прежних кандидатов — как обычно, раз в сутки. Сохранённые —
         # первыми; профиль прежнего вида (PROFILE_V) — снова.
         # Забаненных здесь нет (picked — без них): с Hyperliquid о них не берём.
-        todo = [w for w in [*sorted(self.leaders), *sorted(set(self.picked) - set(self.leaders))]
+        todo = [w for w in [*sorted(self.leaders), *sorted(set(self.picked) - set(self.leaders)),
+                            *sorted(set(self.near) - set(self.leaders))]
                 if (num(profiles.get(w, {}).get("at")) < day or (w in self.leaders and profiles.get(w, {}).get("rules") != rules)
                     or profiles.get(w, {}).get("v") != PROFILE_V)
                 and self._prof_fail.get((w, day), 0) < PROFILE_TRIES]
@@ -2303,14 +2317,17 @@ class Trader:
             raw = got.get("traders") if isinstance(got, dict) else None
             self._cards = {w: c for w, c in raw.items() if isinstance(w, str) and isinstance(c, dict)} if isinstance(raw, dict) else {}
             self._leaders_view(self._kept_keys)   # перепроверка кандидатов — из файла, после перезапуска
-        cards = {w: c for w, c in self._cards.items() if w in self.leaders or w in self.picked}
-        self._card_hl = {w: v for w, v in self._card_hl.items() if w in self.leaders or w in self.picked}
-        if len(cards) != len(self._cards):   # не сохранённые и не кандидаты — вон
+        keep = {*self.leaders, *self.picked, *self.near}
+        cards = {w: c for w, c in self._cards.items() if w in keep}
+        self._card_hl = {w: v for w, v in self._card_hl.items() if w in keep}
+        if len(cards) != len(self._cards):   # не сохранённые, не кандидаты и не пограничные — вон
             self._cards = cards
             self._write_cards(path)
-        # Кандидаты — первыми (их перепроверка решает, показывать ли их), затем сохранённые;
-        # только когда у него есть свежий профиль (капитал на начало окна) или профиль не дался.
-        todo = [w for w in [*sorted(set(self.picked) - set(self.leaders)), *sorted(self.leaders)]
+        # Кандидаты — первыми (их перепроверка решает, показывать ли их), затем пограничные
+        # (вдруг по полным сделкам проходят), затем сохранённые; только когда у него есть
+        # свежий профиль (капитал на начало окна) или профиль не дался.
+        todo = [w for w in [*sorted(set(self.picked) - set(self.leaders)), *[w for w in self.near if w not in self.leaders],
+                            *sorted(self.leaders)]
                 if (cards.get(w, {}).get("day"), cards.get(w, {}).get("v")) != (start, CARD_V)
                 and self._card_fail.get((w, start), 0) < PROFILE_TRIES and self._prof_ready(w, start)]
         now = self.clock()
@@ -2352,7 +2369,7 @@ class Trader:
                     **({"capped": True} if cover > since else {})}
         self._cards = cards
         self._write_cards(path)
-        if w in self.picked:
+        if w in self.picked or w in self.near:
             self._leaders_view(self._kept_keys)
 
     def _prof_ready(self, w: str, day: int) -> bool:
@@ -2612,6 +2629,7 @@ class Trader:
                            + ", ".join(f"без «{n}» — {k}" for n, k in funnel["without"]))
         if self._pick is not None:
             self.picked = {w: r for w, r in self._pick[1].items() if w not in ban}
+            self.near = {w: n for w, n in self.sig.near(self._pick[0]).items() if w not in ban and w not in self.picked}
             self._leaders_view(keys)
         if ban != self._ban:
             self.event(f"в бане владельца: {len(ban)} — не кандидаты, не опрашиваем")
@@ -2634,33 +2652,49 @@ class Trader:
     def _leaders_view(self, keys: frozenset[str]) -> None:
         """Отбор на сутки — во вкладку (st["leaders"]). Кандидаты — до TOP_MAX
         без сохранённых; сохранённые из отбора — сверх (их карточка — в
-        развороте; во вкладке — своим списком, 06.12.2026). Порядок — по
-        умению (правило владельца 11.12.2026). Перепроверка по полным сделкам
-        Hyperliquid (правило владельца 12.12.2026: в базе бота сделок
-        трейдера бывает меньше, чем на самом деле): кандидат, чья карточка
-        (cards_step) не прошла хоть одно правило, — не в кандидатах, а в hl_out
-        с причинами; карточки ещё нет — hl «wait», есть и прошёл — «ok»."""
+        развороте; во вкладке — своим списком, 06.12.2026). Перепроверка по
+        полным сделкам Hyperliquid (правила владельца 12.12.2026: в базе бота
+        сделок трейдера бывает меньше, чем на самом деле; «доведи до
+        идеала»): база — сито, Hyperliquid — правда. Отобранный по базе, чья
+        карточка (cards_step) не прошла хоть одно правило, — не в кандидатах, а
+        в hl_out с причинами; прошёл — кандидат с цифрами карточки (hl «ok»);
+        карточки ещё нет — цифры базы, hl «wait». Пограничный по базе
+        (core.near_miss), чья карточка прошла все правила и проверить можно
+        всё, — кандидат с цифрами карточки и near — правило, которое он не
+        прошёл по базе. Порядок — по умению (правило владельца 11.12.2026)."""
         if self._pick is None:
             return
         start, picked, funnel, wallets = self._pick
+        twins = self.sig.twins(start)
         out: dict[str, list[str]] = {}
-        for w in self.picked:
+        rows: list[tuple[tuple[float, float, str], dict[str, Any]]] = []
+        for w, r in self.picked.items():
             c = self._hl_card(w)
             fails = c.get("fails") if c is not None else None
             if isinstance(fails, list) and fails:
                 out[w] = [str(x)[:120] for x in fails[:16]]
-        order = sorted(((w, r) for w, r in self.picked.items() if w not in out), key=lambda kv: (-kv[1][21], -kv[1][20], kv[0]))
-        twins = self.sig.twins(start)
-        top = [kv for kv in order if kv[0] not in keys][:TOP_MAX] + [kv for kv in order if kv[0] in keys]
-        wait = [w for w in self.picked if self._hl_card(w) is None]
+            elif c is not None:
+                rows.append(card_row(w, c, {"hl": "ok", **({"twin": twins[w]} if w in twins else {})}))
+            else:
+                rows.append(((-100 * r[21], -r[20], w), {
+                    "wallet": w, "trades": int(r[0]), "wins": int(r[1]), "pnl": round(r[2], 2),
+                    "hold_h": round(r[3] / core.HOUR_MS, 1), **trader_card(r),
+                    **({"twin": twins[w]} if w in twins else {}), "hl": "wait"}))
+        near = 0
+        for w, rule in self.near.items():
+            c = self._hl_card(w)
+            if c is not None and c.get("fails") == [] and c.get("unsure") == []:
+                rows.append(card_row(w, c, {"hl": "ok", "near": rule}))
+                near += 1
+        order = [e for _, e in sorted(rows, key=lambda x: x[0])]
+        top = [e for e in order if e["wallet"] not in keys][:TOP_MAX] + [e for e in order if e["wallet"] in keys]
+        wait = sum(1 for _, e in rows if e["hl"] == "wait")
         self.st["leaders"] = {"day": start, "count": len(self.picked), "banned": len(picked) - len(self.picked),
                               "wallets": wallets, "funnel": funnel, "kept": len(keys),
-                              "hl_ok": len(self.picked) - len(out) - len(wait), "hl_wait": len(wait),
+                              "hl_ok": len(self.picked) - len(out) - wait, "hl_wait": wait,
                               "hl_out": [{"wallet": w, "fails": f} for w, f in sorted(out.items())],
-                              "top": [{"wallet": w, "trades": int(r[0]), "wins": int(r[1]), "pnl": round(r[2], 2),
-                                       "hold_h": round(r[3] / core.HOUR_MS, 1), **trader_card(r),
-                                       **({"twin": twins[w]} if w in twins else {}),
-                                       "hl": "wait" if w in wait else "ok"} for w, r in top]}
+                              "hl_near": near, "near_total": len(self.near),
+                              "near_wait": sum(1 for w in self.near if self._hl_card(w) is None), "top": top}
 
     def _skip(self, code: str, why: str) -> str:
         """Причина пропуска: текст — вкладке, код — в счётчик за сутки."""
@@ -3620,6 +3654,18 @@ def page_walk(nxt: int, edge: set[str], rows: list[dict[str, Any]]) -> tuple[lis
 # 12.12.2026). Факты (ликвидация, убыток позиции, пополнения, торговал за 14
 # дней) — и по части окна факты.
 RULES_WINDOW, RULES_ACCT, RULE_SKILL, RULES_SAMPLE = (0, 1), (6, 9), 11, (3, 4, 7, 10)
+
+
+CARD_ROW = ("trades", "wins", "pnl", "hold_h", "first", "days", "entries", "liq", "plus", "minus", "deps", "acct", "roi",
+            "last", "short", "edge", "worst", "down", "turn", "sr", "dsr")
+
+
+def card_row(w: str, c: dict[str, Any], extra: dict[str, Any]) -> tuple[tuple[float, float, str], dict[str, Any]]:
+    """Строка кандидата во вкладку — по карточке его полных сделок с
+    Hyperliquid (числа, как у отбора по базе, — trader_card), и ключ
+    порядка: умение %, Шарп (умения нет — в конец)."""
+    row = {k: c[k] for k in CARD_ROW if isinstance(c.get(k), (int, float)) and not isinstance(c.get(k), bool)}
+    return (-num(c.get("dsr") if c.get("dsr") is not None else -1), -num(c.get("sr")), w), {"wallet": w, **row, **extra}
 
 
 def trader_box(r: list[float], start: int, part: bool = False) -> dict[str, Any]:
