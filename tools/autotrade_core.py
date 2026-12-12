@@ -373,6 +373,49 @@ def skill_pool(res: dict[str, list[float]], start: int) -> list[str]:
     return [w for w, r in res.items() if all(ok(r) for _, anti, ok in rules if not anti)]
 
 
+def _skill_base(btc: dict[int, tuple[int, float]], start: int) -> tuple[range, list[float], float, float]:
+    """Сутки окна умения и дневной доход BTC за них: (сутки, доход BTC,
+    его среднее, сумма квадратов отклонений). Сутки — только те, за которые
+    в базе есть данные (первая цена BTC): база моложе окна — без нулей до её
+    начала (они искажают оценку); не меньше двух."""
+    lo, hi = start // DAY_MS - LEADER_DAYS, start // DAY_MS
+    span = range(max(lo, min(min(btc, default=lo), hi - 2)), hi)
+    px = {d: v[1] for d, v in btc.items()}
+    b = [px[d] / px[d - 1] - 1 if px.get(d) and px.get(d - 1) else 0.0 for d in span]
+    mb = statistics.fmean(b)
+    return span, b, mb, sum((y - mb) ** 2 for y in b)
+
+
+def skill_one(mine: dict[int, float], base: tuple[range, list[float], float, float]) -> tuple[float, float, list[float]]:
+    """Умение одного кошелька: его дневной доход за сутки окна за вычетом
+    беты к BTC → (коэффициент Шарпа, его ошибка, остаток по суткам)."""
+    span, b, mb, vb = base
+    x = [mine.get(d, 0.0) for d in span]
+    mx = statistics.fmean(x)
+    beta = sum((xi - mx) * (yi - mb) for xi, yi in zip(x, b, strict=True)) / vb if vb > 0 else 0.0
+    e = [xi - beta * yi for xi, yi in zip(x, b, strict=True)]
+    m, sd, skew, kurt = moments(e)
+    sr = m / sd if sd > 0 else 0.0
+    return sr, sharpe_se(sr, len(e), skew, kurt), e
+
+
+def dsr_of(sr: float, se: float, bar: float) -> float:
+    """Вероятность, что коэффициент Шарпа выше планки bar (дефлированный)."""
+    return 0.5 * (1 + math.erf((sr - bar) / se / math.sqrt(2)))
+
+
+def skill_bar(res: dict[str, list[float]], start: int) -> float:
+    """Планка умения на сутки start (после score): лучший Шарп, какого ждём
+    и без умения среди прошедших все правила, кроме самого умения."""
+    rules = trader_rules(start)[:-1]
+    return sr_bar([res[w][20] for w in skill_pool(res, start) if all(ok(res[w]) for _, _, ok in rules)])
+
+
+def trader_fails(r: list[float], start: int) -> list[str]:
+    """Какие правила отбора кошелёк не прошёл бы (названия по порядку)."""
+    return [name for name, _, ok in trader_rules(start) if not ok(r)]
+
+
 def score(res: dict[str, list[float]], daily: dict[str, dict[int, float]], btc: dict[int, tuple[int, float]],
           start: int) -> dict[str, str]:
     """Умение: дневной доход за LEADER_DAYS до start за вычетом беты к BTC →
@@ -383,30 +426,15 @@ def score(res: dict[str, list[float]], daily: dict[str, dict[int, float]], btc: 
     планка — по прошедшим все прочие. → близнецы {кошелёк: на кого из
     стоящих выше похож}."""
     rules = trader_rules(start)[:-1]
-    # Сутки — только те, за которые в базе есть данные (первая цена BTC): база
-    # моложе окна — без нулей до её начала (они искажают оценку); не меньше двух.
-    lo, hi = start // DAY_MS - LEADER_DAYS, start // DAY_MS
-    span = range(max(lo, min(min(btc, default=lo), hi - 2)), hi)
-    px = {d: v[1] for d, v in btc.items()}
-    b = [px[d] / px[d - 1] - 1 if px.get(d) and px.get(d - 1) else 0.0 for d in span]
-    mb = statistics.fmean(b)
-    vb = sum((y - mb) ** 2 for y in b)
+    base = _skill_base(btc, start)
     series: dict[str, list[float]] = {}
     se: dict[str, float] = {}
     for w in skill_pool(res, start):
-        r = res[w]
-        mine = daily.get(w, {})
-        x = [mine.get(d, 0.0) for d in span]
-        mx = statistics.fmean(x)
-        beta = sum((xi - mx) * (yi - mb) for xi, yi in zip(x, b, strict=True)) / vb if vb > 0 else 0.0
-        e = [xi - beta * yi for xi, yi in zip(x, b, strict=True)]
-        m, sd, skew, kurt = moments(e)
-        r[20] = m / sd if sd > 0 else 0.0
-        series[w], se[w] = e, sharpe_se(r[20], len(e), skew, kurt)
+        res[w][20], se[w], series[w] = skill_one(daily.get(w, {}), base)
     pool = [w for w in series if all(ok(res[w]) for _, _, ok in rules)]
     bar = sr_bar([res[w][20] for w in pool])
     for w in series:
-        res[w][21] = 0.5 * (1 + math.erf((res[w][20] - bar) / se[w] / math.sqrt(2)))
+        res[w][21] = dsr_of(res[w][20], se[w], bar)
     order = sorted((w for w in pool if 100 * res[w][21] >= TRADER_MIN_DSR), key=lambda w: (-res[w][21], -res[w][20]))
     twins: dict[str, str] = {}
     lead: list[str] = []
@@ -417,6 +445,48 @@ def score(res: dict[str, list[float]], daily: dict[str, dict[int, float]], btc: 
         else:
             twins[w] = twin
     return twins
+
+
+# Сделки с Hyperliquid (userFillsByTime) — в строки, как в базе бота: код
+# направления (hyperliquid_core.cpp dirCode), позиция до сделки, итог — нано.
+HL_DIRS = {"Open Long": OPEN_LONG, "Open Short": OPEN_SHORT, "Close Long": CLOSE_LONG, "Close Short": 4,
+           "Long > Short": 5, "Short > Long": 5}
+
+
+def hl_dir(d: str) -> int:
+    """Код направления сделки Hyperliquid: открытие, закрытие, разворот,
+    ликвидация лонга (6) или шорта (7), иное (8)."""
+    if d in HL_DIRS:
+        return HL_DIRS[d]
+    if "Liquidat" in d:
+        return LIQ_LONG if "Long" in d else 7
+    return 8
+
+
+def _signed_nanos(v: Any) -> int | None:
+    try:
+        d = Decimal(str(v)) * NANOS
+    except (InvalidOperation, ValueError):
+        return None
+    return int(d) if d.is_finite() else None
+
+
+def hl_rows(wallet: str, fills: Iterable[Any], acct: float) -> list[tuple[Any, ...]]:
+    """Сделки кошелька с Hyperliquid → строки trader_results (по бумаге и
+    времени): кошелёк, бумага, время, код, flat, итог нано, позиция до нано,
+    размер, сторона, цена, капитал нано (acct — его капитал сейчас: в
+    сделках Hyperliquid капитала нет). Спот и мусор — мимо."""
+    out = []
+    for f in fills:
+        if not isinstance(f, dict) or not is_perp(str(f.get("coin") or "")):
+            continue
+        t, pnl, start = _num(f.get("time")), _signed_nanos(f.get("closedPnl") or 0), _signed_nanos(f.get("startPosition"))
+        if t <= 0 or pnl is None:
+            continue
+        out.append((wallet, str(f["coin"]), int(t), hl_dir(str(f.get("dir") or "")), 0, pnl, start, str(f.get("sz")),
+                    str(f.get("side")), str(f.get("px")), int(acct * NANOS), str(f.get("tid"))))
+    out.sort(key=lambda x: (x[1], x[2], x[11]))
+    return [x[:11] for x in out]
 
 
 def pick_traders(res: dict[str, list[float]], start: int) -> dict[str, list[float]]:

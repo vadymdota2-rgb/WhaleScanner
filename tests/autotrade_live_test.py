@@ -2753,6 +2753,163 @@ class GeniusTest(Base):
         self.assertEqual(top[0]["dsr"], 90.0)
 
 
+class KeptCardTest(Base):
+    """Карточка отбора у сохранённых (правило владельца 11.12.2026: «всю
+    информацию хочу видеть и у сохранённых, и у добавленных вручную»): из
+    базы бота — как у кандидата, с умением, даже не прошедшему правила;
+    нет в базе — его сделки с Hyperliquid по страницам."""
+
+    def cards(self) -> dict:
+        with open(os.path.join(self.dir, lv.CARDS_FILE), encoding="utf-8") as f:
+            return json.load(f)["traders"]
+
+    def test_core_helpers(self) -> None:
+        core = lv.core
+        self.assertEqual([core.hl_dir(d) for d in ("Open Long", "Open Short", "Close Long", "Close Short", "Long > Short",
+                                                    "Short > Long", "Liquidated Isolated Long", "Liquidated Cross Short",
+                                                    "Auto-Deleveraging", "")], [1, 2, 3, 4, 5, 5, 6, 7, 8, 8])
+        fills = [{"coin": "ETH", "time": 2000, "dir": "Close Long", "closedPnl": "5.5", "startPosition": "1", "sz": "1",
+                  "side": "A", "px": "110", "tid": 2},
+                 {"coin": "ETH", "time": 1000, "dir": "Open Long", "closedPnl": "0", "startPosition": "0", "sz": "1",
+                  "side": "B", "px": "100", "tid": 1},
+                 {"coin": "BTC", "time": 3000, "dir": "Open Short", "startPosition": "мусор", "sz": "1", "side": "A", "px": "1",
+                  "tid": 3},
+                 {"coin": "@107", "time": 1, "closedPnl": "0"}, {"coin": "ETH", "time": 0, "closedPnl": "0"},
+                 {"coin": "ETH", "time": 5, "closedPnl": "x"}, "мусор"]
+        rows = core.hl_rows("0xa", fills, 200.0)
+        n = core.NANOS
+        self.assertEqual(rows, [("0xa", "BTC", 3000, 2, 0, 0, None, "1", "A", "1", 200 * n),
+                                ("0xa", "ETH", 1000, 1, 0, 0, 0, "1", "B", "100", 200 * n),
+                                ("0xa", "ETH", 2000, 3, 0, int(5.5 * n), n, "1", "A", "110", 200 * n)],
+                         "по бумаге и времени; спот, без времени и с мусором в итоге — мимо; позиция до — нано или None")
+        r = core.trader_results(rows, 10_000, 0)["0xa"]
+        self.assertEqual((r[12], r[16], round(r[15], 3)), (1, 1, 0.1), "заход ETH: ход +10 %")
+        self.assertIn("от 25 закрытых позиций за 180 дней", core.trader_fails(r, 10_000))
+        self.assertAlmostEqual(core.dsr_of(0.2, 0.1, 0.2), 0.5)
+
+    def test_from_db_with_skill_even_if_rules_fail(self) -> None:
+        make_db(self.db, [])
+        self.picked("0xt", save=False)
+        self.picked("0xs", hold=MIN, save=False)   # скальпер — правила не прошёл бы
+        start = self.day
+        tr = self.trader()
+        self.assertIsNone(tr.sig.card(start, "0xt"), "отбора ещё нет")
+        self.assertEqual(tr.sig.bar(start), 0.0)
+        tr.sig.leaders(start)
+        self.assertIsNone(tr.sig.card(start, "0xnone"), "нет в базе — None")
+        self.assertIsNone(tr.sig.card(start + lv.core.DAY_MS, "0xt"), "другие сутки — None")
+        good = tr.sig.card(start, "0xt")
+        self.assertIsNotNone(good)
+        tr._pick, tr.leaders = (start, {}, {}, 0), {"0xt": [1.0], "0xs": [1.0]}
+        tr.cards_step()
+        got = self.cards()
+        self.assertEqual(set(got), {"0xt", "0xs"})
+        self.assertEqual((got["0xt"]["src"], got["0xt"]["fails"], got["0xt"]["entries"], got["0xt"]["day"]), ("db", [], 30, start))
+        self.assertGreaterEqual(got["0xt"]["dsr"], 50)
+        self.assertIn("не скальпер: позиций короче 20 минут — меньше 50 %", got["0xs"]["fails"])
+        self.assertIsNotNone(got["0xs"]["dsr"], "не прошёл правила — умение всё равно посчитано")
+        self.assertGreater(got["0xs"]["sr"], 0)
+        self.assertEqual(oct(os.stat(os.path.join(self.dir, lv.CARDS_FILE)).st_mode & 0o777), "0o600")
+        with mock.patch.object(tr.sig, "card", side_effect=AssertionError("за сутки — один раз")):
+            tr.cards_step()
+        tr.leaders = {"0xt": [1.0]}   # удалён из сохранённых — карточка вон
+        tr.cards_step()
+        self.assertEqual(set(self.cards()), {"0xt"})
+        tr2 = self.trader()   # после перезапуска — из файла
+        tr2._pick, tr2.leaders = (start, {}, {}, 0), {"0xt": [1.0]}
+        with mock.patch.object(tr2.sig, "card", side_effect=AssertionError("уже есть")):
+            tr2.cards_step()
+        tr3 = self.trader()
+        tr3._pick, tr3.leaders = (start + lv.core.DAY_MS, {}, {}, 0), {"0xt": [1.0]}
+        with mock.patch.object(tr3.sig, "card", side_effect=lv.sqlite3.OperationalError("занята")), \
+                mock.patch.object(tr3, "hl", side_effect=AssertionError("сначала база")):
+            tr3._card_at = self.now   # Hyperliquid — не раньше чем через минуту
+            tr3.cards_step()
+        self.assertTrue(any("карточка трейдера 0xt… не посчитана — занята" in x for x in self.logs), self.logs)
+        tr4 = self.trader()
+        tr4.cards_step()   # отбора нет — ничего
+
+    def test_from_hyperliquid_by_pages(self) -> None:
+        make_db(self.db, [])
+        start = self.day
+        tr = self.trader()
+        tr._pick, tr.leaders = (start, {}, {}, 0), {"0xm": [1.0]}
+        tr._profiles = {"0xm": {"perp": {"main": {"acct": 150.0}, "xyz": {"acct": 50.0}, "bad": 1}}}
+        day = lv.core.DAY_MS
+        page1 = []
+        for i in range(lv.HIST_PAGE // 2):   # 1000 позиций: открытие и закрытие с ходом +1 %
+            t = start - 170 * day + i * 3 * 3_600_000
+            page1 += [{"coin": "ETH", "time": t, "dir": "Open Long", "closedPnl": "0", "startPosition": "0", "sz": "0.05",
+                       "side": "B", "px": "2000", "tid": 2 * i},
+                      {"coin": "ETH", "time": t + 2 * 3_600_000, "dir": "Close Long", "closedPnl": str(1 + i % 3),
+                       "startPosition": "0.05", "sz": "0.05", "side": "A", "px": "2020", "tid": 2 * i + 1}]
+        last = page1[-1]["time"]
+        page2 = [page1[-1], {"coin": "@107", "time": last + 1, "tid": "s"},
+                 {"coin": "ETH", "time": last + 5, "dir": "Open Short", "closedPnl": "0", "startPosition": "0", "sz": "1",
+                  "side": "A", "px": "2000", "tid": "x"}]
+        asked: list[dict] = []
+        pages = iter([OSError("сеть"), page1, page2])
+
+        def hl(q: dict) -> object:
+            asked.append(q)
+            got = next(pages)
+            if isinstance(got, Exception):
+                raise got
+            return got
+        tr.hl = hl
+        tr.cards_step()
+        self.assertTrue(any("сделки трейдера 0xm… для карточки не получены — сеть" in x for x in self.logs))
+        tr.cards_step()
+        self.assertEqual(len(asked), 1, "не ответил — повтор не раньше чем через минуту")
+        self.now += lv.PROFILE_GAP_SEC * 1000
+        tr.cards_step()
+        self.assertFalse(os.path.exists(os.path.join(self.dir, lv.CARDS_FILE)), "страница полная — дальше следующей")
+        self.now += lv.PROFILE_GAP_SEC * 1000
+        tr.cards_step()
+        self.assertEqual([q["startTime"] for q in asked], [start - 180 * day, start - 180 * day, last])
+        self.assertEqual({q["endTime"] for q in asked}, {start - 1})
+        c = self.cards()["0xm"]
+        self.assertEqual((c["src"], c["entries"], c["acct"], c["edge"], c["day"]), ("hl", 1000, 200.0, 1.0, start),
+                         "1000 заходов (на стыке страниц — не дважды), капитал — из профиля, ход +1 %")
+        self.assertNotIn("capped", c)
+        self.assertGreater(c["sr"], 0)
+        self.assertIsNotNone(c["dsr"])
+
+    def test_hyperliquid_capped_failures_and_empty(self) -> None:
+        make_db(self.db, [])
+        start = self.day
+        tr = self.trader()
+        tr._pick, tr.leaders = (start, {}, {}, 0), {"0xc": [1.0], "0xe": [1.0]}
+        same = [{"coin": "ETH", "time": start - 5 * lv.core.DAY_MS, "dir": "Open Long", "closedPnl": "0",
+                 "startPosition": "0", "sz": "1", "side": "B", "px": "1", "tid": i} for i in range(lv.HIST_PAGE)]
+        asked: list[dict] = []
+        tr.hl = lambda q: asked.append(q) or (same if q["user"] == "0xc" else [])
+        for _ in range(lv.CARD_PAGES + 2):
+            self.now += lv.PROFILE_GAP_SEC * 1000
+            tr.cards_step()
+        cards = self.cards()
+        self.assertTrue(cards["0xc"].get("capped"), "Hyperliquid отдаёт последние 10 000 — дальше не спрашиваем")
+        t = start - 5 * lv.core.DAY_MS
+        self.assertEqual([q["startTime"] for q in asked if q["user"] == "0xc"][:3], [start - 180 * lv.core.DAY_MS, t, t + 1],
+                         "вся страница в одну мс и уже учтена — дальше со следующей")
+        self.assertEqual((cards["0xe"]["entries"], cards["0xe"]["acct"], cards["0xe"]["dsr"]),
+                         (0, 0.0, cards["0xe"]["dsr"]), "сделок нет, профиля нет — нули")
+        self.assertIn("от 25 закрытых позиций за 180 дней", cards["0xe"]["fails"])
+        tr2 = self.trader()
+        tr2._pick, tr2.leaders = (start, {}, {}, 0), {"0xf": [1.0]}
+        tr2.hl = mock.Mock(side_effect=OSError("нет"))
+        for _ in range(lv.PROFILE_TRIES + 2):
+            self.now += lv.PROFILE_GAP_SEC * 1000
+            tr2.cards_step()
+        self.assertEqual(tr2.hl.call_count, lv.PROFILE_TRIES, "не ответил три раза — до завтра")
+        with open(os.path.join(self.dir, lv.CARDS_FILE), "w", encoding="utf-8") as f:
+            f.write("{порча")
+        tr3 = self.trader()
+        tr3._pick, tr3.leaders = (start, {}, {}, 0), {}
+        tr3.cards_step()
+        self.assertEqual(tr3._cards, {}, "файл испорчен — с нуля")
+
+
 class AccountsTest(Base):
     """Счета друзей (правило владельца 01.12.2026): ключ — во входящем от API,
     служба сразу шифрует его в хранилище и стирает входящий; на каждый счёт —
