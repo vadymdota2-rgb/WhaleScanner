@@ -3558,8 +3558,12 @@ def page_walk(nxt: int, edge: set[str], rows: list[dict[str, Any]]) -> tuple[lis
 # Правила отбора (core.trader_rules), которых по карточке не проверить: по
 # неполному окну — число позиций за 180 дней и «торгует от 60 дней» (не
 # прошёл по части — по всему окну мог бы); без капитала — убыток позиции и
-# оборот; без умения (мало суток) — само умение.
-RULES_WINDOW, RULES_ACCT, RULE_SKILL = (0, 1), (6, 9), 11
+# оборот; без умения (мало суток) — само умение; окно неполное и позиций в нём
+# меньше 25 — доли по позициям (скальпер, запас на опоздание, доливы, профит-
+# фактор): по двум позициям за сутки ничего не доказать (проверка на сервере
+# 12.12.2026). Факты (ликвидация, убыток позиции, пополнения, торговал за 14
+# дней) — и по части окна факты.
+RULES_WINDOW, RULES_ACCT, RULE_SKILL, RULES_SAMPLE = (0, 1), (6, 9), 11, (3, 4, 7, 10)
 
 
 def trader_box(r: list[float], start: int, part: bool = False) -> dict[str, Any]:
@@ -3569,7 +3573,8 @@ def trader_box(r: list[float], start: int, part: bool = False) -> dict[str, Any]
     нет, умение не посчитано), на какие сутки. Капитала нет — ROI, худшей
     позиции и оборота нет (None), а не 0."""
     names = [n for n, _, _ in core.trader_rules(start)]
-    skip = {*(RULES_WINDOW if part else ()), *(RULES_ACCT if r[10] <= 0 else ()), *((RULE_SKILL,) if r[21] < 0 else ())}
+    skip = {*(RULES_WINDOW if part else ()), *(RULES_ACCT if r[10] <= 0 else ()), *((RULE_SKILL,) if r[21] < 0 else ()),
+            *(RULES_SAMPLE if part and r[12] < core.TRADER_MIN_POSITIONS else ())}
     fails = core.trader_fails(r, start)
     card = trader_card(r)
     if r[10] <= 0:
