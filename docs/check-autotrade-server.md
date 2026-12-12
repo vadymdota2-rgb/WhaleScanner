@@ -39,8 +39,8 @@ export PYTHONDONTWRITEBYTECODE=1        # никакого __pycache__ в кат
 ## 1. Версии — дошёл ли автодеплой
 
 ```bash
-git -C ~/WhaleScanner log --oneline -1     # ожидается «Автоторговля: карточки сохранённых — сделки от новых к старым» или новее
-git -C ~/WalletTracker log --oneline -1    # ожидается «Автоторговля: вкладка — карточка сохранённого: с какой даты и что не проверить» или новее
+git -C ~/WhaleScanner log --oneline -1     # ожидается «Автоторговля: кандидаты — перепроверка по полным сделкам Hyperliquid» или новее
+git -C ~/WalletTracker log --oneline -1    # ожидается «Автоторговля: вкладка — кандидаты, перепроверенные по Hyperliquid» или новее
 systemctl show whale-autotrade -p ActiveEnterTimestamp   # служба перезапускается сама, когда меняется её код
 git -C ~/WhaleScanner log -1 --format=%ci -- tools/autotrade_live.py tools/autotrade_core.py
 git -C ~/WhaleScanner status --short | head; git -C ~/WalletTracker status --short | head   # изменённых файлов нет (?? — данные бота, это нормально)
@@ -494,7 +494,26 @@ for w, c in cards.items():
           "| не проверить: " + "; ".join(c.get("unsure") or []) if c.get("unsure") else "")
 PY
 journalctl -u whale-autotrade --since '-1 day' --no-pager | grep -c 'для карточки не получены'
+# Перепроверка кандидатов по полным сделкам Hyperliquid (раздел 159): что во вкладке
+cd "$T" && PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=~/WalletTracker python3 -B - <<'PY'
+import json, os
+import wt_autotrade as at
+d = os.path.join(at.DATA_DIR, "live", "state.json")
+ld = json.load(open(d, encoding="utf-8")).get("leaders") or {}
+print("отобрано по базе:", ld.get("count"), "| подтверждены по Hyperliquid:", ld.get("hl_ok"), "| проверяются:", ld.get("hl_wait"))
+for r in ld.get("top", []):
+    print("кандидат", r["wallet"][:10] + "…", r.get("hl"), "| позиций", r.get("entries"), "| умение", r.get("dsr"), "| ROI", r.get("roi"))
+for o in ld.get("hl_out", []):
+    print("отсеян по Hyperliquid", o["wallet"][:10] + "…", "—", "; ".join(o["fails"]))
+PY
 ```
+
+Перепроверка: сумма «подтверждены + проверяются + отсеяны» = «отобрано по
+базе»; через час после начала суток «проверяются» — 0 (кандидаты — первыми,
+до 10 минут на каждого после его профиля); у каждого отсеянного — правило
+из карточки этого кошелька выше. ROI карточки — от капитала на первую
+сделку окна (история капитала в профиле): у кандидатов с полным окном ROI
+карточки близок к ROI отбора по базе — сравнить и доложить расхождения.
 
 Ожидается: права 600; карточка у каждого сохранённого, вид 2 (раздел 158:
 после обновления служба пересчитывает прежние в те же сутки — до 10 минут

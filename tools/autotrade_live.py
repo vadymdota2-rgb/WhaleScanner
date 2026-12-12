@@ -2302,13 +2302,17 @@ class Trader:
                 got = None
             raw = got.get("traders") if isinstance(got, dict) else None
             self._cards = {w: c for w, c in raw.items() if isinstance(w, str) and isinstance(c, dict)} if isinstance(raw, dict) else {}
-        cards = {w: c for w, c in self._cards.items() if w in self.leaders}
-        self._card_hl = {w: v for w, v in self._card_hl.items() if w in self.leaders}
-        if len(cards) != len(self._cards):   # удалённые из сохранённых — вон
+            self._leaders_view(self._kept_keys)   # перепроверка кандидатов — из файла, после перезапуска
+        cards = {w: c for w, c in self._cards.items() if w in self.leaders or w in self.picked}
+        self._card_hl = {w: v for w, v in self._card_hl.items() if w in self.leaders or w in self.picked}
+        if len(cards) != len(self._cards):   # не сохранённые и не кандидаты — вон
             self._cards = cards
             self._write_cards(path)
-        todo = [w for w in sorted(self.leaders) if (cards.get(w, {}).get("day"), cards.get(w, {}).get("v")) != (start, CARD_V)
-                and self._card_fail.get((w, start), 0) < PROFILE_TRIES]
+        # Кандидаты — первыми (их перепроверка решает, показывать ли их), затем сохранённые;
+        # только когда у него есть свежий профиль (капитал на начало окна) или профиль не дался.
+        todo = [w for w in [*sorted(set(self.picked) - set(self.leaders)), *sorted(self.leaders)]
+                if (cards.get(w, {}).get("day"), cards.get(w, {}).get("v")) != (start, CARD_V)
+                and self._card_fail.get((w, start), 0) < PROFILE_TRIES and self._prof_ready(w, start)]
         now = self.clock()
         if not todo or now - self._card_at < PROFILE_GAP_SEC * 1000:
             return
@@ -2329,7 +2333,8 @@ class Trader:
             return
         self._card_hl.pop(w, None)
         cover = int(page["hi"])   # сделки — сплошь с cover до начала суток отбора
-        acct = card_acct((self._profiles or {}).get(w))
+        times = [int(num(f.get("time"))) for f in page["fills"]]
+        acct = card_acct((self._profiles or {}).get(w), min(times, default=cover))
         res = core.trader_results(core.hl_rows(w, page["fills"], acct), start, cover)
         r = res.get(w) or [0, 0, 0.0, 0, 0, 0, 0, 0.0, 0.0, 0, 0.0, 0, 0, 0, 0, 0.0, 0, 0.0, 0, 0.0, 0.0, -1.0]
         r[19] *= core.LEADER_DAYS * core.DAY_MS / max(1, start - cover)   # оборот — за сутки, что есть, а не за 180
@@ -2347,6 +2352,15 @@ class Trader:
                     **({"capped": True} if cover > since else {})}
         self._cards = cards
         self._write_cards(path)
+        if w in self.picked:
+            self._leaders_view(self._kept_keys)
+
+    def _prof_ready(self, w: str, day: int) -> bool:
+        """Профиль трейдера за сутки day нынешнего вида есть (капитал на
+        начало окна — из его истории счёта) или за эти сутки не дался."""
+        p = (self._profiles or {}).get(w)
+        fresh = isinstance(p, dict) and num(p.get("at")) >= day and p.get("v") == PROFILE_V
+        return fresh or self._prof_fail.get((w, day), 0) >= PROFILE_TRIES
 
     def _write_cards(self, path: str) -> None:
         with contextlib.suppress(OSError):
@@ -2597,19 +2611,8 @@ class Trader:
                            + "; если снять одно правило «залётных»: "
                            + ", ".join(f"без «{n}» — {k}" for n, k in funnel["without"]))
         if self._pick is not None:
-            start, picked, funnel, wallets = self._pick
-            self.picked = {w: r for w, r in picked.items() if w not in ban}
-            # Кандидаты — до TOP_MAX без сохранённых; сохранённые из отбора — сверх
-            # (их карточка — в развороте; во вкладке — своим списком, 06.12.2026).
-            # Порядок — по умению (дефлированный Шарп, правило владельца 11.12.2026).
-            order = sorted(self.picked.items(), key=lambda kv: (-kv[1][21], -kv[1][20], kv[0]))
-            twins = self.sig.twins(start)
-            top = [kv for kv in order if kv[0] not in keys][:TOP_MAX] + [kv for kv in order if kv[0] in keys]
-            self.st["leaders"] = {"day": start, "count": len(self.picked), "banned": len(picked) - len(self.picked),
-                                  "wallets": wallets, "funnel": funnel,
-                                  "top": [{"wallet": w, "trades": int(r[0]), "wins": int(r[1]), "pnl": round(r[2], 2),
-                                           "hold_h": round(r[3] / core.HOUR_MS, 1), **trader_card(r),
-                                           **({"twin": twins[w]} if w in twins else {})} for w, r in top]}
+            self.picked = {w: r for w, r in self._pick[1].items() if w not in ban}
+            self._leaders_view(keys)
         if ban != self._ban:
             self.event(f"в бане владельца: {len(ban)} — не кандидаты, не опрашиваем")
         if keys != self._kept_keys:
@@ -2620,8 +2623,44 @@ class Trader:
         # фильтром — кандидаты, владелец сохраняет лучших вручную. Порядок
         # сигналов — по его итогам за 30 дней, если он в отборе, иначе — по нашим с ним.
         self.leaders = {w: self.picked.get(w) or [float(r["trades"]), float(r["wins"]), r["pnl"], 0.0] for w, r in kept.items()}
-        if isinstance(self.st.get("leaders"), dict):
-            self.st["leaders"]["kept"] = len(keys)
+
+    def _hl_card(self, w: str) -> dict[str, Any] | None:
+        """Карточка трейдера по его полным сделкам с Hyperliquid на сутки
+        отбора (cards_step, нынешнего вида CARD_V); нет — None."""
+        c = (self._cards or {}).get(w)
+        ok = self._pick is not None and isinstance(c, dict) and c.get("day") == self._pick[0] and c.get("v") == CARD_V
+        return c if ok and isinstance(c, dict) else None
+
+    def _leaders_view(self, keys: frozenset[str]) -> None:
+        """Отбор на сутки — во вкладку (st["leaders"]). Кандидаты — до TOP_MAX
+        без сохранённых; сохранённые из отбора — сверх (их карточка — в
+        развороте; во вкладке — своим списком, 06.12.2026). Порядок — по
+        умению (правило владельца 11.12.2026). Перепроверка по полным сделкам
+        Hyperliquid (правило владельца 12.12.2026: в базе бота сделок
+        трейдера бывает меньше, чем на самом деле): кандидат, чья карточка
+        (cards_step) не прошла хоть одно правило, — не в кандидатах, а в hl_out
+        с причинами; карточки ещё нет — hl «wait», есть и прошёл — «ok»."""
+        if self._pick is None:
+            return
+        start, picked, funnel, wallets = self._pick
+        out: dict[str, list[str]] = {}
+        for w in self.picked:
+            c = self._hl_card(w)
+            fails = c.get("fails") if c is not None else None
+            if isinstance(fails, list) and fails:
+                out[w] = [str(x)[:120] for x in fails[:16]]
+        order = sorted(((w, r) for w, r in self.picked.items() if w not in out), key=lambda kv: (-kv[1][21], -kv[1][20], kv[0]))
+        twins = self.sig.twins(start)
+        top = [kv for kv in order if kv[0] not in keys][:TOP_MAX] + [kv for kv in order if kv[0] in keys]
+        wait = [w for w in self.picked if self._hl_card(w) is None]
+        self.st["leaders"] = {"day": start, "count": len(self.picked), "banned": len(picked) - len(self.picked),
+                              "wallets": wallets, "funnel": funnel, "kept": len(keys),
+                              "hl_ok": len(self.picked) - len(out) - len(wait), "hl_wait": len(wait),
+                              "hl_out": [{"wallet": w, "fails": f} for w, f in sorted(out.items())],
+                              "top": [{"wallet": w, "trades": int(r[0]), "wins": int(r[1]), "pnl": round(r[2], 2),
+                                       "hold_h": round(r[3] / core.HOUR_MS, 1), **trader_card(r),
+                                       **({"twin": twins[w]} if w in twins else {}),
+                                       "hl": "wait" if w in wait else "ok"} for w, r in top]}
 
     def _skip(self, code: str, why: str) -> str:
         """Причина пропуска: текст — вкладке, код — в счётчик за сутки."""
@@ -3383,7 +3422,8 @@ PERIOD = re.compile(r"[A-Za-z]{1,20}")
 # Вид профиля: другой — профиль снова сразу, а не через сутки (2 — сделки
 # только фьючерсные, плюсы и минусы, капитал на начало периода; 3 — средний
 # капитал периода, для ROI за всё время; 06.12.2026).
-PROFILE_V = 3
+PROFILE_HIST = 400   # точек истории капитала perpAllTime в профиле — не больше
+PROFILE_V = 4   # 4 — история капитала фьючерсов за всё время (portfolio perpAllTime hist): капитал карточки на начало окна
 # История фьючерсов сохранённых за весь период (правило владельца 06.12.2026:
 # «рейтинг за весь период его торгов»): userFillsByTime по страницам вперёд
 # от самой ранней сделки, что отдаёт Hyperliquid (он хранит последние 10 000
@@ -3435,7 +3475,7 @@ def profile_spot(st: object) -> list[list[Any]]:
     return sorted(out, key=lambda r: -abs(r[3]))[:PROFILE_ROWS]
 
 
-def profile_portfolio(rows: object) -> dict[str, dict[str, float]]:
+def profile_portfolio(rows: object) -> dict[str, dict[str, Any]]:
     """История счёта (portfolio): по периодам (day, week, month, allTime и
     только фьючерсы — perp…) — капитал на конец, итог за период, средний
     капитал (для ROI за всё время), оборот."""
@@ -3449,9 +3489,15 @@ def profile_portfolio(rows: object) -> dict[str, dict[str, float]]:
         h = d.get("accountValueHistory")
         xs = [num(x[1]) for x in (h if isinstance(h, list) else []) if isinstance(x, list) and len(x) == 2 and num(x[1]) > 0]
         return sum(xs) / len(xs) if xs else 0.0
+    def hist(d: dict[str, Any]) -> list[list[float]]:
+        h = d.get("accountValueHistory")
+        return [[int(num(x[0])), round(num(x[1]), 2)] for x in (h if isinstance(h, list) else [])
+                if isinstance(x, list) and len(x) == 2 and num(x[0]) > 0][-PROFILE_HIST:]
     return {r[0]: {"acct": round(last(r[1], "accountValueHistory"), 2), "pnl": round(last(r[1], "pnlHistory"), 2),
                    "avg": round(avg(r[1]), 2),   # средний капитал периода (точки с деньгами) — для ROI за всё время
-                   "vlm": round(num(r[1].get("vlm")), 2)} for r in ok[:12]}
+                   "vlm": round(num(r[1].get("vlm")), 2),
+                   # история капитала за всё время — капитал карточки на начало её окна (card_acct)
+                   **({"hist": hist(r[1])} if r[0] == "perpAllTime" else {})} for r in ok[:12]}
 
 
 def perp_fill(f: dict[str, Any]) -> bool:
@@ -3523,15 +3569,25 @@ def card_page(page: dict[str, Any], rows: list[dict[str, Any]], since: int) -> t
     return card_window(p, since, span * HIST_PAGE * 0.8 / max(1, int(p["raw"]))), False
 
 
-def card_acct(prof: object) -> float:
-    """Капитал сохранённого для карточки: нынешний на фьючерсах (профиль),
-    нет — средний за всё время фьючерсов (portfolio perpAllTime: счёт
-    опустошён — ROI и худшая позиция от прежних денег); нет и его — 0."""
+def card_acct(prof: object, t: int) -> float:
+    """Капитал трейдера для карточки — на его первую сделку окна t, как в
+    отборе по базе бота (проверка на сервере 12.12.2026: ROI от разного
+    капитала не сравнить): из истории капитала фьючерсов за всё время
+    (portfolio perpAllTime, hist — последняя точка с деньгами не позже t,
+    нет — первая после); истории нет — нынешний на фьючерсах, нет —
+    средний за всё время; нет и его — 0."""
     p = prof if isinstance(prof, dict) else {}
     perp, port = p.get("perp"), p.get("portfolio")
-    now = sum(num(v.get("acct")) for v in perp.values() if isinstance(v, dict)) if isinstance(perp, dict) else 0.0
     every = port.get("perpAllTime") if isinstance(port, dict) else None
-    return now if now > 0 else max(0.0, num(every.get("avg"))) if isinstance(every, dict) else 0.0
+    every = every if isinstance(every, dict) else {}
+    hist = every.get("hist")
+    pts = sorted((num(x[0]), num(x[1])) for x in (hist if isinstance(hist, list) else [])
+                 if isinstance(x, list) and len(x) == 2 and num(x[1]) > 0)
+    before = [v for at, v in pts if at <= t]
+    if pts:
+        return before[-1] if before else pts[0][1]
+    now = sum(num(v.get("acct")) for v in perp.values() if isinstance(v, dict)) if isinstance(perp, dict) else 0.0
+    return now if now > 0 else max(0.0, num(every.get("avg")))
 
 
 def page_walk(nxt: int, edge: set[str], rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int, set[str]]:

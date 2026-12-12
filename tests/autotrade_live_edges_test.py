@@ -1494,8 +1494,13 @@ class ProfileTest(base.Base):
         self.assertEqual(got["spot"], [["HYPE", 10.0, 1.0, 300.0], ["USDC", 14.6, 0.0, 0.0]], "ненулевые, крупные первыми")
         self.assertEqual(got["portfolio"], {"day": {"acct": 110.0, "pnl": 10.0, "avg": 105.0, "vlm": 5000.0},
                                             "allTime": {"acct": 0.0, "pnl": 900.0, "avg": 0.0, "vlm": 1000000.0},
-                                            "perpAllTime": {"acct": 70.0, "pnl": 3.0, "avg": 60.0, "vlm": 0.0}},
-                         "средний капитал — по точкам с деньгами (для ROI за всё время)")
+                                            "perpAllTime": {"acct": 70.0, "pnl": 3.0, "avg": 60.0, "vlm": 0.0,
+                                                            "hist": [[600, 0.0], [700, 50.0], [800, 70.0]]}},
+                         "средний капитал — по точкам с деньгами (для ROI за всё время); история капитала фьючерсов — "
+                         "для капитала карточки на начало окна")
+        with mock.patch.object(lv, "PROFILE_HIST", 2):
+            self.assertEqual(lv.hl_profile(hl_sample, "0xt", 5)["portfolio"]["perpAllTime"]["hist"], [[700, 50.0], [800, 70.0]],
+                             "не больше PROFILE_HIST последних точек")
         self.assertEqual(got["first"], 700, "первая фьючерсная — где итог фьючерсов впервые не ноль, раньше сделок")
         self.assertEqual(got["fills"], {"n": 3, "from": 1000, "to": 3000, "closes": 2, "wins": 1, "win_pct": 50.0,
                                         "pnl": 50.0, "plus": 100.0, "minus": 50.0, "fees": 5.0, "volume": 23100.0, "liq": 1,
@@ -1748,6 +1753,7 @@ class SavedTradersTest(base.Base):
         self.step(tr)
         self.assertEqual(sorted(r["wallet"] for r in self.state()["leaders"]["top"]), ["0xt", "0xu"])
         self.assertEqual(asked, ["0xt", "0xt", "0xt"], "на шаге — профиль, история и карточка сохранённого")
+        tr._cards, tr.cards_step = {}, lambda: None   # здесь — о бане: перепроверку по Hyperliquid не смотрим
         path = os.path.join(self.dir, "kept_banned.json")
         with open(path, "w", encoding="utf-8") as f:
             json.dump({"0xu": self.now}, f)   # только кандидат: сохранённые не меняются

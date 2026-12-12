@@ -2760,6 +2760,15 @@ class KeptCardTest(Base):
     — с Hyperliquid): его сделки по страницам, итоги как у кандидата, умение
     — с планкой сегодняшнего отбора, даже не прошедшему правила."""
 
+    REAL_READY = lv.Trader._prof_ready
+
+    def setUp(self) -> None:
+        super().setUp()
+        # Профиль на сутки (капитал на начало окна) — готов; когда нет — test_waits_for_profile.
+        ready = mock.patch.object(lv.Trader, "_prof_ready", lambda _self, _w, _day: True)
+        ready.start()
+        self.addCleanup(ready.stop)
+
     def cards(self) -> dict:
         with open(os.path.join(self.dir, lv.CARDS_FILE), encoding="utf-8") as f:
             return json.load(f)["traders"]
@@ -2793,11 +2802,15 @@ class KeptCardTest(Base):
         self.assertEqual(([f["tid"] for f in new], nxt, sorted(edge)), ([3, 2, 4], 300, ["3", "4"]),
                          "уже учтённая, раньше начала и без времени — мимо; край — сделки последней мс")
         self.assertEqual(lv.card_acct({"perp": {"main": {"acct": 150.0}, "xyz": {"acct": 50.0}, "bad": 1},
-                                       "portfolio": {"perpAllTime": {"avg": 900.0}}}), 200.0, "нынешний капитал")
-        self.assertEqual(lv.card_acct({"perp": {"main": {"acct": 0.0}}, "portfolio": {"perpAllTime": {"avg": 900.0}}}), 900.0,
+                                       "portfolio": {"perpAllTime": {"avg": 900.0}}}, 5), 200.0, "истории нет — нынешний капитал")
+        self.assertEqual(lv.card_acct({"perp": {"main": {"acct": 0.0}}, "portfolio": {"perpAllTime": {"avg": 900.0}}}, 5), 900.0,
                          "счёт опустошён — средний за всё время")
         for bad in (None, {"perp": "x", "portfolio": {"perpAllTime": "x"}}, {"portfolio": {"perpAllTime": {"avg": -5}}}):
-            self.assertEqual(lv.card_acct(bad), 0.0, repr(bad))
+            self.assertEqual(lv.card_acct(bad, 5), 0.0, repr(bad))
+        prof = {"perp": {"main": {"acct": 7.0}},
+                "portfolio": {"perpAllTime": {"avg": 900.0, "hist": [[300, 30.0], [100, 10.0], [200, 0.0], "x", [250, "мусор"], [400, 40.0]]}}}
+        self.assertEqual([lv.card_acct(prof, t) for t in (50, 100, 250, 399, 400, 10**15)], [10.0, 10.0, 10.0, 30.0, 40.0, 40.0],
+                         "на первую сделку окна: последняя точка с деньгами не позже, раньше истории — первая точка")
 
     def test_bar_and_btc_of_selection(self) -> None:
         make_db(self.db, [])
@@ -3013,8 +3026,10 @@ class KeptCardTest(Base):
         start, day = self.day, lv.core.DAY_MS
         tr = self.trader()
         tr._pick, tr.leaders = (start, {}, {}, 0), {"0xa": [1.0], "0xz": [1.0]}
-        tr._profiles = {"0xa": {"portfolio": {"perpAllTime": {"avg": 10.0}}}}   # счёт пуст — средний за всё время
-        fills = self.positions([start - day + i * 3_600_000 for i in range(10)])   # 10 позиций по 100 $ за последние сутки
+        # капитал — из истории на первую сделку окна (за час до неё — 10 $; раньше — 999 $), не нынешний и не средний
+        tr._profiles = {"0xa": {"perp": {"main": {"acct": 5000.0}},
+                                "portfolio": {"perpAllTime": {"avg": 777.0, "hist": [[start - 3 * day, 999.0], [start - day + 3_600_000, 10.0]]}}}}
+        fills = self.positions([start - day + (i + 2) * 3_600_000 for i in range(10)])   # 10 позиций по 100 $ за последние сутки
         asked: list[dict] = []
         tr.hl = self.fake_hl({"0xa": fills, "0xz": fills}, asked)
         with mock.patch.object(lv, "CARD_KEEP", 5):
@@ -3027,6 +3042,84 @@ class KeptCardTest(Base):
         self.assertEqual((z["acct"], z["roi"], z["worst"], z["turn"]), (0.0, None, None, None))
         self.assertIn("оборот не больше 50 капиталов в сутки", z["unsure"])
         self.assertNotIn("оборот не больше 50 капиталов в сутки", z["fails"])
+
+    def test_waits_for_profile(self) -> None:
+        """Карточка — когда есть свежий профиль нынешнего вида (капитал на начало
+        окна — из его истории) или профиль за сутки не дался."""
+        make_db(self.db, [])
+        start = self.day
+        self.trader()._leaders_view(frozenset())   # отбора нет — ничего
+        real = mock.patch.object(lv.Trader, "_prof_ready", KeptCardTest.REAL_READY)
+        real.start()
+        self.addCleanup(real.stop)
+        tr = self.trader()
+        tr._pick, tr.leaders = (start, {}, {}, 0), {"0xp": [1.0]}
+        tr.hl = mock.Mock(return_value=[])
+        for prof in (None, {"at": start - 1, "v": lv.PROFILE_V}, {"at": start, "v": lv.PROFILE_V - 1}):
+            tr._profiles = {"0xp": prof} if prof is not None else {}
+            self.steps(tr, 1)
+            self.assertEqual(tr.hl.call_count, 0, repr(prof))
+        tr._prof_fail[("0xp", start)] = lv.PROFILE_TRIES - 1
+        self.steps(tr, 1)
+        self.assertEqual(tr.hl.call_count, 0, "профиль ещё пробуем — ждём")
+        tr._prof_fail[("0xp", start)] = lv.PROFILE_TRIES
+        self.assertTrue(tr._prof_ready("0xp", start), "профиль не дался — карточка без него")
+        tr._prof_fail = {}
+        tr._profiles = {"0xp": {"at": start, "v": lv.PROFILE_V}}
+        self.assertTrue(tr._prof_ready("0xp", start))
+        self.steps(tr, 1)
+        self.assertEqual(tr.hl.call_count, 1)
+
+    def test_candidates_rechecked_by_full_hyperliquid_trades(self) -> None:
+        """Перепроверка кандидатов (правило владельца 12.12.2026: в базе бота
+        сделок трейдера бывает меньше, чем на самом деле): кандидаты — первыми;
+        по полным сделкам с Hyperliquid не прошёл правило — не в кандидатах, а в
+        hl_out с причиной; прошёл — «ok», ещё не проверен — «wait». После
+        перезапуска — из файла."""
+        make_db(self.db, [])
+        for w in ("0xu", "0xv"):
+            self.picked(w, save=False)
+        self.picked("0xt")   # сохранённый и в отборе
+        start, day = self.day, lv.core.DAY_MS
+        tr = self.trader()
+        tr.leaders_day = -1
+        tr.refresh_leaders()
+        ld = self.state_of(tr)
+        self.assertEqual((sorted(r["wallet"] for r in ld["top"]), {r["hl"] for r in ld["top"]}, ld["hl_wait"], ld["hl_ok"], ld["hl_out"]),
+                         (["0xt", "0xu", "0xv"], {"wait"}, 3, 0, []), "до перепроверки — все «проверяется»")
+        liq = self.positions([start - (i + 1) * 5 * day for i in range(30)])
+        liq.append({"coin": "ETH", "time": start - 2 * day, "dir": "Liquidated Isolated Long", "closedPnl": "-50",
+                    "startPosition": "0.05", "sz": "0.05", "side": "A", "px": "1500", "tid": "liq"})
+        asked: list[dict] = []
+        tr.hl = self.fake_hl({"0xu": liq}, asked)
+        tr._profiles = {w: {"perp": {"main": {"acct": 1000.0}}} for w in ("0xt", "0xu", "0xv")}
+        self.steps(tr, 4)
+        self.assertEqual([q["user"] for q in asked], ["0xu", "0xu", "0xv", "0xv"], "кандидаты — первыми, сохранённый — после")
+        ld = self.state_of(tr)
+        self.assertEqual([r["wallet"] for r in ld["top"]], ["0xt"], "у 0xv на Hyperliquid сделок нет — тоже не прошёл бы")
+        out = {o["wallet"]: o["fails"] for o in ld["hl_out"]}
+        self.assertEqual(set(out), {"0xu", "0xv"})
+        self.assertIn("без ликвидаций", out["0xu"], "в базе бота ликвидации не было — по полным сделкам есть")
+        self.assertEqual((ld["hl_wait"], ld["hl_ok"], ld["count"]), (1, 0, 3))
+        tr._cards["0xt"] = {**tr._cards["0xu"], "fails": [], "day": start}   # прошёл бы по полным сделкам
+        tr._write_cards(os.path.join(self.dir, lv.CARDS_FILE))
+        tr._leaders_view(tr._kept_keys)
+        ld = self.state_of(tr)
+        self.assertEqual(([r["hl"] for r in ld["top"]], ld["hl_ok"], ld["hl_wait"]), (["ok"], 1, 0))
+        tr2 = self.trader()   # после перезапуска — перепроверка из файла
+        tr2.leaders_day = -1
+        tr2.refresh_leaders()
+        tr2.hl = mock.Mock(side_effect=AssertionError("уже проверены"))
+        tr2._profiles = tr._profiles
+        tr2.cards_step()
+        self.assertEqual(sorted(o["wallet"] for o in self.state_of(tr2)["hl_out"]), ["0xu", "0xv"])
+        tr2.leaders = {}   # и не сохранённые, и не кандидаты — карточка вон; кандидатов — нет
+        tr2.picked = {"0xv": tr2.picked["0xv"]}
+        tr2.cards_step()
+        self.assertEqual(set(self.cards()), {"0xv"})
+
+    def state_of(self, tr: lv.Trader) -> dict:
+        return tr.st["leaders"]
 
     def test_hyperliquid_failures_and_corrupt_file(self) -> None:
         make_db(self.db, [])
