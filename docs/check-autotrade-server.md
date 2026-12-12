@@ -39,8 +39,8 @@ export PYTHONDONTWRITEBYTECODE=1        # никакого __pycache__ в кат
 ## 1. Версии — дошёл ли автодеплой
 
 ```bash
-git -C ~/WhaleScanner log --oneline -1     # ожидается «Автоторговля: отбор кандидатов «как сделал бы гений» …» или новее
-git -C ~/WalletTracker log --oneline -1    # ожидается «Автоторговля: вкладка — новый отбор кандидатов …» или новее
+git -C ~/WhaleScanner log --oneline -1     # ожидается «Автоторговля: карточка отбора у сохранённых — по их сделкам с Hyperliquid» или новее
+git -C ~/WalletTracker log --oneline -1    # ожидается «Автоторговля: вкладка — карточка отбора у сохранённых» или новее
 systemctl show whale-autotrade -p ActiveEnterTimestamp   # служба перезапускается сама, когда меняется её код
 git -C ~/WhaleScanner log -1 --format=%ci -- tools/autotrade_live.py tools/autotrade_core.py
 git -C ~/WhaleScanner status --short | head; git -C ~/WalletTracker status --short | head   # изменённых файлов нет (?? — данные бота, это нормально)
@@ -462,6 +462,45 @@ PY
 и забаненных служба не подтягивает и стирает их записи при следующей
 странице). Кошельки — только первые 10 знаков.
 
+## 4ж. Карточки отбора у сохранённых — с Hyperliquid (только чтение)
+
+Служба раз в сутки считает каждому сохранённому карточку отбора по его
+сделкам с Hyperliquid (раздел 157 устройства) и пишет `kept_cards.json`.
+Скрипт только читает файл.
+
+```bash
+cd "$T" && PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=~/WalletTracker python3 - <<'PY'
+import json, os, time
+import wt_autotrade as at   # из временного каталога и без __pycache__: в каталоге API ничего не пишется
+d = at.DATA_DIR
+p = os.path.join(d, "kept_cards.json")
+try:
+    cards = json.load(open(p, encoding="utf-8")).get("traders", {})
+    print("kept_cards.json: права", oct(os.stat(p).st_mode & 0o777), "карточек", len(cards))
+except (OSError, ValueError) as e:
+    cards = {}
+    print("kept_cards.json нет или испорчен:", e)
+kept = {k["wallet"] for k in at.kept(d)}
+print("сохранённых:", len(kept), "без карточки:", len(kept - set(cards)), "лишних (должно быть 0):", len(set(cards) - kept))
+for w, c in cards.items():
+    day = time.strftime("%Y-%m-%d", time.gmtime(c.get("day", 0) / 1000))
+    fr = time.strftime("%Y-%m-%d", time.gmtime(c["from"] / 1000)) if c.get("from") else "—"
+    print(w[:10] + "…", "сутки", day, "| позиций", c.get("entries"), "| умение", c.get("dsr"), "% | Шарп", c.get("sr"),
+          "| ход", c.get("edge"), "% | ROI", c.get("roi"), "% | худшая", c.get("worst"), "% | с", fr,
+          "| не всё окно" if c.get("capped") else "", "|", "прошёл бы" if not c.get("fails") else "не прошёл бы: " + "; ".join(c["fails"]))
+PY
+journalctl -u whale-autotrade --since '-1 day' --no-pager | grep -c 'для карточки не получены'
+```
+
+Ожидается: права 600; карточка у каждого сохранённого (первые — через
+минуту на каждого после отбора: отбор считается в фоне около 4 минут после
+запуска службы), сутки — сегодняшние; лишних — 0; умение — число или
+пусто (пусто — не посчитано); у кандидатов, которых владелец сохранил,
+умение близко к тому, что было у кандидата (сделки с Hyperliquid, а не из
+базы бота — небольшая разница нормальна). Строк «для карточки не получены»
+— единицы (Hyperliquid иногда молчит); много — доложить. Кошельки — только
+первые 10 знаков.
+
 ## 5. Бэктеста нет — его файлы убраны
 
 Бэктест удалён (06.12.2026); его прежние файлы служба убрала (проверено
@@ -510,7 +549,7 @@ stat -c '%U %a' /etc/whale-autotrade.env 2>/dev/null || echo "/etc/whale-autotra
 
 ```bash
 D=~/WalletTracker/autotrade_data
-stat -c '%a %U %n' "$D" "$D/live" "$D/live/state.json" "$D/live/trades.jsonl" "$D/hl_budget.json" "$D/okx_budget.json" "$D/kept.json" 2>/dev/null
+stat -c '%a %U %n' "$D" "$D/live" "$D/live/state.json" "$D/live/trades.jsonl" "$D/hl_budget.json" "$D/okx_budget.json" "$D/kept.json" "$D/kept_cards.json" 2>/dev/null
 find "$D/accounts" -maxdepth 2 \( -name 'key.*' -o -name live \) -printf '%m %u %p\n' 2>/dev/null | head -n 20
 find "$D/accounts" -name key.inbox -mmin +1 2>/dev/null | head   # ожидается пусто: входящий ключ служба стирает сразу
 ```
@@ -519,7 +558,7 @@ find "$D/accounts" -name key.inbox -mmin +1 2>/dev/null | head   # ожидае�
 их сама при каждом запуске), `accounts.lock` — 600 (API закрывает при
 следующем добавлении или «Старте» друга), `accounts.json`, `switch.json`, `kept_removed.json` — 600
 (API пишет их так с 05.12; старые 644 закроются при следующей записи —
-«Старт», «Стоп», добавление друга), файлы состояния и сделок — 600, `key.vault` и
+«Старт», «Стоп», добавление друга), файлы состояния и сделок, `kept_cards.json` — 600, `key.vault` и
 `key.next` — 600; учёт бюджетов (`hl_budget.json`, `okx_budget.json`) — 660,
 640 или 600 (если API под другим пользователем и не может их открыть — в его
 журнале строка «общий учёт … недоступен»: доложить). Содержимое ключей не
@@ -561,6 +600,8 @@ rm -rf "$T"
    службы (`systemctl show whale-autotrade -p MemoryCurrent`) после отбора; профили трейдеров (шаг 4д);
    сохранённые (шаг 4е) — все строки вывода: история, место, винрейт, ROI,
    профит-фактор, возраст счёта, последняя сделка.
+   Карточки отбора у сохранённых (шаг 4ж) — все строки вывода и число строк
+   «для карточки не получены».
    Счета друзей: у каждого — жив ли, ошибка, капитал, позиции, ликвидация
    ближе 10 %.
 6. Бэктеста нет (шаг 5): его файлов и процессов нет (через 10 минут после

@@ -879,32 +879,6 @@ class Signals:
         with self._lock:
             return self._leader_results(since, until)
 
-    def card(self, start: int, w: str) -> list[float] | None:
-        """Итоги кошелька w из отбора на сутки start (core.trader_results), с
-        умением, даже если он не прошёл правила (сохранённый — правило
-        владельца 11.12.2026: «всю информацию и у сохранённых»): дневной
-        доход — вторым проходом по базе. Отбора ещё нет или кошелька нет в
-        базе за окно — None. Копия — свою можно менять."""
-        with self._lock:
-            if self._picked is None or self._picked[1] != start or w not in self._picked[0]:
-                return None
-            res = self._picked[0]
-            r = list(res[w])
-            bar = self._bar if self._bar[0] == start else (start, core.skill_bar(res, start))
-            self._bar = bar
-            btc = self._btc
-        if r[21] < 0:   # умение не считали (не прошёл обычные правила) — посчитать для него
-            since = start - core.LEADER_DAYS * core.DAY_MS
-            daily: dict[str, dict[int, float]] = {}
-            con = core.open_ro(self.db)
-            try:
-                core.trader_results(con.execute(WALLET_SQL, (w, since, start)), start, since, daily)
-            finally:
-                con.close()
-            sr, se, _e = core.skill_one(daily.get(w, {}), core._skill_base(btc, start))
-            r[20], r[21] = sr, core.dsr_of(sr, se, bar[1])
-        return r
-
     def bar(self, start: int) -> float:
         """Планка умения отбора на сутки start; отбора ещё нет — 0."""
         with self._lock:
@@ -2298,15 +2272,16 @@ class Trader:
             write_private(path, json.dumps({"at": now, "traders": hist}, ensure_ascii=False).encode())
 
     def cards_step(self) -> None:
-        """Карточка отбора у каждого сохранённого (правило владельца
+        """Карточка отбора у каждого сохранённого (правила владельца
         11.12.2026: «всю информацию хочу видеть и у сохранённых, и у
-        добавленных вручную»): те же итоги за core.LEADER_DAYS, умение и какие
-        правила он не прошёл бы — на сутки отбора. Есть в базе бота — оттуда
-        (Signals.card); нет (добавлен вручную) — его сделки с Hyperliquid
-        (userFillsByTime с начала окна, страница раз в PROFILE_GAP_SEC, не
-        больше CARD_PAGES страниц; капитал — из профиля), умение — с той же
-        планкой. Не ответил — повтор, до PROFILE_TRIES раз за сутки. Файл —
-        kept_cards.json (600): {"traders": {кошелёк: карточка}}; удалённых — вон."""
+        добавленных вручную»; данные — с Hyperliquid): те же итоги за
+        core.LEADER_DAYS, умение и какие правила он не прошёл бы — на сутки
+        отбора. Его сделки — userFillsByTime с начала окна, страница раз в
+        PROFILE_GAP_SEC, не больше CARD_PAGES страниц (Hyperliquid отдаёт
+        последние 10 000: у частых — окно короче, capped); капитал — из
+        профиля; умение — с планкой сегодняшнего отбора. Не ответил — повтор,
+        до PROFILE_TRIES раз за сутки. Файл — kept_cards.json (600):
+        {"traders": {кошелёк: карточка}}; удалённых — вон."""
         if self._pick is None:
             return   # отбора ещё нет: ни окна, ни планки
         start = self._pick[0]
@@ -2320,20 +2295,9 @@ class Trader:
             raw = got.get("traders") if isinstance(got, dict) else None
             self._cards = {w: c for w, c in raw.items() if isinstance(w, str) and isinstance(c, dict)} if isinstance(raw, dict) else {}
         cards = {w: c for w, c in self._cards.items() if w in self.leaders}
-        changed = len(cards) != len(self._cards)
         self._card_hl = {w: v for w, v in self._card_hl.items() if w in self.leaders}
-        for w in sorted(self.leaders):
-            if cards.get(w, {}).get("day") == start:
-                continue
-            try:
-                r = self.sig.card(start, w)
-            except (OSError, sqlite3.Error) as e:
-                self._log_once("cards", f"[AUTO-LIVE] карточка трейдера {w[:10]}… не посчитана — {e}; повтор позже")
-                break
-            if r is not None:
-                cards[w], changed = trader_box(r, start, "db"), True
-        self._cards = cards
-        if changed:
+        if len(cards) != len(self._cards):   # удалённые из сохранённых — вон
+            self._cards = cards
             self._write_cards(path)
         todo = [w for w in sorted(self.leaders) if cards.get(w, {}).get("day") != start
                 and self._card_fail.get((w, start), 0) < PROFILE_TRIES]
@@ -2369,7 +2333,9 @@ class Trader:
                 daily[day] = daily.get(day, 0.0) + c
         sr, se, _e = core.skill_one(daily, core._skill_base(self.sig.btc(), start))
         r[20], r[21] = sr, core.dsr_of(sr, se, self.sig.bar(start))
-        cards[w] = {**trader_box(r, start, "hl"), **({"capped": True} if len(rows) >= HIST_PAGE else {})}
+        cards[w] = {**trader_box(r, start), **({"capped": True} if len(rows) >= HIST_PAGE else {}),
+                    **({"from": int(num(page["fills"][0].get("time")))} if page["fills"] else {})}
+        self._cards = cards
         self._write_cards(path)
 
     def _write_cards(self, path: str) -> None:
@@ -3520,29 +3486,39 @@ def card_page(page: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, Any
     """Страница сделок для карточки сохранённого: к накопленным (fills —
     только фьючерсы) — новые; next — время последней, edge — номера сделок
     в эту миллисекунду (на следующей странице — не повторно)."""
-    nxt, edge, fills = int(page["next"]), set(page["edge"]), list(page["fills"])
-    new_next, new_edge = nxt, set(edge)
+    new, nxt, edge = page_walk(int(page["next"]), set(page["edge"]), rows)
+    return {"next": nxt, "edge": sorted(edge), "fills": [*page["fills"], *(f for f in new if perp_fill(f))],
+            "pages": int(page["pages"]) + 1}
+
+
+def page_walk(nxt: int, edge: set[str], rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int, set[str]]:
+    """Страница userFillsByTime с startTime = nxt (по возрастанию времени, до
+    HIST_PAGE сделок) → (новые сделки, время последней, номера сделок в эту
+    миллисекунду). Без времени, раньше начала и уже учтённые на nxt (прошлая
+    страница) — мимо; вся полная страница в одну миллисекунду — дальше со
+    следующей."""
+    new, new_next, new_edge = list[dict[str, Any]](), nxt, set(edge)
     for f in rows:
         t, tid = int(num(f.get("time"))), str(f.get("tid"))
         if t <= 0 or t < nxt or (t == nxt and tid in edge):
-            continue
+            continue   # без времени, раньше начала или уже учтена (прошлая страница)
         if t > new_next:
             new_next, new_edge = t, set()
         if t == new_next:
             new_edge.add(tid)
-        if perp_fill(f):
-            fills.append(f)
-    if len(rows) >= HIST_PAGE and new_next == nxt:   # вся страница — в одну миллисекунду
+        new.append(f)
+    if len(rows) >= HIST_PAGE and new_next == nxt:   # вся страница — в одну миллисекунду: дальше — со следующей
         new_next, new_edge = nxt + 1, set()
-    return {"next": new_next, "edge": sorted(new_edge), "fills": fills, "pages": int(page["pages"]) + 1}
+    return new, new_next, new_edge
 
 
-def trader_box(r: list[float], start: int, src: str) -> dict[str, Any]:
+def trader_box(r: list[float], start: int) -> dict[str, Any]:
     """Карточка отбора сохранённого: как у кандидата (сделок, в плюс, итог,
-    самая долгая позиция, trader_card), какие правила он не прошёл бы,
-    откуда (db — база бота, hl — его сделки с Hyperliquid) и на какие сутки."""
+    самая долгая позиция, trader_card), какие правила он не прошёл бы и на
+    какие сутки (from — первая его сделка в окне, capped — Hyperliquid отдал
+    не всё окно)."""
     return {"trades": int(r[0]), "wins": int(r[1]), "pnl": round(r[2], 2), "hold_h": round(r[3] / core.HOUR_MS, 1),
-            **trader_card(r), "fails": core.trader_fails(r, start), "src": src, "day": start}
+            **trader_card(r), "fails": core.trader_fails(r, start), "day": start}
 
 
 def hist_page(h: object, fills: object, now: int) -> dict[str, Any]:
@@ -3561,25 +3537,17 @@ def hist_page(h: object, fills: object, now: int) -> dict[str, Any]:
     closes, wins, plus, minus, first = (int(num(h.get("closes"))), int(num(h.get("wins"))), num(h.get("plus")),
                                         num(h.get("minus")), int(num(h.get("from"))))
     rows = _rows(fills)
-    new_next, new_edge = nxt, set(edge)
-    for f in rows:
-        t, tid = int(num(f.get("time"))), str(f.get("tid"))
-        if t <= 0 or t < nxt or (t == nxt and tid in edge):
-            continue   # без времени, раньше начала или уже учтена (прошлая страница)
-        if t > new_next:
-            new_next, new_edge = t, set()
-        if t == new_next:
-            new_edge.add(tid)
+    new, new_next, new_edge = page_walk(nxt, edge, rows)
+    for f in new:
         if not perp_fill(f):
             continue   # спот — время двигает, в историю не идёт
+        t = int(num(f.get("time")))
         first = min(first, t) if first > 0 else t
         c = num(f.get("closedPnl"))
         if c != 0:
             closes, wins = closes + 1, wins + (c > 0)
             plus, minus = (plus + c, minus) if c > 0 else (plus, minus - c)
     full = len(rows) >= HIST_PAGE
-    if full and new_next == nxt:   # вся страница — в одну миллисекунду: дальше — со следующей
-        new_next, new_edge = nxt + 1, set()
     return {"next": new_next, "edge": sorted(new_edge)[:HIST_PAGE], "closes": closes, "wins": wins,
             "plus": round(plus, 2), "minus": round(minus, 2), "from": first,
             "at": int(num(h.get("at"))) if full else now, "done": not full}
