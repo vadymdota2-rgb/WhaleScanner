@@ -2862,16 +2862,23 @@ class KeptCardTest(Base):
                                                    {"coin": "ETH", "time": 50, "tid": 5}, {"coin": "ETH", "tid": 6}])
         self.assertEqual(([f["tid"] for f in new], nxt, sorted(edge)), ([3, 2, 4], 300, ["3", "4"]),
                          "уже учтённая, раньше начала и без времени — мимо; край — сделки последней мс")
-        self.assertEqual(lv.card_acct({"perp": {"main": {"acct": 150.0}, "xyz": {"acct": 50.0}, "bad": 1},
-                                       "portfolio": {"perpAllTime": {"avg": 900.0}}}, 5), 200.0, "истории нет — нынешний капитал")
-        self.assertEqual(lv.card_acct({"perp": {"main": {"acct": 0.0}}, "portfolio": {"perpAllTime": {"avg": 900.0}}}, 5), 900.0,
+        cap = lv.card_capital
+        self.assertEqual(cap({"perp": {"main": {"acct": 150.0}, "xyz": {"acct": 50.0}, "bad": 1},
+                              "portfolio": {"perpAllTime": {"avg": 900.0}}})(5), 200.0, "истории нет — нынешний капитал")
+        self.assertEqual(cap({"perp": {"main": {"acct": 0.0}}, "portfolio": {"perpAllTime": {"avg": 900.0}}})(5), 900.0,
                          "счёт опустошён — средний за всё время")
-        for bad in (None, {"perp": "x", "portfolio": {"perpAllTime": "x"}}, {"portfolio": {"perpAllTime": {"avg": -5}}}):
-            self.assertEqual(lv.card_acct(bad, 5), 0.0, repr(bad))
+        for bad in (None, {"perp": "x", "portfolio": {"perpAllTime": "x"}}, {"portfolio": {"perpAllTime": {"avg": -5}}},
+                    {"perp": {"main": {"acct": 9.99}}}):
+            self.assertEqual(cap(bad)(5), 0.0, repr(bad))
         prof = {"perp": {"main": {"acct": 7.0}},
                 "portfolio": {"perpAllTime": {"avg": 900.0, "hist": [[300, 30.0], [100, 10.0], [200, 0.0], "x", [250, "мусор"], [400, 40.0]]}}}
-        self.assertEqual([lv.card_acct(prof, t) for t in (50, 100, 250, 399, 400, 10**15)], [10.0, 10.0, 10.0, 30.0, 40.0, 40.0],
-                         "на первую сделку окна: последняя точка с деньгами не позже, раньше истории — первая точка")
+        self.assertEqual([cap(prof)(t) for t in (50, 100, 200, 350, 400, 10**15)], [10.0, 10.0, 20.0, 35.0, 40.0, 40.0],
+                         "на время сделки: между точками с деньгами — по прямой; раньше истории — первая, позже — последняя")
+        self.assertEqual([cap({"portfolio": {"perpAllTime": {"hist": [[100, 5.0], [200, 50.0]]}}})(t) for t in (100, 110, 150)],
+                         [0.0, 0.0, 27.5], "меньше CARD_MIN_ACCT — нет данных (0), а не делитель")
+        rows = lv.core.hl_rows("0xa", [{"coin": "ETH", "time": t, "dir": "Open Long", "closedPnl": "0", "startPosition": "0",
+                                        "sz": "1", "side": "B", "px": "1", "tid": t} for t in (100, 150)], cap(prof))
+        self.assertEqual([r[10] for r in rows], [10 * lv.core.NANOS, 15 * lv.core.NANOS], "капитал — свой у каждой сделки")
 
     def test_bar_and_btc_of_selection(self) -> None:
         make_db(self.db, [])
@@ -3271,6 +3278,37 @@ class KeptCardTest(Base):
                 for i, (c, w) in enumerate((("C1", "0xc"), ("B1", "0xb"), ("B2", "0xb"), ("A1", "0xa")))]
         self.assertEqual([s["coin"] for s in tr.candidates(sigs)], ["A1", "B2", "B1", "C1"],
                          "выше умение — раньше; при равном — свежий раньше")
+
+    def test_card_capital_per_fill_and_spot_only_window(self) -> None:
+        """Проверка на сервере 12.12.2026: (1) карточка брала один капитал на все
+        сделки — пополнения в убытке не видны, убыток позиции — не от капитала
+        при открытии; теперь — свой у каждой сделки, из истории капитала; (2)
+        у кого 10 000 последних сделок — спот, окно короче 14 дней и фьючерсных в
+        нём нет: «торговал за последние 14 дней» — «не проверить», а не «не
+        прошёл бы»."""
+        make_db(self.db, [])
+        start, day, h = self.day, lv.core.DAY_MS, 3_600_000
+        t0 = start - 50 * day
+        tr = self.trader()
+        tr._pick, tr.leaders = (start, {}, {}, 0), {"0xd": [1.0], "0xs": [1.0]}
+        tr._profiles = {"0xd": {"perp": {"main": {"acct": 5000.0}},
+                                "portfolio": {"perpAllTime": {"hist": [[t0, 100.0], [t0 + 2 * h, 200.0], [start, 200.0]]}}}}
+        fills = [{"coin": "ETH", "time": t0, "dir": "Open Long", "closedPnl": "0", "startPosition": "0", "sz": "1", "side": "B",
+                  "px": "100", "tid": "a"},
+                 {"coin": "ETH", "time": t0 + 2 * h, "dir": "Open Long", "closedPnl": "0", "startPosition": "1", "sz": "1",
+                  "side": "B", "px": "90", "tid": "b"},   # в убытке долил, а капитал вырос вдвое — пополнял
+                 {"coin": "ETH", "time": t0 + 3 * h, "dir": "Close Long", "closedPnl": "-15", "startPosition": "2", "sz": "2",
+                  "side": "A", "px": "87.5", "tid": "c"}]
+        spot = [{"coin": "@107", "time": start - h + i, "tid": f"s{i}"} for i in range(30)]
+        asked: list[dict] = []
+        tr.hl = self.fake_hl({"0xd": fills, "0xs": spot}, asked)
+        with mock.patch.object(lv, "CARD_KEEP", 20):
+            self.steps(tr, 3)
+        d, sp = self.cards()["0xd"], self.cards()["0xs"]
+        self.assertEqual((d["deps"], d["down"], d["worst"], d["acct"], d["v"]), (1, 1, 15.0, 100.0, 3),
+                         "пополнение в убытке видно; убыток позиции — от капитала при открытии (100 $), не нынешнего (5000 $)")
+        self.assertEqual((sp["entries"], sp["fails"], sp["capped"], sp["from"]), (0, [], True, start - day))
+        self.assertIn("торговал за последние 14 дней", sp["unsure"])
 
     def state_of(self, tr: lv.Trader) -> dict:
         return tr.st["leaders"]

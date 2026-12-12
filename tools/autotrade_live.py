@@ -119,6 +119,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import bisect
 import contextlib
 import functools
 import gc
@@ -2391,9 +2392,7 @@ class Trader:
             return
         self._card_hl.pop(w, None)
         cover = int(page["hi"])   # сделки — сплошь с cover до начала суток отбора
-        times = [int(num(f.get("time"))) for f in page["fills"]]
-        acct = card_acct((self._profiles or {}).get(w), min(times, default=cover))
-        res = core.trader_results(core.hl_rows(w, page["fills"], acct), start, cover)
+        res = core.trader_results(core.hl_rows(w, page["fills"], card_capital((self._profiles or {}).get(w))), start, cover)
         r = res.get(w) or [0, 0, 0.0, 0, 0, 0, 0, 0.0, 0.0, 0, 0.0, 0, 0, 0, 0, 0.0, 0, 0.0, 0, 0.0, 0.0, -1.0]
         r[19] *= core.LEADER_DAYS * core.DAY_MS / max(1, start - cover)   # оборот — за сутки, что есть, а не за 180
         daily: dict[int, float] = {}
@@ -2406,7 +2405,8 @@ class Trader:
             btc = {d: v for d, v in self.sig.btc().items() if d >= cover // core.DAY_MS}
             sr, se, _e = core.skill_one(daily, core._skill_base(btc, start))
             r[20], r[21] = sr, core.dsr_of(sr, se, self.sig.bar(start))
-        cards[w] = {**trader_box(r, start, cover > since), "v": CARD_V, "from": cover,
+        cards[w] = {**trader_box(r, start, cover > since, start - cover < core.TRADER_ACTIVE_DAYS * core.DAY_MS), "v": CARD_V,
+                    "from": cover,
                     **({"capped": True} if cover > since else {})}
         self._cards = cards
         self._write_cards(path)
@@ -3581,7 +3581,7 @@ def profile_portfolio(rows: object) -> dict[str, dict[str, Any]]:
     return {r[0]: {"acct": round(last(r[1], "accountValueHistory"), 2), "pnl": round(last(r[1], "pnlHistory"), 2),
                    "avg": round(avg(r[1]), 2),   # средний капитал периода (точки с деньгами) — для ROI за всё время
                    "vlm": round(num(r[1].get("vlm")), 2),
-                   # история капитала за всё время — капитал карточки на начало её окна (card_acct)
+                   # история капитала за всё время — капитал карточки на каждую сделку (card_capital)
                    **({"hist": hist(r[1])} if r[0] == "perpAllTime" else {})} for r in ok[:12]}
 
 
@@ -3620,7 +3620,11 @@ def profile_fills(rows: object) -> dict[str, Any]:
 
 
 CARDS_FILE = "kept_cards.json"
-CARD_V = 2   # вид карточки: 2 — сделки от новых к старым, unsure (12.12.2026); прежний — посчитать заново
+# Вид карточки: другой — посчитать заново в те же сутки (2 — сделки от новых к
+# старым, unsure; 3 — капитал на каждую сделку из истории, доли по горстке
+# позиций и «торговал за 14 дней» по окну короче — «не проверить»; 12.12.2026).
+CARD_V = 3
+CARD_MIN_ACCT = 10.0   # капитал меньше — «нет данных», а не делитель (0,01 $ давал ROI в миллиарды %)
 CARD_PAGES = 10   # страниц по HIST_PAGE сделок на карточку — не больше (страница в минуту)
 CARD_KEEP = 10_000   # Hyperliquid хранит последние 10 000 сделок кошелька: набрали столько — старее не верим
 CARD_MIN_DAYS = 30   # умение — если его сделки есть хотя бы за столько суток
@@ -3654,13 +3658,15 @@ def card_page(page: dict[str, Any], rows: list[dict[str, Any]], since: int) -> t
     return card_window(p, since, span * HIST_PAGE * 0.8 / max(1, int(p["raw"]))), False
 
 
-def card_acct(prof: object, t: int) -> float:
-    """Капитал трейдера для карточки — на его первую сделку окна t, как в
-    отборе по базе бота (проверка на сервере 12.12.2026: ROI от разного
-    капитала не сравнить): из истории капитала фьючерсов за всё время
-    (portfolio perpAllTime, hist — последняя точка с деньгами не позже t,
-    нет — первая после); истории нет — нынешний на фьючерсах, нет —
-    средний за всё время; нет и его — 0."""
+def card_capital(prof: object) -> Callable[[int], float]:
+    """Капитал трейдера на время каждой сделки — для карточки, как в базе бота
+    (проверка на сервере 12.12.2026: один капитал на все сделки — ROI от
+    другого капитала, пополнения в убытке не видны, а 0,01 $ давал ROI в
+    миллиарды %): из истории капитала фьючерсов за всё время (portfolio
+    perpAllTime, hist — точки с деньгами), между точками — по прямой, раньше
+    первой — первая, позже последней — последняя; истории нет — нынешний на
+    фьючерсах, нет — средний за всё время. Меньше CARD_MIN_ACCT — 0 (нет
+    данных: ROI, убыток позиции, оборот — не посчитать)."""
     p = prof if isinstance(prof, dict) else {}
     perp, port = p.get("perp"), p.get("portfolio")
     every = port.get("perpAllTime") if isinstance(port, dict) else None
@@ -3668,11 +3674,25 @@ def card_acct(prof: object, t: int) -> float:
     hist = every.get("hist")
     pts = sorted((num(x[0]), num(x[1])) for x in (hist if isinstance(hist, list) else [])
                  if isinstance(x, list) and len(x) == 2 and num(x[1]) > 0)
-    before = [v for at, v in pts if at <= t]
-    if pts:
-        return before[-1] if before else pts[0][1]
     now = sum(num(v.get("acct")) for v in perp.values() if isinstance(v, dict)) if isinstance(perp, dict) else 0.0
-    return now if now > 0 else max(0.0, num(every.get("avg")))
+    flat = now if now > 0 else max(0.0, num(every.get("avg")))
+
+    def floor(v: float) -> float:
+        return v if v >= CARD_MIN_ACCT else 0.0
+
+    times = [x[0] for x in pts]
+
+    def at(t: int) -> float:
+        if not pts:
+            return floor(flat)
+        i = bisect.bisect_left(times, t)   # первая точка не раньше t
+        if i == 0:
+            return floor(pts[0][1])
+        if i == len(pts):
+            return floor(pts[-1][1])
+        (t0, v0), (t1, v1) = pts[i - 1], pts[i]
+        return floor(v0 + (v1 - v0) * (t - t0) / (t1 - t0))
+    return at
 
 
 def page_walk(nxt: int, edge: set[str], rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int, set[str]]:
@@ -3699,12 +3719,14 @@ def page_walk(nxt: int, edge: set[str], rows: list[dict[str, Any]]) -> tuple[lis
 # Правила отбора (core.trader_rules), которых по карточке не проверить: по
 # неполному окну — число позиций за 180 дней и «торгует от 60 дней» (не
 # прошёл по части — по всему окну мог бы); без капитала — убыток позиции и
-# оборот; без умения (мало суток) — само умение; окно неполное и позиций в нём
+# оборот; без умения (мало суток) — само умение; окно короче 14 дней — и
+# «торговал за последние 14 дней» (RULE_ACTIVE: у кого 10 000 последних сделок —
+# спот, фьючерсных в окне нет вовсе); окно неполное и позиций в нём
 # меньше 25 — доли по позициям (скальпер, запас на опоздание, доливы, профит-
 # фактор): по двум позициям за сутки ничего не доказать (проверка на сервере
 # 12.12.2026). Факты (ликвидация, убыток позиции, пополнения, торговал за 14
 # дней) — и по части окна факты.
-RULES_WINDOW, RULES_ACCT, RULE_SKILL, RULES_SAMPLE = (0, 1), (6, 9), 11, (3, 4, 7, 10)
+RULES_WINDOW, RULES_ACCT, RULE_SKILL, RULES_SAMPLE, RULE_ACTIVE = (0, 1), (6, 9), 11, (3, 4, 7, 10), 2
 
 
 CARD_ROW = ("trades", "wins", "pnl", "hold_h", "first", "days", "entries", "liq", "plus", "minus", "deps", "acct", "roi",
@@ -3719,15 +3741,15 @@ def card_row(w: str, c: dict[str, Any], extra: dict[str, Any]) -> tuple[tuple[fl
     return (-num(c.get("dsr") if c.get("dsr") is not None else -1), -num(c.get("sr")), w), {"wallet": w, **row, **extra}
 
 
-def trader_box(r: list[float], start: int, part: bool = False) -> dict[str, Any]:
+def trader_box(r: list[float], start: int, part: bool = False, short: bool = False) -> dict[str, Any]:
     """Карточка отбора сохранённого: как у кандидата (сделок, в плюс, итог,
     самая долгая позиция, trader_card), какие правила он не прошёл бы
-    (fails) и каких не проверить (unsure: окно неполное — part, капитала
-    нет, умение не посчитано), на какие сутки. Капитала нет — ROI, худшей
+    (fails) и каких не проверить (unsure: окно неполное — part, короче 14
+    дней — short, капитала нет, умение не посчитано), на какие сутки. Капитала нет — ROI, худшей
     позиции и оборота нет (None), а не 0."""
     names = [n for n, _, _ in core.trader_rules(start)]
     skip = {*(RULES_WINDOW if part else ()), *(RULES_ACCT if r[10] <= 0 else ()), *((RULE_SKILL,) if r[21] < 0 else ()),
-            *(RULES_SAMPLE if part and r[12] < core.TRADER_MIN_POSITIONS else ())}
+            *(RULES_SAMPLE if part and r[12] < core.TRADER_MIN_POSITIONS else ()), *((RULE_ACTIVE,) if part and short else ())}
     fails = core.trader_fails(r, start)
     card = trader_card(r)
     if r[10] <= 0:

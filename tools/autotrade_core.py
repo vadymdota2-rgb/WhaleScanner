@@ -471,11 +471,14 @@ def _signed_nanos(v: Any) -> int | None:
     return int(d) if d.is_finite() else None
 
 
-def hl_rows(wallet: str, fills: Iterable[Any], acct: float) -> list[tuple[Any, ...]]:
+def hl_rows(wallet: str, fills: Iterable[Any], acct: float | Callable[[int], float]) -> list[tuple[Any, ...]]:
     """Сделки кошелька с Hyperliquid → строки trader_results (по бумаге и
     времени): кошелёк, бумага, время, код, flat, итог нано, позиция до нано,
-    размер, сторона, цена, капитал нано (acct — его капитал сейчас: в
-    сделках Hyperliquid капитала нет). Спот и мусор — мимо."""
+    размер, сторона, цена, капитал нано. В сделках Hyperliquid капитала нет:
+    acct — его капитал на время сделки (функция; как в базе бота — свой у
+    каждой сделки: убыток позиции — от капитала при открытии, пополнение в
+    убытке — по росту капитала) или одно число на все. Спот и мусор — мимо."""
+    at = acct if callable(acct) else (lambda _t: acct)
     out = []
     for f in fills:
         if not isinstance(f, dict) or not is_perp(str(f.get("coin") or "")):
@@ -484,7 +487,7 @@ def hl_rows(wallet: str, fills: Iterable[Any], acct: float) -> list[tuple[Any, .
         if t <= 0 or pnl is None:
             continue
         out.append((wallet, str(f["coin"]), int(t), hl_dir(str(f.get("dir") or "")), 0, pnl, start, str(f.get("sz")),
-                    str(f.get("side")), str(f.get("px")), int(acct * NANOS), str(f.get("tid"))))
+                    str(f.get("side")), str(f.get("px")), int(at(int(t)) * NANOS), str(f.get("tid"))))
     out.sort(key=lambda x: (x[1], x[2], x[11]))
     return [x[:11] for x in out]
 
