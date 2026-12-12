@@ -9,24 +9,28 @@
     OKX_API_KEY, OKX_API_SECRET, OKX_API_PASSPHRASE   — ключ OKX (права: только торговля)
     OKX_SIMULATED=1                                    — демо-счёт OKX (по умолчанию 0 — реальный)
 
-Правила владельца (28.11.2026, ночь; винрейт и «залётные» — 29.11; 03.12):
-- трейдеры — как рейтинг Hyperliquid во вкладке, за 30 дней до начала суток
-  (UTC), список раз в сутки: от 5 до 200 закрытий (больше — бот), винрейт
-  от 95 % (точно, без округления; 06.12, было 98), не забанен как бот, и каждую позицию
-  закрывает полностью в течение 14 дней (ни одна не держалась дольше, сейчас
-  нет открытой старше); не «залётный»: первая сделка — не позже 14 дней до
-  суток, полностью закрыл от 2 позиций (06.12, было 3; заходы, а не строки закрытий) —
-  минимум в 2 разных днях (06.12), ни одной ликвидации,
-  плюсов не меньше 2 × минусов; не спасает позиции деньгами (30.11): пополнял счёт, пока
-  позиция в убытке, не больше 2 раз (доливы в убыток — не фильтр, 06.12);
-  ROI за 30 дней — от 10 % его капитала (03.12) — core.pick_traders
-  (core.trader_rules);
+Правила владельца (28.11.2026 — 12.12.2026):
+- отбор кандидатов — раз в сутки (UTC), по их сделкам в базе бота за 180
+  дней до начала суток (core.LEADER_DAYS), в фоне (Signals: проход по базе —
+  под своим замком, торговля его не ждёт): от 25 закрытых позиций, торгует от
+  60 дней, торговал за последние 14 дней, не скальпер, запас на опоздание
+  (ход в его пользу от 0,3 % за позицию), без ликвидаций, убыток позиции не
+  больше 25 % капитала, не усредняет убытки, пополнял счёт в убытке не
+  больше 2 раз, оборот не больше 50 капиталов в сутки, профит-фактор от 1,5,
+  умение доказано (дефлированный Шарп от 50 %) — core.trader_rules; порядок —
+  по умению, близнецы помечены (core.score);
+- база — сито, Hyperliquid — правда (12.12.2026): каждый отобранный и до 20
+  пограничных (не прошли по базе одно правило о количестве данных —
+  core.near_miss) — по своим полным сделкам с Hyperliquid (cards_step,
+  карточки — kept_cards.json); не прошёл правило — не в кандидатах, с
+  причиной; пограничный прошёл всё — кандидат с пометкой; у сохранённых —
+  та же карточка во вкладке;
 - торгуем ТОЛЬКО с сохранёнными (06.12, Kept): отобранные фильтром — кандидаты
   (вкладка: всё о каждом, профиль Hyperliquid раз в сутки), владелец сохраняет
-  лучших и удаляет их во вкладке; других правил сохранения нет (прежнее «больше
-  3 сделок в плюс — сохранён сам» снято 06.12); забаненных владельцем
+  лучших (или добавляет по адресу, 11.12) и удаляет их во вкладке; других правил сохранения нет; забаненных владельцем
   кандидатов (kept_banned.json) не опрашиваем и не показываем — и при смене
-  фильтров (06.12);
+  фильтров (06.12); ждущие сигналы — по умению трейдера (skill_of: его
+  карточка, нет — отбор по базе; 11–12.12);
 - сигнал — новая позиция сохранённого трейдера только с Hyperliquid:
   сохранённые опрашиваются по кругу, пять кошельков в минуту (SCAN_SEC = 12,
   05.12; было два в минуту;
@@ -104,7 +108,8 @@ AUTOTRADE_VAULT_KEY из /etc/whale-autotrade.env — он есть только
 вкладки; там же позиции сохранённых с прошлого опроса), trades.jsonl
 (закрытые сделки), live.log. Общее на все счета — в самом каталоге:
 kept.json (сохранённые), profiles.json (профили трейдеров с Hyperliquid),
-perp_history.json (их фьючерсы за весь период — рейтинг), last_trades.json
+perp_history.json (их фьючерсы за весь период — рейтинг), kept_cards.json
+(карточки отбора по полным сделкам с Hyperliquid), last_trades.json
 (последняя сделка трейдера), service.json (служба жива), hl_budget.json и
 okx_budget.json (общий учёт запросов). Ключи туда не пишутся.
 
@@ -862,7 +867,13 @@ class Signals:
         self._leaders: tuple[tuple[int, int], float, dict[str, list[float]]] | None = None
         self._daily: dict[str, dict[int, float]] = {}   # дневной доход кошельков того же отрезка (core.score)
         self._btc: dict[int, tuple[int, float]] = {}     # цена BTC на конец суток того же отрезка
-        self._lock = threading.Lock()   # счета друзей — из потоков: отбор считает один, остальные ждут
+        # Замок данных отбора (готовые итоги, отобранные, планка, цена BTC) — только на
+        # чтение и запись готового, на доли секунды. Проход по базе (минуты на
+        # полугодии) — под своим замком _db: торговые шаги (свой счёт и потоки
+        # друзей) его не ждут (проверка на сервере 12.12.2026: в полночь шаги
+        # стояли, пока считался отбор, — без выходов вслед за трейдерами).
+        self._lock = threading.Lock()
+        self._db = threading.Lock()   # проход по базе — один на все счета, остальные ждут его итога
         # Отобранные, отбор по шагам и близнецы — тоже один раз на все счета (500
         # счетов не пересчитывают правила по всем кошелькам каждый в полночь).
         self._picked: tuple[dict[str, list[float]], int,
@@ -876,9 +887,18 @@ class Signals:
         """Итоги кошельков за [since, until) — для отбора трейдеров
         (core.trader_results): все их сделки (и закрытия, и открытия — для
         длительности позиций), забаненные боты — нет; строки — потоком. Нет
-        базы — OSError: ошибка шага, а не выход службы."""
-        with self._lock:
-            return self._leader_results(since, until)
+        базы — OSError: ошибка шага, а не выход службы. Проход по базе — под
+        замком _db (не под _lock: данные отбора тем временем читаются)."""
+        with self._db:
+            with self._lock:
+                hit = self._leaders
+            if hit is not None and hit[0] == (since, until) and time.monotonic() - hit[1] < LEADER_CACHE_SEC:
+                return hit[2]
+            got, daily, btc = self._leader_results(since, until)
+            with self._lock:
+                self._leaders = ((since, until), time.monotonic(), got)
+                self._daily, self._btc = daily, btc
+            return got
 
     def bar(self, start: int) -> float:
         """Планка умения отбора на сутки start; отбора ещё нет — 0."""
@@ -933,9 +953,10 @@ class Signals:
     def _leaders_job(self, start: int) -> None:
         try:
             self._leaders_now(start)
-        except (OSError, sqlite3.Error) as e:
+        except Exception as e:  # noqa: BLE001 — любой сбой фона: в журнал (через leaders) и повтор не раньше LEADER_RETRY_SEC
             with self._lock:
-                self._fail = (start, str(e)[:300], time.monotonic())
+                self._fail = (start, f"{type(e).__name__}: {e}"[:300] if not isinstance(e, (OSError, sqlite3.Error))
+                              else str(e)[:300], time.monotonic())
 
     def _leaders_now(self, start: int) -> tuple[dict[str, list[float]], dict[str, list[list[Any]]], int]:
         res = self.leader_results(start - core.LEADER_DAYS * core.DAY_MS, start)
@@ -946,10 +967,9 @@ class Signals:
             picked, funnel, _tw = self._picked[2]
         return picked, funnel, sum(1 for r in res.values() if r[0] > 0)
 
-    def _leader_results(self, since: int, until: int) -> dict[str, list[float]]:
-        if self._leaders is not None and self._leaders[0] == (since, until) \
-                and time.monotonic() - self._leaders[1] < LEADER_CACHE_SEC:
-            return self._leaders[2]
+    def _leader_results(self, since: int, until: int) -> tuple[dict[str, list[float]], dict[str, dict[int, float]],
+                                                               dict[int, tuple[int, float]]]:
+        """Проход по базе (под замком _db): итоги, дневной доход и цена BTC."""
         con = core.open_ro(self.db)
         daily: dict[str, dict[int, float]] = {}
         btc: dict[int, tuple[int, float]] = {}
@@ -963,9 +983,7 @@ class Signals:
                 core.trader_results(con.execute(WALLET_SQL, (w, since, until)), until, since, daily)
         finally:
             con.close()
-        self._leaders = ((since, until), time.monotonic(), got)
-        self._daily, self._btc = daily, btc
-        return got
+        return got, daily, btc
 
 
 # ── сохранённые трейдеры ─────────────────────────────────────────────────────
@@ -1074,6 +1092,8 @@ class Kept:
         self._sig: object = None
         self._rows: dict[str, dict[str, Any]] = {}
         self._banned: frozenset[str] = frozenset()
+        self._skills: dict[str, float] = {}
+        self._skills_at = -math.inf
 
     def _signature(self) -> object:
         def stamp(p: str) -> tuple[str, int, int] | None:
@@ -1106,6 +1126,27 @@ class Kept:
         """Забаненные кандидаты сейчас (banned; пересчёт — вместе с get)."""
         self.get()
         return self._banned
+
+    def skills(self) -> dict[str, float]:
+        """Умение трейдеров по их полным сделкам с Hyperliquid (kept_cards.json —
+        карточки пишет свой счёт, Trader.cards_step; читают и счета друзей):
+        {кошелёк: умение %}; файл — не чаще раза в KEPT_SEC; карточка прежнего
+        вида или без умения — без строки; нет файла или порча — пусто."""
+        with self._lock:
+            now = self.clock()
+            if now - self._skills_at >= KEPT_SEC:
+                self._skills_at = now
+                try:
+                    with open(os.path.join(self.dir, CARDS_FILE), encoding="utf-8") as f:
+                        got = json.load(f)
+                except (OSError, ValueError):
+                    got = None
+                raw = got.get("traders") if isinstance(got, dict) else None
+                self._skills = {w: float(c["dsr"]) for w, c in (raw.items() if isinstance(raw, dict) else ())
+                                if isinstance(w, str) and isinstance(c, dict) and c.get("v") == CARD_V
+                                and isinstance(c.get("dsr"), (int, float)) and not isinstance(c.get("dsr"), bool)
+                                and math.isfinite(c["dsr"])}
+            return self._skills
 
 
 # ── автоочистка: память и диск не растут ─────────────────────────────────────
@@ -1366,7 +1407,7 @@ class Trader:
             w: {c: Decimal(v) for c, v in p.items()} for w, p in self.st["scan_pos"].items()}
         self.scan_out: list[tuple[str, int, str]] = []       # ждущие сигналы, чей трейдер уже вышел (снять)
         # Сохранённые трейдеры — торгуем только с ними: кошелёк → [сделок, в плюс, итог…]
-        # (его итоги отбора за 30 дней, если он в отборе; иначе — наши сделки с ним).
+        # (его итоги отбора за 180 дней, если он в отборе; иначе — наши сделки с ним).
         self.leaders: dict[str, list[float]] = {}
         self.leaders_day = -1                       # сутки (UTC), на которые отобраны
         self.picked: dict[str, list[float]] = {}    # отобранные фильтрами на эти сутки
@@ -2575,10 +2616,21 @@ class Trader:
     def _ps(self, side: int) -> dict[str, Any]:
         return {"posSide": "long" if side > 0 else "short"} if self.pos_mode == "long_short_mode" else {}
 
+    def skill_of(self, w: str) -> float:
+        """Умение трейдера для порядка входов (правило владельца 11.12.2026:
+        «порядок — по умению»; ревизия 12.12.2026: входы шли по винрейту): по
+        его полным сделкам с Hyperliquid (Kept.skills), нет — из отбора по базе
+        (дефлированный Шарп, %), нет и там — −1 (последним)."""
+        got = self.kept.skills().get(w) if self.kept is not None else None
+        if got is not None:
+            return got
+        r = self.picked.get(w)
+        return 100 * r[21] if r is not None and len(r) > 21 and r[21] >= 0 else -1.0
+
     def candidates(self, sigs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Ждущие сигналы сохранённых трейдеров, не старше COPY_WAIT_MS: свежие
-        первыми, по ключу (wkey) — один; выше винрейт трейдера — раньше (при
-        равном — больше сделок)."""
+        """Ждущие сигналы сохранённых трейдеров, не старше COPY_WAIT_MS: по ключу
+        (wkey) — один, свежий; выше умение трейдера (skill_of) — раньше, при
+        равном — свежий сигнал раньше."""
         now = self.clock()
         # Только сохранённые (правило владельца 06.12.2026). Прежнее «выпал из
         # отбора, копия открыта — его новые позиции в то же стойло» (05.12) снято:
@@ -2592,8 +2644,7 @@ class Trader:
                 continue
             seen.add(key)
             out.append(s)
-        out.sort(key=lambda s: (-self.leaders[s["wallet"]][1] / max(1.0, self.leaders[s["wallet"]][0]),
-                                -self.leaders[s["wallet"]][0]))
+        out.sort(key=lambda s: -self.skill_of(s["wallet"]))
         return out
 
     def refresh_leaders(self) -> None:
@@ -2639,7 +2690,7 @@ class Trader:
         self._kept_keys, self._ban = keys, ban
         # Торгуем только с сохранёнными (правило владельца 06.12.2026): отобранные
         # фильтром — кандидаты, владелец сохраняет лучших вручную. Порядок
-        # сигналов — по его итогам за 30 дней, если он в отборе, иначе — по нашим с ним.
+        # сигналов — по умению (skill_of).
         self.leaders = {w: self.picked.get(w) or [float(r["trades"]), float(r["wins"]), r["pnl"], 0.0] for w, r in kept.items()}
 
     def _hl_card(self, w: str) -> dict[str, Any] | None:
@@ -2936,11 +2987,11 @@ class Trader:
               **({"wallet": e["wallet"]} if isinstance(e.get("wallet"), str) and e["wallet"] else {})}
         self.st["opens"] = [*(x for x in self.st["opens"] if x["inst"] != inst), op]
         self.st.pop("entering", None)
-        lead = self.leaders.get(str(op.get("wallet", "")))
+        skill = self.skill_of(str(op.get("wallet", "")))
         self.event(f"вход {inst} {'лонг' if side > 0 else 'шорт'} {fmt_dec(got)} по {fill_px} "
                    f"(≈{op['notional']:.0f} $, маржа {op['margin_pct']:g} %, вход трейдера {num(e.get('ref_px')):.6g}), "
                    f"выход — вместе с трейдером {str(op.get('wallet', ''))[:10]}…"
-                   + (f" (его винрейт {lead[1] / lead[0] * 100:.0f} %, сделок {lead[0]:.0f})" if lead and lead[0] > 0 else ""))
+                   + (f" (его умение {skill:.0f} %)" if skill >= 0 else ""))
         self.save()
 
     def _side_of(self, p: dict[str, Any]) -> int:

@@ -39,7 +39,7 @@ export PYTHONDONTWRITEBYTECODE=1        # никакого __pycache__ в кат
 ## 1. Версии — дошёл ли автодеплой
 
 ```bash
-git -C ~/WhaleScanner log --oneline -1     # ожидается «Автоторговля: отбор — пограничные по полным сделкам Hyperliquid, цифры кандидатов — с Hyperliquid» или новее
+git -C ~/WhaleScanner log --oneline -1     # ожидается «Автоторговля: ревизия — отбор не держит торговлю, входы по умению» или новее
 git -C ~/WalletTracker log --oneline -1    # ожидается «Автоторговля: вкладка — найденные по Hyperliquid пограничные, разворот по полным сделкам» или новее
 systemctl show whale-autotrade -p ActiveEnterTimestamp   # служба перезапускается сама, когда меняется её код
 git -C ~/WhaleScanner log -1 --format=%ci -- tools/autotrade_live.py tools/autotrade_core.py

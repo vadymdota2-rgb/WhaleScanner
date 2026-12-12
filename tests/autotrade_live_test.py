@@ -26,6 +26,7 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.parse
 from collections.abc import Callable
@@ -2739,6 +2740,58 @@ class GeniusTest(Base):
         self.assertTrue(any("отбор за 180 дней считается в фоне" in x and "не отобраны" not in x for x in logs), logs)
         self.join(tr.sig)
 
+    def test_background_db_pass_does_not_block_trading(self) -> None:
+        """Проверка на сервере 12.12.2026 (ревизия): проход по базе — минуты; торговые
+        шаги (свой счёт и потоки друзей) в это время не ждут: отбор, планка,
+        цена BTC, близнецы, пограничные — сразу. Готов — из памяти; тот же отрезок
+        вторым вызовом — без второго прохода."""
+        make_db(self.db, [])
+        self.picked("0xt", save=False)
+        start = self.day
+        sig = lv.Signals(self.db, background=True)
+        real = sig._leader_results
+        gate, inside = threading.Event(), threading.Event()
+        passes: list[int] = []
+
+        def slow(since: int, until: int) -> tuple:
+            inside.set()
+            passes.append(until)
+            gate.wait(30)
+            return real(since, until)
+        with mock.patch.object(sig, "_leader_results", side_effect=slow):
+            with self.assertRaises(lv.Pending):
+                sig.leaders(start)
+            self.assertTrue(inside.wait(30))
+            t = time.monotonic()
+            with self.assertRaises(lv.Pending):
+                sig.leaders(start)
+            self.assertEqual((sig.bar(start), sig.btc(), sig.twins(start), sig.near(start)), (0.0, {}, {}, {}))
+            self.assertLess(time.monotonic() - t, 1.0, "проход по базе идёт — торговые вызовы его не ждут")
+            gate.set()
+            self.join(sig)
+            self.assertEqual(sorted(sig.leaders(start)[0]), ["0xt"])
+            self.assertIs(sig.leader_results(start - lv.core.LEADER_DAYS * lv.core.DAY_MS, start),
+                          sig._leaders[2], "тот же отрезок — из памяти")
+        self.assertEqual(passes, [start], "проход по базе — один")
+
+    def test_background_unexpected_failure_logged_and_paused(self) -> None:
+        """Непредвиденный сбой фонового отбора (не база) — в журнал (через leaders,
+        «трейдеры не отобраны — …») и повтор не раньше LEADER_RETRY_SEC, а не
+        молча заново на каждом шаге."""
+        make_db(self.db, [])
+        start = self.day
+        sig = lv.Signals(self.db, background=True)
+        with mock.patch.object(lv.core, "score", side_effect=ValueError("сломано")):
+            with self.assertRaises(lv.Pending):
+                sig.leaders(start)
+            self.join(sig)
+            job = sig._job
+            with self.assertRaises(OSError) as e:
+                sig.leaders(start)
+        self.assertNotIsInstance(e.exception, lv.Pending)
+        self.assertEqual(str(e.exception), "ValueError: сломано")
+        self.assertIs(sig._job, job, "повтор — не сразу")
+
     def join(self, sig: lv.Signals) -> None:
         """Дождаться фонового отбора."""
         job = sig._job
@@ -3175,6 +3228,49 @@ class KeptCardTest(Base):
             json.dump({"0xn": self.now}, f)
         tr.refresh_leaders()
         self.assertNotIn("0xn", tr.near, "забаненный — не пограничный")
+
+    def test_entries_ordered_by_skill(self) -> None:
+        """Ревизия 12.12.2026: ждущие сигналы шли по винрейту, а правило
+        владельца 11.12.2026 — «порядок — по умению». Умение — из карточки по
+        полным сделкам с Hyperliquid (kept_cards.json; читают и счета друзей),
+        нет — из отбора по базе, нет и там — последним; при равном — свежий
+        сигнал раньше."""
+        make_db(self.db, [])
+        v = lv.CARD_V
+        with open(os.path.join(self.dir, lv.CARDS_FILE), "w", encoding="utf-8") as f:
+            json.dump({"traders": {"0xa": {"v": v, "dsr": 80.0}, "0xn": {"v": v, "dsr": None}, "0xo": {"v": v - 1, "dsr": 99.0},
+                                   "0xt": {"v": v, "dsr": True}, "0xs": {"v": v, "dsr": "x"}, "0xi": {"v": v, "dsr": math.inf},
+                                   "0xm": "мусор"}}, f)
+        clock = [1000.0]
+        real_sec = mock.patch.object(lv, "KEPT_SEC", 60)   # в тестах по умолчанию 0
+        real_sec.start()
+        self.addCleanup(real_sec.stop)
+        kept = lv.Kept(self.dir, clock=lambda: clock[0])
+        self.assertEqual(kept.skills(), {"0xa": 80.0}, "прежний вид, без умения, не число — без строки")
+        with open(os.path.join(self.dir, lv.CARDS_FILE), "w", encoding="utf-8") as f:
+            json.dump({"traders": {"0xa": {"v": v, "dsr": 10.0}}}, f)
+        self.assertEqual(kept.skills(), {"0xa": 80.0}, "файл — не чаще раза в KEPT_SEC")
+        clock[0] += lv.KEPT_SEC
+        self.assertEqual(kept.skills(), {"0xa": 10.0})
+        with open(os.path.join(self.dir, lv.CARDS_FILE), "w", encoding="utf-8") as f:
+            f.write("{порча")
+        clock[0] += lv.KEPT_SEC
+        self.assertEqual(kept.skills(), {})
+        tr = self.trader()
+        tr.kept = mock.Mock(skills=lambda: {"0xa": 80.0, "0xz": 0.0})
+        db = [0.0] * 22
+        tr.picked = {"0xb": [*db[:21], 0.6], "0xa": [*db[:21], 0.99], "0xc": [*db[:21], -1.0]}
+        self.assertEqual([tr.skill_of(w) for w in ("0xa", "0xb", "0xc", "0xd", "0xz")], [80.0, 60.0, -1.0, -1.0, 0.0],
+                         "карточка Hyperliquid — первой; нет — отбор по базе; нет умения нигде — последним")
+        tr.kept = None
+        self.assertEqual(tr.skill_of("0xa"), 99.0, "карточек нет — из отбора по базе")
+        tr.kept = mock.Mock(skills=lambda: {"0xa": 80.0})
+        tr.leaders = {w: [1.0, 1.0, 1.0, 0.0] for w in ("0xa", "0xb", "0xc")}
+        now = self.now
+        sigs = [{"coin": c, "side": 1, "ts": now - i, "wallet": w}
+                for i, (c, w) in enumerate((("C1", "0xc"), ("B1", "0xb"), ("B2", "0xb"), ("A1", "0xa")))]
+        self.assertEqual([s["coin"] for s in tr.candidates(sigs)], ["A1", "B2", "B1", "C1"],
+                         "выше умение — раньше; при равном — свежий раньше")
 
     def state_of(self, tr: lv.Trader) -> dict:
         return tr.st["leaders"]
