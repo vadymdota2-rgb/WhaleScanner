@@ -2379,20 +2379,32 @@ class Trader:
         self._card_at = now
         since = start - core.LEADER_DAYS * core.DAY_MS
         page = self._card_hl.get(w) or card_window({"hi": start, "fills": [], "pages": 0, "n": 0}, since, core.DAY_MS)
+        led = page.get("led")   # сделки собраны — пополнения счёта (ledger), страницами
         try:
-            got = self.hl({"type": "userFillsByTime", "user": w, "startTime": int(page["next"]), "endTime": int(page["hi"]) - 1})
+            got = self.hl({"type": "userNonFundingLedgerUpdates", "user": w, "startTime": int(page["led_next"]), "endTime": start - 1}
+                          if isinstance(led, list) else
+                          {"type": "userFillsByTime", "user": w, "startTime": int(page["next"]), "endTime": int(page["hi"]) - 1})
         except (OkxError, OSError, ValueError) as e:
             self._card_fail = {k: v for k, v in self._card_fail.items() if k[1] == start}
             self._card_fail[(w, start)] = self._card_fail.get((w, start), 0) + 1
             self._log_once("cards", f"[AUTO-LIVE] сделки трейдера {w[:10]}… для карточки не получены — {e}; повтор позже")
             return
-        page, done = card_page(page, _rows(got), since)
-        if not done:
-            self._card_hl[w] = page   # дальше — следующей страницей
+        if not isinstance(led, list):
+            page, done = card_page(page, _rows(got), since)
+            # Сделки — все, что можно: дальше — его пополнения счёта с начала окна сделок.
+            self._card_hl[w] = page if not done else {**page, "led": [], "led_next": int(page["hi"]), "led_pages": 0}
+            return
+        rows = _rows(got)
+        page = {**page, "led": [*led, *ledger_deposits(w, rows)], "led_pages": int(page["led_pages"]) + 1,
+                "led_next": max((int(num(x.get("time"))) for x in rows), default=int(page["led_next"])) + 1}
+        full = len(rows) >= HIST_PAGE
+        if full and page["led_pages"] < LEDGER_PAGES:
+            self._card_hl[w] = page   # пополнений больше страницы — следующей
             return
         self._card_hl.pop(w, None)
         cover = int(page["hi"])   # сделки — сплошь с cover до начала суток отбора
-        res = core.trader_results(core.hl_rows(w, page["fills"], card_capital((self._profiles or {}).get(w))), start, cover)
+        res = core.trader_results(core.hl_rows(w, page["fills"], card_capital((self._profiles or {}).get(w))), start, cover,
+                                  ledger={w: page["led"]})
         r = res.get(w) or [0, 0, 0.0, 0, 0, 0, 0, 0.0, 0.0, 0, 0.0, 0, 0, 0, 0, 0.0, 0, 0.0, 0, 0.0, 0.0, -1.0]
         r[19] *= core.LEADER_DAYS * core.DAY_MS / max(1, start - cover)   # оборот — за сутки, что есть, а не за 180
         daily: dict[int, float] = {}
@@ -2405,8 +2417,14 @@ class Trader:
             btc = {d: v for d, v in self.sig.btc().items() if d >= cover // core.DAY_MS}
             sr, se, _e = core.skill_one(daily, core._skill_base(btc, start))
             r[20], r[21] = sr, core.dsr_of(sr, se, self.sig.bar(start))
-        cards[w] = {**trader_box(r, start, cover > since, start - cover < core.TRADER_ACTIVE_DAYS * core.DAY_MS), "v": CARD_V,
-                    "from": cover,
+        box = trader_box(r, start, cover > since, start - cover < core.TRADER_ACTIVE_DAYS * core.DAY_MS)
+        # Сверка строгая (правило владельца 13.12.2026): что по Hyperliquid не проверено целиком —
+        # тоже «не проверить» (не подтверждён), даже если по части данных правило проходит.
+        box["unsure"] = [*box["unsure"],
+                         *([f"сделки Hyperliquid не за все {core.LEADER_DAYS} дней (сплошь — с "
+                            f"{datetime.fromtimestamp(cover / 1000, timezone.utc).strftime('%d.%m.%Y')})"] if cover > since else []),
+                         *(["пополнения счёта — Hyperliquid отдал не все"] if full else [])]
+        cards[w] = {**box, "v": CARD_V, "from": cover, "deposits": len(page["led"]),
                     **({"capped": True} if cover > since else {})}
         self._cards = cards
         self._write_cards(path)
@@ -2721,9 +2739,13 @@ class Trader:
         rows: list[tuple[tuple[float, float, str], dict[str, Any]]] = []
         for w, r in self.picked.items():
             c = self._hl_card(w)
-            fails = c.get("fails") if c is not None else None
-            if isinstance(fails, list) and fails:
-                out[w] = [str(x)[:120] for x in fails[:16]]
+            # Сверка строгая (правило владельца 13.12.2026): подтверждён — всё по Hyperliquid
+            # проверено и пройдено; не прошёл или не проверить — не в кандидатах, с причиной.
+            fails, unsure = (c.get("fails"), c.get("unsure")) if c is not None else ([], [])
+            bad = [*(fails if isinstance(fails, list) else ["карточка испорчена"]),
+                   *(f"не проверить: {u}" for u in (unsure if isinstance(unsure, list) else []))]
+            if bad:
+                out[w] = [str(x)[:120] for x in bad[:16]]
             elif c is not None:
                 rows.append(card_row(w, c, {"hl": "ok", **({"twin": twins[w]} if w in twins else {})}))
             else:
@@ -3624,7 +3646,10 @@ CARDS_FILE = "kept_cards.json"
 # старым, unsure; 3 — капитал на каждую сделку из истории, доли по горстке
 # позиций и «торговал за 14 дней» по окну короче — «не проверить»; 12.12.2026;
 # 4 — см. ниже).
-CARD_V = 4   # 4 — «Settlement» и прочее — не ликвидация, рынки событий «#…» — не фьючерсы (13.12.2026)
+# 4 — «Settlement» и прочее — не ликвидация, рынки событий «#…» — не фьючерсы;
+# 5 — пополнения — настоящие (ledger), сверка строгая: неполное — «не проверить» (13.12.2026).
+CARD_V = 5
+LEDGER_PAGES = 5   # страниц пополнений счёта на карточку — не больше (больше — «не проверить»)
 CARD_MIN_ACCT = 10.0   # капитал меньше — «нет данных», а не делитель (0,01 $ давал ROI в миллиарды %)
 CARD_PAGES = 10   # страниц по HIST_PAGE сделок на карточку — не больше (страница в минуту)
 CARD_KEEP = 10_000   # Hyperliquid хранит последние 10 000 сделок кошелька: набрали столько — старее не верим
@@ -3657,6 +3682,34 @@ def card_page(page: dict[str, Any], rows: list[dict[str, Any]], since: int) -> t
     if int(p["hi"]) <= since or p["pages"] >= CARD_PAGES or p["n"] >= CARD_KEEP:
         return p, True
     return card_window(p, since, span * HIST_PAGE * 0.8 / max(1, int(p["raw"]))), False
+
+
+def ledger_deposits(user: str, rows: list[dict[str, Any]]) -> list[tuple[int, float]]:
+    """Пополнения счёта трейдера из его истории (userNonFundingLedgerUpdates,
+    правило владельца 13.12.2026: «пополнял в убытке» — по настоящим
+    пополнениям): ввод (deposit), перевод со спота на фьючерсы
+    (accountClassTransfer toPerp) и входящие переводы от других
+    (internalTransfer, subAccountTransfer, send, spotTransfer — ему, не от
+    него); → [(время мс, $)]. Выводы, исходящие и мусор — мимо."""
+    me = user.lower()
+    out: list[tuple[int, float]] = []
+    for x in rows:
+        d, t = x.get("delta"), int(num(x.get("time")))
+        if not isinstance(d, dict) or t <= 0:
+            continue
+        kind = d.get("type")
+        if kind == "deposit":
+            amt = num(d.get("usdc"))
+        elif kind == "accountClassTransfer":
+            amt = num(d.get("usdc")) if d.get("toPerp") is True else 0.0
+        elif kind in ("internalTransfer", "subAccountTransfer", "send", "spotTransfer") \
+                and str(d.get("destination") or "").lower() == me and str(d.get("user") or "").lower() != me:
+            amt = num(d.get("usdcValue") or d.get("usdc") or d.get("amount"))
+        else:
+            amt = 0.0
+        if amt > 0:
+            out.append((t, amt))
+    return out
 
 
 def card_capital(prof: object) -> Callable[[int], float]:

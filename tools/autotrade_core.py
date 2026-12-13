@@ -173,7 +173,8 @@ def _num(v: Any) -> float:
 
 def trader_results(rows: Iterable[Any], until: int, since: int | None = None,
                    daily: dict[str, dict[int, float]] | None = None,
-                   btc: dict[int, tuple[int, float]] | None = None) -> dict[str, list[float]]:
+                   btc: dict[int, tuple[int, float]] | None = None,
+                   ledger: dict[str, list[tuple[int, float]]] | None = None) -> dict[str, list[float]]:
     """Сделки кошельков (кошелёк, бумага, время, код, flat, closed_pnl,
     start_pos, размер, сторона[, цена, его капитал нано]) по кошельку, бумаге
     и времени → {кошелёк: [0 сделок, 1 плюсовых, 2 итог $, 3 самая долгая
@@ -204,7 +205,12 @@ def trader_results(rows: Iterable[Any], until: int, since: int | None = None,
 
     daily — сюда дневной доход кошелька {сутки: доля капитала} (закрытия /
     его капитал на той сделке); btc — цена BTC на последней сделке суток
-    {сутки: (время мс, цена)} — для беты в score."""
+    {сутки: (время мс, цена)} — для беты в score. ledger — настоящие
+    пополнения счёта {кошелёк: [(время мс, $)]} (сверка с Hyperliquid,
+    13.12.2026): есть — «пополнял в убытке» по ним (пополнений с открытия
+    позиции до сделки в убытке — на TRADER_DEPOSIT_PCT % её капитала при
+    открытии и больше; капитал неизвестен — любое), а не по росту капитала
+    (тот растёт и от прибыли других позиций)."""
     since = until - LEADER_DAYS * DAY_MS if since is None else since
     out: dict[str, list[float]] = {}
     days: dict[str, set[int]] = {}
@@ -257,9 +263,10 @@ def trader_results(rows: Iterable[Any], until: int, since: int | None = None,
             continue
         pos_pnl += pnl / NANOS if was != 0 else 0.0
         losing = was != 0 and avg > 0 and px > 0 and was * (px - avg) < 0
-        if losing and not dep and acct0 > 0 and acct * 100 >= acct0 * (100 + TRADER_DEPOSIT_PCT):
+        if losing and not dep and (_deposited(ledger, str(wallet), since if opened is None else opened, int(ts), acct0)
+                                   if ledger is not None else acct0 > 0 and acct * 100 >= acct0 * (100 + TRADER_DEPOSIT_PCT)):
             dep = True
-            r[9] += 1   # позиция в убытке, а капитал вырос — пополнял (позиция — один раз)
+            r[9] += 1   # позиция в убытке, а он пополнил счёт (позиция — один раз)
         same = after != 0 and was != 0 and (after > 0) == (was > 0)
         if losing and same and abs(after) > abs(was):
             down = True   # долил в убыточную — усредняет против себя
@@ -301,27 +308,56 @@ def trader_results(rows: Iterable[Any], until: int, since: int | None = None,
     return out
 
 
-def trader_rules(start: int) -> list[tuple[str, bool, Callable[[list[float]], bool]]]:
+# База — сито, Hyperliquid — правда (правило владельца 13.12.2026: «сверка вся
+# с Hyperliquid, она самая главная перед добавлением в сохранённые; формирует
+# перед сверкой база, в которой мы можем ослаблять фильтры; в сверке с
+# Hyperliquid мы никогда ничего не ослабляем»). Пороги правил — строгие
+# (TRADER_*): по ним сверка с Hyperliquid (карточки службы, trader_fails), и
+# они не ослабляются. Сито базы (sieve) — те же правила, но порог можно
+# ослабить здесь (ключ — порог, значение — для базы): positions, age_days,
+# active_days, short_pct, edge_pct, loss_pct, avgdown_part, deposits,
+# turnover, pf, dsr. Пусто — сито как сверка.
+SIEVE: dict[str, float] = {}
+
+
+def _deposited(ledger: dict[str, list[tuple[int, float]]], wallet: str, opened: int, ts: int, acct0: float) -> bool:
+    """Пополнил ли счёт с открытия позиции (opened) до сделки ts: на
+    TRADER_DEPOSIT_PCT % капитала при открытии и больше; капитал неизвестен —
+    любое пополнение."""
+    got = sum(a for t, a in ledger.get(wallet, ()) if opened < t <= ts)
+    return got > 0 and (acct0 <= 0 or got * 100 >= acct0 * TRADER_DEPOSIT_PCT)
+
+
+def trader_rules(start: int, sieve: bool = False) -> list[tuple[str, bool, Callable[[list[float]], bool]]]:
     """Правила отбора трейдеров на сутки с началом start, по порядку:
     [название, правило против «залётных», проверка итогов trader_results].
     Последнее — умение (дефлированный Шарп, score): считается только у
-    прошедших все прежние."""
-    return [(f"от {TRADER_MIN_POSITIONS} закрытых позиций за {LEADER_DAYS} дней", False, lambda r: r[12] >= TRADER_MIN_POSITIONS),
-            (f"торгует от {TRADER_MIN_AGE_DAYS} дней", True, lambda r: r[4] <= start - TRADER_MIN_AGE_DAYS * DAY_MS),
-            (f"торговал за последние {TRADER_ACTIVE_DAYS} дней", False, lambda r: r[13] >= start - TRADER_ACTIVE_DAYS * DAY_MS),
-            (f"не скальпер: позиций короче {TRADER_SHORT_MS // 60_000} минут — меньше {TRADER_SHORT_PCT} %", False,
-             lambda r: 100 * r[14] < TRADER_SHORT_PCT * r[12]),
-            (f"запас на опоздание: ход в его пользу от {TRADER_MIN_EDGE_PCT:g} % за позицию", False,
-             lambda r: r[16] > 0 and 100 * r[15] >= TRADER_MIN_EDGE_PCT * r[16]),
+    прошедших все прежние. sieve — пороги сита базы (SIEVE поверх строгих);
+    нет — строгие (сверка с Hyperliquid)."""
+    p = SIEVE if sieve else {}
+    pos, age, active = p.get("positions", TRADER_MIN_POSITIONS), p.get("age_days", TRADER_MIN_AGE_DAYS), \
+        p.get("active_days", TRADER_ACTIVE_DAYS)
+    short, edge, loss = p.get("short_pct", TRADER_SHORT_PCT), p.get("edge_pct", TRADER_MIN_EDGE_PCT), \
+        p.get("loss_pct", TRADER_MAX_LOSS_PCT)
+    part, deps, turn = p.get("avgdown_part", TRADER_AVGDOWN_PART), p.get("deposits", TRADER_MAX_DEPOSITS), \
+        p.get("turnover", TRADER_MAX_TURNOVER)
+    pf, dsr = p.get("pf", TRADER_MIN_PF), p.get("dsr", TRADER_MIN_DSR)
+    return [(f"от {pos:g} закрытых позиций за {LEADER_DAYS} дней", False, lambda r: r[12] >= pos),
+            (f"торгует от {age:g} дней", True, lambda r: r[4] <= start - age * DAY_MS),
+            (f"торговал за последние {active:g} дней", False, lambda r: r[13] >= start - active * DAY_MS),
+            (f"не скальпер: позиций короче {TRADER_SHORT_MS // 60_000} минут — меньше {short:g} %", False,
+             lambda r: 100 * r[14] < short * r[12]),
+            (f"запас на опоздание: ход в его пользу от {edge:g} % за позицию", False,
+             lambda r: r[16] > 0 and 100 * r[15] >= edge * r[16]),
             ("без ликвидаций", True, lambda r: r[6] == 0),
-            (f"убыток позиции не больше {TRADER_MAX_LOSS_PCT} % капитала", True, lambda r: 100 * r[17] <= TRADER_MAX_LOSS_PCT),
-            ("не усредняет убытки: доливал в минус реже чем в каждой третьей позиции", True,
-             lambda r: TRADER_AVGDOWN_PART * r[18] < r[12]),
-            (f"пополнял счёт в убытке не больше {TRADER_MAX_DEPOSITS} раз", True, lambda r: r[9] <= TRADER_MAX_DEPOSITS),
-            (f"оборот не больше {TRADER_MAX_TURNOVER} капиталов в сутки", False,
-             lambda r: r[10] > 0 and r[19] <= TRADER_MAX_TURNOVER * r[10] * LEADER_DAYS),
-            (f"профит-фактор от {TRADER_MIN_PF:g}", True, lambda r: r[7] > 0 and r[7] >= TRADER_MIN_PF * r[8]),
-            (f"умение доказано: дефлированный Шарп от {TRADER_MIN_DSR} %", False, lambda r: 100 * r[21] >= TRADER_MIN_DSR)]
+            (f"убыток позиции не больше {loss:g} % капитала", True, lambda r: 100 * r[17] <= loss),
+            (f"не усредняет убытки: доливал в минус реже чем в каждой {'третьей' if part == 3 else f'{part:g}-й'} позиции", True,
+             lambda r: part * r[18] < r[12]),
+            (f"пополнял счёт в убытке не больше {deps:g} раз", True, lambda r: r[9] <= deps),
+            (f"оборот не больше {turn:g} капиталов в сутки", False,
+             lambda r: r[10] > 0 and r[19] <= turn * r[10] * LEADER_DAYS),
+            (f"профит-фактор от {pf:g}", True, lambda r: r[7] > 0 and r[7] >= pf * r[8]),
+            (f"умение доказано: дефлированный Шарп от {dsr:g} %", False, lambda r: 100 * r[21] >= dsr)]
 
 
 # ── умение: дефлированный коэффициент Шарпа ──────────────────────────────────
@@ -369,8 +405,8 @@ def corr(a: list[float], b: list[float]) -> float:
 def skill_pool(res: dict[str, list[float]], start: int) -> list[str]:
     """У кого score считает умение: прошли все правила, кроме «против
     залётных» и самого умения. Их дневной доход служба собирает вторым
-    проходом (полгода дневного дохода всех кошельков — лишняя память)."""
-    rules = trader_rules(start)[:-1]
+    проходом (полгода дневного дохода всех кошельков — лишняя память). Сито базы."""
+    rules = trader_rules(start, sieve=True)[:-1]
     return [w for w, r in res.items() if all(ok(r) for _, anti, ok in rules if not anti)]
 
 
@@ -407,13 +443,14 @@ def dsr_of(sr: float, se: float, bar: float) -> float:
 
 def skill_bar(res: dict[str, list[float]], start: int) -> float:
     """Планка умения на сутки start (после score): лучший Шарп, какого ждём
-    и без умения среди прошедших все правила, кроме самого умения."""
-    rules = trader_rules(start)[:-1]
+    и без умения среди прошедших все правила, кроме самого умения (сито базы)."""
+    rules = trader_rules(start, sieve=True)[:-1]
     return sr_bar([res[w][20] for w in skill_pool(res, start) if all(ok(res[w]) for _, _, ok in rules)])
 
 
 def trader_fails(r: list[float], start: int) -> list[str]:
-    """Какие правила отбора кошелёк не прошёл бы (названия по порядку)."""
+    """Какие правила отбора кошелёк не прошёл бы (названия по порядку) —
+    строгие (сверка с Hyperliquid: не ослабляется)."""
     return [name for name, _, ok in trader_rules(start) if not ok(r)]
 
 
@@ -425,8 +462,8 @@ def score(res: dict[str, list[float]], daily: dict[str, dict[int, float]], btc: 
     прошедших все правила, кроме «против залётных» и самого умения (чтобы
     отбор по шагам честно показывал, сколько было бы без каждого из них);
     планка — по прошедшим все прочие. → близнецы {кошелёк: на кого из
-    стоящих выше похож}."""
-    rules = trader_rules(start)[:-1]
+    стоящих выше похож}. Сито базы."""
+    rules = trader_rules(start, sieve=True)[:-1]
     base = _skill_base(btc, start)
     series: dict[str, list[float]] = {}
     se: dict[str, float] = {}
@@ -436,7 +473,7 @@ def score(res: dict[str, list[float]], daily: dict[str, dict[int, float]], btc: 
     bar = sr_bar([res[w][20] for w in pool])
     for w in series:
         res[w][21] = dsr_of(res[w][20], se[w], bar)
-    order = sorted((w for w in pool if 100 * res[w][21] >= TRADER_MIN_DSR), key=lambda w: (-res[w][21], -res[w][20]))
+    order = sorted((w for w in pool if 100 * res[w][21] >= SIEVE.get("dsr", TRADER_MIN_DSR)), key=lambda w: (-res[w][21], -res[w][20]))
     twins: dict[str, str] = {}
     lead: list[str] = []
     for w in order[:TWINS_MAX]:
@@ -508,8 +545,8 @@ NEAR_MAX = 20
 
 def near_miss(res: dict[str, list[float]], start: int) -> dict[str, str]:
     """Пограничные отбора на сутки start: {кошелёк: правило, которое он не
-    прошёл по базе} — до NEAR_MAX, больше позиций в базе — первыми."""
-    rules = trader_rules(start)[:-1]
+    прошёл по базе} — до NEAR_MAX, больше позиций в базе — первыми (сито базы)."""
+    rules = trader_rules(start, sieve=True)[:-1]
     out: dict[str, str] = {}
     for w, r in res.items():
         bad = [i for i, (_, _, ok) in enumerate(rules) if not ok(r)]
@@ -519,8 +556,9 @@ def near_miss(res: dict[str, list[float]], start: int) -> dict[str, str]:
 
 
 def pick_traders(res: dict[str, list[float]], start: int) -> dict[str, list[float]]:
-    """Отобранные из trader_results на сутки с началом start — прошли все trader_rules."""
-    rules = trader_rules(start)
+    """Отобранные из trader_results на сутки с началом start — прошли все
+    trader_rules сита базы (дальше — сверка с Hyperliquid по строгим)."""
+    rules = trader_rules(start, sieve=True)
     return {w: r for w, r in res.items() if all(ok(r) for _, _, ok in rules)}
 
 
@@ -528,8 +566,8 @@ def trader_funnel(res: dict[str, list[float]], start: int) -> dict[str, list[lis
     """Отбор по шагам — какое правило сколько отсеивает: steps — [правило,
     сколько кошельков прошло его и все прежние], первая строка — все
     кошельки, последняя — отобранные; without — [правило «залётных»,
-    сколько было бы отобрано без него одного]."""
-    rules = trader_rules(start)
+    сколько было бы отобрано без него одного]. Сито базы."""
+    rules = trader_rules(start, sieve=True)
     rows = [r for r in res.values() if r[0] > 0]   # кошельки с одними открытиями за окно — не «с закрытиями»
     steps: list[list[Any]] = [["все кошельки с закрытиями", len(rows)]]
     for name, _, ok in rules:

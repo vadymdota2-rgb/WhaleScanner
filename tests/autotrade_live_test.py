@@ -2925,14 +2925,18 @@ class KeptCardTest(Base):
         return out
 
     @staticmethod
-    def fake_hl(fills: dict[str, list[dict]], asked: list[dict]) -> Callable[[dict], object]:
-        """userFillsByTime как у Hyperliquid: сделки с startTime по endTime
-        включительно, по возрастанию времени, не больше HIST_PAGE."""
+    def fake_hl(fills: dict[str, list[dict]], asked: list[dict], ledger: dict[str, list[dict]] | None = None) -> Callable[[dict], object]:
+        """userFillsByTime и userNonFundingLedgerUpdates как у Hyperliquid:
+        записи с startTime по endTime включительно, по возрастанию времени, не
+        больше HIST_PAGE. asked — только запросы сделок (пополнения — в asked_led)."""
         def hl(q: dict) -> object:
-            asked.append(q)
-            got = sorted((f for f in fills.get(q["user"], []) if q["startTime"] <= f["time"] <= q["endTime"]), key=lambda f: f["time"])
+            src = (ledger or {}) if q["type"] == "userNonFundingLedgerUpdates" else fills
+            (asked if src is fills else KeptCardTest.asked_led).append(q)
+            got = sorted((f for f in src.get(q["user"], []) if q["startTime"] <= f["time"] <= q["endTime"]), key=lambda f: f["time"])
             return got[:lv.HIST_PAGE]
         return hl
+
+    asked_led: ClassVar[list[dict]] = []
 
     def steps(self, tr: lv.Trader, n: int) -> None:
         for _ in range(n):
@@ -2965,7 +2969,7 @@ class KeptCardTest(Base):
         tr.cards_step()
         self.assertEqual((asked[0]["startTime"], asked[0]["endTime"]), (start - day, start - 1), "сначала — последние сутки")
         self.assertFalse(os.path.exists(os.path.join(self.dir, lv.CARDS_FILE)))
-        self.steps(tr, 3)
+        self.steps(tr, 5)   # и пополнения счёта — по запросу на каждого
         self.assertEqual([(q["user"], q["startTime"], q["endTime"]) for q in asked[1:]],
                          [("0xs", start - 180 * day, start - day - 1), ("0xt", start - day, start - 1),
                           ("0xt", start - 180 * day, start - day - 1)],
@@ -2996,7 +3000,7 @@ class KeptCardTest(Base):
         tr3.hl = mock.Mock(return_value=[])
         tr3.cards_step()
         self.assertEqual(tr3._card_hl["0xs"]["hi"], start, "первое окно — пусто, дальше — следующее")
-        self.steps(tr3, 1)
+        self.steps(tr3, 2)   # второе окно и пополнения счёта
         self.assertEqual(self.cards()["0xs"]["day"], start + day)
         self.trader().cards_step()   # отбора нет — ничего
 
@@ -3010,7 +3014,7 @@ class KeptCardTest(Base):
         tr._pick, tr.leaders = (start, {}, {}, 0), {"0xo": [1.0]}
         asked: list[dict] = []
         tr.hl = self.fake_hl({}, asked)
-        self.steps(tr, 2)
+        self.steps(tr, 3)
         self.assertEqual((len(asked), self.cards()["0xo"]["v"]), (2, lv.CARD_V))
 
     def test_newest_first_by_pages(self) -> None:
@@ -3037,7 +3041,7 @@ class KeptCardTest(Base):
         self.assertTrue(any("сделки трейдера 0xm… для карточки не получены — сеть" in x for x in self.logs))
         tr.cards_step()
         self.assertEqual(asked, [], "не ответил — повтор не раньше чем через минуту")
-        self.steps(tr, 3)
+        self.steps(tr, 4)
         self.assertEqual([(q["startTime"], q["endTime"]) for q in asked],
                          [(start - day, start - 1), (start - 180 * day, start - day - 1), (fills[lv.HIST_PAGE - 1]["time"], start - day - 1)])
         c = self.cards()["0xm"]
@@ -3070,9 +3074,11 @@ class KeptCardTest(Base):
         self.assertEqual((c["capped"], c["from"], c["entries"]), (True, start - day, 12),
                          "второе окно не долистали — вон; остались последние сутки целиком")
         self.assertNotIn("торговал за последние 14 дней", c["fails"], "свежие сделки — на месте")
+        since_s = lv.datetime.fromtimestamp((start - day) / 1000, lv.timezone.utc).strftime("%d.%m.%Y")
         self.assertEqual(c["unsure"], ["от 25 закрытых позиций за 180 дней", "торгует от 60 дней",
                                        "не скальпер: позиций короче 20 минут — меньше 50 %",
-                                       "умение доказано: дефлированный Шарп от 50 %"],
+                                       "умение доказано: дефлированный Шарп от 50 %",
+                                       f"сделки Hyperliquid не за все 180 дней (сплошь — с {since_s})"],
                          "12 позиций за сутки: доли по позициям (скальпер) — не проверить")
         self.assertIsNone(c["dsr"], "меньше 30 суток — умение не считаем")
         self.assertFalse(set(c["unsure"]) & set(c["fails"]))
@@ -3108,7 +3114,7 @@ class KeptCardTest(Base):
         asked: list[dict] = []
         tr.hl = self.fake_hl({"0xa": fills, "0xz": fills}, asked)
         with mock.patch.object(lv, "CARD_KEEP", 5):
-            self.steps(tr, 2)
+            self.steps(tr, 4)
         a, z = self.cards()["0xa"], self.cards()["0xz"]
         self.assertEqual((a["acct"], a["from"]), (10.0, start - day))
         self.assertEqual(a["turn"], round(sum(float(f["sz"]) * float(f["px"]) for f in fills) / 10.0, 1),
@@ -3168,7 +3174,7 @@ class KeptCardTest(Base):
         asked: list[dict] = []
         tr.hl = self.fake_hl({"0xu": liq}, asked)
         tr._profiles = {w: {"perp": {"main": {"acct": 1000.0}}} for w in ("0xt", "0xu", "0xv")}
-        self.steps(tr, 4)
+        self.steps(tr, 6)
         self.assertEqual([q["user"] for q in asked], ["0xu", "0xu", "0xv", "0xv"], "кандидаты — первыми, сохранённый — после")
         ld = self.state_of(tr)
         self.assertEqual([r["wallet"] for r in ld["top"]], ["0xt"], "у 0xv на Hyperliquid сделок нет — тоже не прошёл бы")
@@ -3216,7 +3222,7 @@ class KeptCardTest(Base):
         asked: list[dict] = []
         tr.hl = self.fake_hl({"0xu": good, "0xn": good, "0xm": bad}, asked)
         tr._profiles = {w: {"perp": {"main": {"acct": 1000.0}}} for w in ("0xu", "0xn", "0xm")}
-        self.steps(tr, 6)
+        self.steps(tr, 9)
         self.assertEqual([q["user"] for q in asked], ["0xu", "0xu", "0xm", "0xm", "0xn", "0xn"],
                          "кандидаты — первыми, затем пограничные (больше позиций в базе — первыми)")
         cards = self.cards()
@@ -3297,9 +3303,10 @@ class KeptCardTest(Base):
         start, day, h = self.day, lv.core.DAY_MS, 3_600_000
         t0 = start - 50 * day
         tr = self.trader()
-        tr._pick, tr.leaders = (start, {}, {}, 0), {"0xd": [1.0], "0xs": [1.0]}
-        tr._profiles = {"0xd": {"perp": {"main": {"acct": 5000.0}},
-                                "portfolio": {"perpAllTime": {"hist": [[t0, 100.0], [t0 + 2 * h, 200.0], [start, 200.0]]}}}}
+        tr._pick, tr.leaders = (start, {}, {}, 0), {"0xd": [1.0], "0xg": [1.0], "0xs": [1.0]}
+        prof = {"perp": {"main": {"acct": 5000.0}},
+                "portfolio": {"perpAllTime": {"hist": [[t0, 100.0], [t0 + 2 * h, 200.0], [start, 200.0]]}}}
+        tr._profiles = {"0xd": prof, "0xg": prof}
         fills = [{"coin": "ETH", "time": t0, "dir": "Open Long", "closedPnl": "0", "startPosition": "0", "sz": "1", "side": "B",
                   "px": "100", "tid": "a"},
                  {"coin": "ETH", "time": t0 + 2 * h, "dir": "Open Long", "closedPnl": "0", "startPosition": "1", "sz": "1",
@@ -3308,14 +3315,103 @@ class KeptCardTest(Base):
                   "side": "A", "px": "87.5", "tid": "c"}]
         spot = [{"coin": "@107", "time": start - h + i, "tid": f"s{i}"} for i in range(30)]
         asked: list[dict] = []
-        tr.hl = self.fake_hl({"0xd": fills, "0xs": spot}, asked)
+        ledger = {"0xd": [{"time": t0 + h, "delta": {"type": "deposit", "usdc": "30"}}]}   # пополнил на 30 % капитала
+        tr.hl = self.fake_hl({"0xd": fills, "0xg": fills, "0xs": spot}, asked, ledger)
         with mock.patch.object(lv, "CARD_KEEP", 20):
-            self.steps(tr, 3)
-        d, sp = self.cards()["0xd"], self.cards()["0xs"]
-        self.assertEqual((d["deps"], d["down"], d["worst"], d["acct"], d["v"]), (1, 1, 15.0, 100.0, lv.CARD_V),
-                         "пополнение в убытке видно; убыток позиции — от капитала при открытии (100 $), не нынешнего (5000 $)")
+            self.steps(tr, 8)
+        d, g, sp = self.cards()["0xd"], self.cards()["0xg"], self.cards()["0xs"]
+        self.assertEqual((d["deps"], d["down"], d["worst"], d["acct"], d["v"], d["deposits"]), (1, 1, 15.0, 100.0, lv.CARD_V, 1),
+                         "пополнение в убытке — по истории счёта; убыток позиции — от капитала при открытии (100 $), не нынешнего (5000 $)")
+        self.assertEqual((g["deps"], g["deposits"]), (0, 0), "капитал вырос (от прибыли), а пополнений не было — не «пополнял»")
         self.assertEqual((sp["entries"], sp["fails"], sp["capped"], sp["from"]), (0, [], True, start - day))
         self.assertIn("торговал за последние 14 дней", sp["unsure"])
+
+    def test_ledger_deposits_and_deposit_rule(self) -> None:
+        """«Пополнял в убытке» — по настоящим пополнениям (правило владельца
+        13.12.2026): ввод, перевод со спота на фьючерсы и входящие переводы — да;
+        выводы, исходящие, перевод на спот, мусор — нет."""
+        me, other = "0xMe", "0xother"
+        rows = [{"time": 1, "delta": {"type": "deposit", "usdc": "100"}},
+                {"time": 2, "delta": {"type": "accountClassTransfer", "usdc": "50", "toPerp": True}},
+                {"time": 3, "delta": {"type": "accountClassTransfer", "usdc": "70", "toPerp": False}},
+                {"time": 4, "delta": {"type": "send", "user": other, "destination": "0xme", "usdcValue": "30"}},
+                {"time": 5, "delta": {"type": "send", "user": "0xme", "destination": other, "usdcValue": "999"}},
+                {"time": 6, "delta": {"type": "internalTransfer", "user": other, "destination": me, "usdc": "20"}},
+                {"time": 7, "delta": {"type": "subAccountTransfer", "user": other, "destination": me, "usdc": "10"}},
+                {"time": 8, "delta": {"type": "spotTransfer", "user": other, "destination": me, "usdcValue": "5", "amount": "1"}},
+                {"time": 9, "delta": {"type": "withdraw", "usdc": "500"}},
+                {"time": 0, "delta": {"type": "deposit", "usdc": "1"}}, {"time": 10, "delta": "мусор"},
+                {"time": 11, "delta": {"type": "deposit", "usdc": "-5"}},
+                {"time": 12, "delta": {"type": "internalTransfer", "user": me, "destination": me, "usdc": "40"}},   # себе — не пополнение
+                {"time": 13, "delta": {"type": "send", "user": other, "destination": "0xthird", "usdcValue": "7"}}]   # не ему
+        self.assertEqual(lv.ledger_deposits(me, rows), [(1, 100.0), (2, 50.0), (4, 30.0), (6, 20.0), (7, 10.0), (8, 5.0)])
+        core = lv.core
+        fills = [("0xa", "ETH", 100, 1, 0, 0, 0, "1", "B", "100", 1000 * core.NANOS),
+                 ("0xa", "ETH", 300, 1, 0, 0, core.NANOS, "1", "B", "90", 1000 * core.NANOS),   # долил в убытке
+                 ("0xa", "ETH", 400, 3, 0, -15 * core.NANOS, 2 * core.NANOS, "2", "A", "92", 1000 * core.NANOS)]
+        def deps(led: list[tuple[int, float]], acct: int = 1000) -> float:
+            rows_ = [(*f[:10], acct * core.NANOS) for f in fills]
+            return core.trader_results(rows_, 10_000, 0, ledger={"0xa": led})["0xa"][9]
+        self.assertEqual([deps([(200, 249.0)]), deps([(200, 250.0)]), deps([(50, 9999.0)]), deps([(200, 1.0)], 0),
+                          deps([(350, 9999.0)]), deps([(450, 9999.0)]), deps([])], [0, 1, 0, 1, 1, 0, 0],
+                         "с открытия до сделки в убытке (и закрытие в минус) — от 25 % капитала при открытии; капитал "
+                         "неизвестен — любое; до открытия и после закрытия — нет")
+
+    def test_strict_check_and_ledger_pages(self) -> None:
+        """Сверка строгая (13.12.2026): «не проверить» — не подтверждён (в hl_out
+        с причиной); окно сделок неполное и пополнений больше LEDGER_PAGES
+        страниц — тоже «не проверить»."""
+        make_db(self.db, [])
+        self.picked("0xu", save=False)
+        start, day = self.day, lv.core.DAY_MS
+        tr = self.trader()
+        tr.leaders_day = -1
+        tr.refresh_leaders()
+        tr._cards = {"0xu": {"day": start, "v": lv.CARD_V, "fails": [], "unsure": ["торгует от 60 дней"]}}
+        tr._leaders_view(tr._kept_keys)
+        ld = self.state_of(tr)
+        self.assertEqual((ld["top"], ld["hl_out"], ld["hl_ok"]), ([], [{"wallet": "0xu", "fails": ["не проверить: торгует от 60 дней"]}], 0),
+                         "по Hyperliquid проверено не всё — не подтверждён")
+        tr._cards = {"0xu": {"day": start, "v": lv.CARD_V, "fails": "порча", "unsure": "порча"}}
+        tr._leaders_view(tr._kept_keys)
+        self.assertEqual(self.state_of(tr)["hl_out"], [{"wallet": "0xu", "fails": ["карточка испорчена"]}])
+        tr2 = self.trader()
+        tr2._pick, tr2.leaders = (start, {}, {}, 0), {"0xl": [1.0]}
+        led = [{"time": start - 100 * day + i, "delta": {"type": "deposit", "usdc": "1"}} for i in range(lv.HIST_PAGE * 3)]
+        asked: list[dict] = []
+        self.asked_led.clear()
+        tr2.hl = self.fake_hl({}, asked, {"0xl": led})
+        with mock.patch.object(lv, "LEDGER_PAGES", 2):
+            self.steps(tr2, 5)
+        c = self.cards()["0xl"]
+        self.assertEqual(len(self.asked_led), 2, "не больше LEDGER_PAGES страниц пополнений")
+        self.assertEqual(self.asked_led[1]["startTime"], led[lv.HIST_PAGE - 1]["time"] + 1, "следующая — после последней")
+        self.assertEqual(c["deposits"], 2 * lv.HIST_PAGE)
+        self.assertIn("пополнения счёта — Hyperliquid отдал не все", c["unsure"])
+
+    def test_sieve_loosened_check_strict(self) -> None:
+        """База — сито: её пороги можно ослабить (core.SIEVE); сверка с
+        Hyperliquid (trader_fails, карточки) — строгая всегда."""
+        core = lv.core
+        r = [20, 20, 30.0, 0, -100 * core.DAY_MS, 10, 0, 30.0, 1.0, 0, 50.0, 0, 20, -core.DAY_MS, 0, 0.3, 30, 0.05, 0, 1000.0, 1.0, 0.9]
+        with mock.patch.object(core, "SIEVE", {"positions": 20}):
+            self.assertIn("w", core.pick_traders({"w": r}, 0), "сито ослаблено: 20 позиций — в отбор по базе")
+            self.assertEqual(core.trader_funnel({"w": r}, 0)["steps"][1][0], "от 20 закрытых позиций за 180 дней")
+            self.assertIn("от 25 закрытых позиций за 180 дней", core.trader_fails(r, 0), "сверка — по строгим")
+        self.assertNotIn("w", core.pick_traders({"w": r}, 0), "сито не ослаблено — как сверка")
+        loose = {"positions": 1, "age_days": 1, "active_days": 99, "short_pct": 99, "edge_pct": 0.01, "loss_pct": 99,
+                 "avgdown_part": 2, "deposits": 9, "turnover": 999, "pf": 1.1, "dsr": 1}
+        with mock.patch.object(core, "SIEVE", loose):
+            names = [n for n, _, _ in core.trader_rules(0, sieve=True)]
+            self.assertEqual(names, ["от 1 закрытых позиций за 180 дней", "торгует от 1 дней", "торговал за последние 99 дней",
+                                     "не скальпер: позиций короче 20 минут — меньше 99 %",
+                                     "запас на опоздание: ход в его пользу от 0.01 % за позицию", "без ликвидаций",
+                                     "убыток позиции не больше 99 % капитала",
+                                     "не усредняет убытки: доливал в минус реже чем в каждой 2-й позиции",
+                                     "пополнял счёт в убытке не больше 9 раз", "оборот не больше 999 капиталов в сутки",
+                                     "профит-фактор от 1.1", "умение доказано: дефлированный Шарп от 1 %"])
+            self.assertEqual([n for n, _, _ in core.trader_rules(0)], [n for n, _, _ in core.trader_rules(0, sieve=False)])
+            self.assertIn("от 25 закрытых позиций за 180 дней", [n for n, _, _ in core.trader_rules(0)])
 
     def state_of(self, tr: lv.Trader) -> dict:
         return tr.st["leaders"]

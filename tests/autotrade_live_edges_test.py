@@ -1470,6 +1470,7 @@ HL_SAMPLE: dict[str, Any] = {
                   {"coin": "PURR/USDC", "px": "1", "sz": "10", "side": "A", "time": 4000, "dir": "Sell", "closedPnl": "-9", "fee": "1"},
                   "мусор"],
     "userFillsByTime": [],
+    "userNonFundingLedgerUpdates": [],
     "frontendOpenOrders": [{"coin": "BTC", "side": "A", "sz": "0.5", "limitPx": "90000", "triggerPx": "90500",
                             "orderType": "Stop Market", "reduceOnly": True, "isTrigger": True}],
     "delegatorSummary": {"delegated": "12.5", "undelegated": "0", "totalPendingWithdrawal": "0", "nPendingWithdrawals": 0},
@@ -1541,7 +1542,7 @@ class ProfileTest(base.Base):
         real = tr.hl
 
         def hl(payload: dict) -> Any:
-            if payload["type"] not in ("clearinghouseState", "userFillsByTime"):   # история — своим тестом
+            if payload["type"] not in ("clearinghouseState", "userFillsByTime", "userNonFundingLedgerUpdates"):   # история и карточки — своими тестами
                 asked.append(payload["type"])
                 return hl_sample(payload)
             return real(payload)
