@@ -2378,7 +2378,9 @@ class Trader:
         w = todo[0]
         self._card_at = now
         since = start - core.LEADER_DAYS * core.DAY_MS
-        page = self._card_hl.get(w) or card_window({"hi": start, "fills": [], "pages": 0, "n": 0}, since, core.DAY_MS)
+        page = self._card_hl.get(w)
+        if page is None or page.get("day") != start:   # недолистанное прошлых суток — заново (ревизия 13.12.2026)
+            page = card_window({"hi": start, "fills": [], "pages": 0, "n": 0, "day": start}, since, core.DAY_MS)
         led = page.get("led")   # сделки собраны — пополнения счёта (ledger), страницами
         try:
             got = self.hl({"type": "userNonFundingLedgerUpdates", "user": w, "startTime": int(page["led_next"]), "endTime": start - 1}
@@ -2397,9 +2399,11 @@ class Trader:
         rows = _rows(got)
         page = {**page, "led": [*led, *ledger_deposits(w, rows)], "led_pages": int(page["led_pages"]) + 1,
                 "led_next": max((int(num(x.get("time"))) for x in rows), default=int(page["led_next"])) + 1}
-        full = len(rows) >= HIST_PAGE
+        # Сколько записей Hyperliquid отдаёт за раз — не полагаемся: листаем, пока не придёт пустая
+        # страница (сверка строгая); страниц больше LEDGER_PAGES — пополнения «не проверить».
+        full = bool(rows)
         if full and page["led_pages"] < LEDGER_PAGES:
-            self._card_hl[w] = page   # пополнений больше страницы — следующей
+            self._card_hl[w] = page   # дальше — следующей страницей
             return
         self._card_hl.pop(w, None)
         cover = int(page["hi"])   # сделки — сплошь с cover до начала суток отбора

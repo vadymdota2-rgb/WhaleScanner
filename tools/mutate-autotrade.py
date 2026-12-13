@@ -497,8 +497,8 @@ MUTS = [
      '"startTime": since, "endTime": int(page["hi"]) - 1})', 'карточки: следующая страница — с последней сделки'),
     ('"startTime": int(page["next"]), "endTime": int(page["hi"]) - 1})',
      '"startTime": int(page["next"]), "endTime": start - 1})', 'карточки: окно назад — до прежнего окна'),
-    ('"fills": [], "pages": 0, "n": 0}, since, core.DAY_MS)',
-     '"fills": [], "pages": 0, "n": 0}, since, 30 * core.DAY_MS)', 'карточки: сначала — последние сутки'),
+    ('"n": 0, "day": start}, since, core.DAY_MS)',
+     '"n": 0, "day": start}, since, 30 * core.DAY_MS)', 'карточки: сначала — последние сутки'),
     ('        r[19] *= core.LEADER_DAYS * core.DAY_MS / max(1, start - cover)',
      '        pass', 'карточки: оборот — за сутки окна'),
     ('        if start - cover >= CARD_MIN_DAYS * core.DAY_MS:',
@@ -681,6 +681,10 @@ MUTS = [
      '*()]', 'сверка строгая: не проверить — не подтверждён'),
     ('*(fails if isinstance(fails, list) else ["карточка испорчена"]),',
      '*fails,', 'сверка: испорченная карточка — не подтверждён'),
+    ('        if page is None or page.get("day") != start:',
+     '        if page is None:', 'карточки: недолистанное прошлых суток — заново'),
+    ('        full = bool(rows)\n',
+     '        full = len(rows) >= HIST_PAGE\n', 'карточки: пополнения — до пустой страницы'),
 ]
 
 CORE_MUTS = [

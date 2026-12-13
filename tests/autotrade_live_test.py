@@ -3318,7 +3318,7 @@ class KeptCardTest(Base):
         ledger = {"0xd": [{"time": t0 + h, "delta": {"type": "deposit", "usdc": "30"}}]}   # пополнил на 30 % капитала
         tr.hl = self.fake_hl({"0xd": fills, "0xg": fills, "0xs": spot}, asked, ledger)
         with mock.patch.object(lv, "CARD_KEEP", 20):
-            self.steps(tr, 8)
+            self.steps(tr, 9)   # пополнения — до пустой страницы
         d, g, sp = self.cards()["0xd"], self.cards()["0xg"], self.cards()["0xs"]
         self.assertEqual((d["deps"], d["down"], d["worst"], d["acct"], d["v"], d["deposits"]), (1, 1, 15.0, 100.0, lv.CARD_V, 1),
                          "пополнение в убытке — по истории счёта; убыток позиции — от капитала при открытии (100 $), не нынешнего (5000 $)")
@@ -3388,6 +3388,18 @@ class KeptCardTest(Base):
         self.assertEqual(self.asked_led[1]["startTime"], led[lv.HIST_PAGE - 1]["time"] + 1, "следующая — после последней")
         self.assertEqual(c["deposits"], 2 * lv.HIST_PAGE)
         self.assertIn("пополнения счёта — Hyperliquid отдал не все", c["unsure"])
+        tr3 = self.trader()   # Hyperliquid отдаёт по 3 записи — листаем до пустой страницы, а не до 2000
+        tr3._pick, tr3.leaders = (start, {}, {}, 0), {"0xk": [1.0]}
+        led5 = [{"time": start - 100 * day + i, "delta": {"type": "deposit", "usdc": "1"}} for i in range(5)]
+
+        def small(q: dict) -> object:
+            if q["type"] != "userNonFundingLedgerUpdates":
+                return []
+            return [x for x in led5 if q["startTime"] <= x["time"] <= q["endTime"]][:3]
+        tr3.hl = small
+        self.steps(tr3, 6)
+        k = self.cards()["0xk"]
+        self.assertEqual((k["deposits"], "пополнения счёта — Hyperliquid отдал не все" in k["unsure"]), (5, False))
 
     def test_sieve_loosened_check_strict(self) -> None:
         """База — сито: её пороги можно ослабить (core.SIEVE); сверка с
@@ -3412,6 +3424,24 @@ class KeptCardTest(Base):
                                      "профит-фактор от 1.1", "умение доказано: дефлированный Шарп от 1 %"])
             self.assertEqual([n for n, _, _ in core.trader_rules(0)], [n for n, _, _ in core.trader_rules(0, sieve=False)])
             self.assertIn("от 25 закрытых позиций за 180 дней", [n for n, _, _ in core.trader_rules(0)])
+
+    def test_unfinished_pages_not_carried_to_next_day(self) -> None:
+        """Ревизия 13.12.2026: сверка трейдера не закончилась до полуночи (или
+        Hyperliquid не ответил) — на новые сутки его окно — заново от начала
+        новых суток, а не дальше вчерашнего."""
+        make_db(self.db, [])
+        start, day = self.day, lv.core.DAY_MS
+        tr = self.trader()
+        tr._pick, tr.leaders = (start, {}, {}, 0), {"0xp": [1.0]}
+        fills = self.positions([start - day + i * 30_000 for i in range(lv.HIST_PAGE)], hold=10_000)
+        asked: list[dict] = []
+        tr.hl = self.fake_hl({"0xp": fills}, asked)
+        self.steps(tr, 1)
+        self.assertEqual((tr._card_hl["0xp"]["day"], asked[-1]["endTime"]), (start, start - 1), "страница полная — дальше в окне")
+        tr._pick = (start + day, {}, {}, 0)
+        self.steps(tr, 1)
+        self.assertEqual((asked[-1]["startTime"], asked[-1]["endTime"], tr._card_hl["0xp"]["day"]),
+                         (start, start + day - 1, start + day), "новые сутки — окно заново")
 
     def state_of(self, tr: lv.Trader) -> dict:
         return tr.st["leaders"]
