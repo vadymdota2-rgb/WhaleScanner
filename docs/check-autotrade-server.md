@@ -39,8 +39,8 @@ export PYTHONDONTWRITEBYTECODE=1        # никакого __pycache__ в кат
 ## 1. Версии — дошёл ли автодеплой
 
 ```bash
-git -C ~/WhaleScanner log --oneline -1     # ожидается «Автоторговля: сохранённых сверяем раз в неделю, у прошедших сверку — галочка» или новее
-git -C ~/WalletTracker log --oneline -1    # ожидается «Автоторговля: вкладка — сверка с Hyperliquid перед сохранением» или новее
+git -C ~/WhaleScanner log --oneline -1     # ожидается «Автоторговля: очистка от мёртвого кода — лишняя проверка в пополнениях» или новее
+git -C ~/WalletTracker log --oneline -1    # ожидается «Автоторговля: у сохранённых, прошедших сверку с Hyperliquid, — галочка и дата следующей» или новее
 systemctl show whale-autotrade -p ActiveEnterTimestamp   # служба перезапускается сама, когда меняется её код
 git -C ~/WhaleScanner log -1 --format=%ci -- tools/autotrade_live.py tools/autotrade_core.py
 git -C ~/WhaleScanner status --short | head; git -C ~/WalletTracker status --short | head   # изменённых файлов нет (?? — данные бота, это нормально)
@@ -486,8 +486,14 @@ cand = {r["wallet"] for r in ld.get("top", [])} | {o["wallet"] for o in ld.get("
 rest = set(cards) - kept - cand
 print("сохранённых:", len(kept), "без карточки:", len(kept - set(cards)), "| карточек кандидатов и отсеянных:", len(set(cards) & cand),
       "| прочих (пограничные, не больше", ld.get("near_total"), "):", len(rest))
+now_day = int(time.time() * 1000) // 86_400_000 * 86_400_000
+ok = [w for w in kept if cards.get(w, {}).get("day") and cards[w].get("fails") == [] and not cards[w].get("unsure")]
+old = [w[:10] + "…" for w in kept if cards.get(w, {}).get("day") is not None and now_day - cards[w]["day"] >= 8 * 86_400_000]
+print("сохранённых со сверкой ✓ (раздел 166):", len(ok), "| карточек сохранённых старше 7 суток (ожидается 0):", len(old), old)
 for w, c in sorted(cards.items(), key=lambda kv: (kv[0] not in kept, kv[0] not in cand)):
-    print("сохранённый" if w in kept else "кандидат/отсеян" if w in cand else "пограничный", end=" ")
+    print("сохранённый" + (" ✓" if w in ok else "") if w in kept else "кандидат/отсеян" if w in cand else "пограничный", end=" ")
+    if c.get("day") is not None:
+        print("| сверке", (now_day - c["day"]) // 86_400_000, "сут.", end=" ")
     day = time.strftime("%Y-%m-%d", time.gmtime(c.get("day", 0) / 1000))
     fr = time.strftime("%Y-%m-%d", time.gmtime(c["from"] / 1000)) if c.get("from") else "—"
     span = (c.get("day", 0) - c.get("from", 0)) // 86_400_000 if c.get("from") else "—"
@@ -537,7 +543,9 @@ PY
 не больше числа пограничных. Ожидается: права 600; карточка у каждого сохранённого, вид 5 (разделы 158, 162–164:
 после обновления служба пересчитывает прежние в те же сутки — до 10 минут
 на трейдера, страница в минуту), сутки — у кандидатов и пограничных сегодняшние,
-у остальных сохранённых — не старше 7 дней (раздел 166: их сверка раз в неделю); лишних — 0; у
+у остальных сохранённых — не старше 7 дней (раздел 166: их сверка раз в неделю;
+«сверке N сут.» у них — от 0 до 7, у кандидатов — 0; «✓» — у тех, у кого
+нет ни «не прошёл бы», ни «не проверить» — так же во вкладке); лишних — 0; у
 каждого «последняя» — его свежая сделка (не раньше, чем он на самом деле
 торговал: сделки берутся от новых к старым); «не всё окно» — только у
 частых, и тогда «сделки с» — дата, с которой сделки сплошь до сегодня, а
