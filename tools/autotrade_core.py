@@ -325,7 +325,7 @@ def _deposited(ledger: dict[str, list[tuple[int, float]]], wallet: str, opened: 
     TRADER_DEPOSIT_PCT % капитала при открытии и больше; капитал неизвестен —
     любое пополнение."""
     got = sum(a for t, a in ledger.get(wallet, ()) if opened < t <= ts)
-    return got > 0 and (acct0 <= 0 or got * 100 >= acct0 * TRADER_DEPOSIT_PCT)
+    return got > 0 and got * 100 >= acct0 * TRADER_DEPOSIT_PCT   # капитал 0 — любое пополнение
 
 
 def trader_rules(start: int, sieve: bool = False) -> list[tuple[str, bool, Callable[[list[float]], bool]]]:
