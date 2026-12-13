@@ -40,6 +40,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 import autotrade_live as lv  # noqa: E402
 
+SIEVE_REAL = dict(lv.core.SIEVE)   # сито службы — до подмены в проверках (Base: механика — на строгих порогах)
+
 T0 = 1_800_000_000_000
 MIN = 60_000
 BOOK = object()   # Hyperliquid отвечает позициями из сделок трейдеров в сценарии (Base.his)
@@ -251,8 +253,9 @@ class Base(unittest.TestCase):
         self.book: dict[str, dict[str, list]] = {}   # кошелёк → бумага → [размер со знаком, средняя цена, плечо]
         self.book_acct: dict[str, float] = {}
         self.cross: set[str] = set()   # трейдеры на кросс-марже Hyperliquid (остальные — изолированная)
+        # Механика правил — на строгих порогах (сито = сверка); ослабленное сито — test_sieve_values.
         for patch in (mock.patch.object(lv.time, "sleep", lambda _s: None), mock.patch.object(lv, "SCAN_SEC", 0),
-                      mock.patch.object(lv, "KEPT_SEC", 0)):
+                      mock.patch.object(lv, "KEPT_SEC", 0), mock.patch.object(lv.core, "SIEVE", {})):
             patch.start()
             self.addCleanup(patch.stop)
 
@@ -3549,6 +3552,29 @@ class KeptCardTest(Base):
         k = self.cards()["0xk"]
         self.assertEqual((k["deposits"], "пополнения счёта — Hyperliquid отдал не все" in k["unsure"]), (5, False))
 
+    def test_sieve_values(self) -> None:
+        """Сито ослаблено (правило владельца 13.12.2026), но ни один порог не
+        строже сверки; сверка — строгие пороги (TRADER_*); ключи — правила."""
+        core = lv.core
+        sieve = dict(SIEVE_REAL)
+        self.assertEqual(sieve, {"positions": 20, "age_days": 45, "active_days": 21, "edge_pct": 0.2, "loss_pct": 35,
+                                 "avgdown_part": 2, "deposits": 4, "turnover": 100, "pf": 1.3, "dsr": 35})
+        strict = {"positions": core.TRADER_MIN_POSITIONS, "age_days": core.TRADER_MIN_AGE_DAYS, "active_days": core.TRADER_ACTIVE_DAYS,
+                  "edge_pct": core.TRADER_MIN_EDGE_PCT, "loss_pct": core.TRADER_MAX_LOSS_PCT, "avgdown_part": core.TRADER_AVGDOWN_PART,
+                  "deposits": core.TRADER_MAX_DEPOSITS, "turnover": core.TRADER_MAX_TURNOVER, "pf": core.TRADER_MIN_PF,
+                  "dsr": core.TRADER_MIN_DSR}
+        looser_when_bigger = {"active_days", "loss_pct", "deposits", "turnover"}
+        for k, v in sieve.items():
+            self.assertTrue(v >= strict[k] if k in looser_when_bigger else v <= strict[k], f"{k}: сито не строже сверки")
+        with mock.patch.object(core, "SIEVE", sieve):
+            names = [n for n, _, _ in core.trader_rules(0, sieve=True)]
+            self.assertIn("не усредняет убытки: доливал в минус реже чем в каждой второй позиции", names)
+            self.assertIn("от 20 закрытых позиций за 180 дней", names)
+            self.assertIn("от 25 закрытых позиций за 180 дней", [n for n, _, _ in core.trader_rules(0)], "сверка — строгая")
+            self.assertIn("не усредняет убытки: доливал в минус реже чем в каждой третьей позиции", [n for n, _, _ in core.trader_rules(0)])
+        with mock.patch.object(core, "SIEVE", {"avgdown_part": 4}):
+            self.assertIn("не усредняет убытки: доливал в минус реже чем в каждой 4-й позиции", [n for n, _, _ in core.trader_rules(0, sieve=True)])
+
     def test_sieve_loosened_check_strict(self) -> None:
         """База — сито: её пороги можно ослабить (core.SIEVE); сверка с
         Hyperliquid (trader_fails, карточки) — строгая всегда."""
@@ -3567,7 +3593,7 @@ class KeptCardTest(Base):
                                      "не скальпер: позиций короче 20 минут — меньше 99 %",
                                      "запас на опоздание: ход в его пользу от 0.01 % за позицию", "без ликвидаций",
                                      "убыток позиции не больше 99 % капитала",
-                                     "не усредняет убытки: доливал в минус реже чем в каждой 2-й позиции",
+                                     "не усредняет убытки: доливал в минус реже чем в каждой второй позиции",
                                      "пополнял счёт в убытке не больше 9 раз", "оборот не больше 999 капиталов в сутки",
                                      "профит-фактор от 1.1", "умение доказано: дефлированный Шарп от 1 %"])
             self.assertEqual([n for n, _, _ in core.trader_rules(0)], [n for n, _, _ in core.trader_rules(0, sieve=False)])

@@ -920,8 +920,12 @@ CORE_MUTS = [
      '    p = {}', 'сито базы — ослабляется'),
     ('    rules = trader_rules(start, sieve=True)\n    return {w: r for w, r in res.items()',
      '    rules = trader_rules(start)\n    return {w: r for w, r in res.items()', 'отбор по базе — по ситу'),
-    ("{'третьей' if part == 3 else f'{part:g}-й'}",
-     "{'третьей'}", 'сито: название правила доливов — по порогу'),
+    ("{ORDINAL.get(part, f'{part:g}-й')}", "{ORDINAL.get(3)}", 'сито: название правила доливов — по порогу'),
+    ("{ORDINAL.get(part, f'{part:g}-й')}", "{ORDINAL.get(part, '')}", 'сито: название правила доливов — порядковое без слова'),
+    ('ORDINAL: dict[float, str] = {2: "второй", 3: "третьей"}', 'ORDINAL: dict[float, str] = {3: "третьей"}', 'сито: доливы — «в каждой второй»'),
+    ('SIEVE: dict[str, float] = {"positions": 20,', 'SIEVE: dict[str, float] = {"positions": 25,', 'сито: позиций — от 20'),
+    ('"loss_pct": 35,', '"loss_pct": 25,', 'сито: убыток позиции — до 35 %'),
+    ('"pf": 1.3, "dsr": 35}', '"pf": 1.5, "dsr": 50}', 'сито: профит-фактор и умение — мягче'),
 ]
 
 

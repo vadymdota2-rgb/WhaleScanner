@@ -331,7 +331,13 @@ def trader_results(rows: Iterable[Any], until: int, since: int | None = None,
 # ослабить здесь (ключ — порог, значение — для базы): positions, age_days,
 # active_days, short_pct, edge_pct, loss_pct, avgdown_part, deposits,
 # turnover, pf, dsr. Пусто — сито как сверка.
-SIEVE: dict[str, float] = {}
+# Сито ослаблено (правило владельца 13.12.2026: «давай послабим фильтры сита»): база
+# видит не все его сделки, капитал на сделку и пополнения оценивает грубо — у
+# правил по данным и по капиталу запас; сверка с Hyperliquid — строгие пороги.
+# Больше всего отсеивали (проверка на сервере 13.12.2026: 2782 → … → 4): ход в его
+# пользу (367 → 119), убыток позиции (116 → 51), доливы (51 → 16), пополнения (16 → 7).
+SIEVE: dict[str, float] = {"positions": 20, "age_days": 45, "active_days": 21, "edge_pct": 0.2, "loss_pct": 35,
+                           "avgdown_part": 2, "deposits": 4, "turnover": 100, "pf": 1.3, "dsr": 35}
 
 
 def _deposited(ledger: dict[str, list[tuple[int, float]]], wallet: str, opened: int, ts: int, acct0: float) -> bool:
@@ -340,6 +346,9 @@ def _deposited(ledger: dict[str, list[tuple[int, float]]], wallet: str, opened: 
     любое пополнение."""
     got = sum(a for t, a in ledger.get(wallet, ()) if opened < t <= ts)
     return got > 0 and got * 100 >= acct0 * TRADER_DEPOSIT_PCT   # капитал 0 — любое пополнение
+
+
+ORDINAL: dict[float, str] = {2: "второй", 3: "третьей"}   # «в каждой третьей позиции»
 
 
 def trader_rules(start: int, sieve: bool = False) -> list[tuple[str, bool, Callable[[list[float]], bool]]]:
@@ -365,7 +374,7 @@ def trader_rules(start: int, sieve: bool = False) -> list[tuple[str, bool, Calla
              lambda r: r[16] > 0 and 100 * r[15] >= edge * r[16]),
             ("без ликвидаций", True, lambda r: r[6] == 0),
             (f"убыток позиции не больше {loss:g} % капитала", True, lambda r: 100 * r[17] <= loss),
-            (f"не усредняет убытки: доливал в минус реже чем в каждой {'третьей' if part == 3 else f'{part:g}-й'} позиции", True,
+            (f"не усредняет убытки: доливал в минус реже чем в каждой {ORDINAL.get(part, f'{part:g}-й')} позиции", True,
              lambda r: part * r[18] < r[12]),
             (f"пополнял счёт в убытке не больше {deps:g} раз", True, lambda r: r[9] <= deps),
             (f"оборот не больше {turn:g} капиталов в сутки", False,
