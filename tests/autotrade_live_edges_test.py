@@ -999,6 +999,31 @@ class DroppedTraderTest(base.Base):
         self.assertEqual((len(self.market_orders()), self.state()["opens"]), (n, []), "выпал и копий нет — не входим")
         self.assertNotIn("0xt", tr.scan_pos, "и не опрашиваем")
 
+    def test_remove_and_add_back_does_not_touch_open_copy(self) -> None:
+        """Владелец удаляет и снова добавляет трейдера, пока копия открыта
+        (правило владельца 13.12.2026: «я могу удалять туда-сюда — это не
+        должно нарушать сделки»): копия та же (стойло, размер, запись), второго
+        входа в ту же бумагу нет, его выход — наш выход."""
+        tr = self.go()
+        self.opened(tr)
+        def deal(o: dict) -> dict:   # копия без отметок опроса (цена, итог, когда сверяли с Hyperliquid)
+            return {**{k: v for k, v in o.items() if k not in ("mark", "upl")},
+                    "copy": {k: v for k, v in o["copy"].items() if k != "hl_at"}}
+        before = deal(self.open())
+        n = len(self.market_orders())
+        tr.refresh_leaders = lambda: None   # type: ignore[method-assign]
+        back = dict(tr.leaders)
+        for leaders in ({}, back, {}, back):   # удалил — добавил — удалил — добавил
+            tr.leaders = leaders
+            self.step(tr)
+            self.step(tr)
+        self.assertEqual(len(self.market_orders()), n, "ни второго входа, ни выхода — он держит")
+        self.assertEqual(deal(self.open()), before, "копия та же: стойло, размер, запись")
+        self.his("0xt", "BTC", 0.5, 0.5, "A", 100_000.0)   # вышел
+        self.step(tr)
+        self.assertEqual(self.state()["opens"], [], "вышел — и мы вышли")
+        self.assertEqual({t["why"] for t in self.trades()}, {"трейдер вышел"})
+
     def test_no_exit_by_time_even_past_the_filter(self) -> None:
         """«Не дольше 14 дней» — только фильтр отбора: трейдер держит дольше (и
         из-за этого выпал из отбора) — сидим с ним до упора, выходим только с ним."""
