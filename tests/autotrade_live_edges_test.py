@@ -1915,6 +1915,11 @@ class PerpHistoryTest(base.Base):
         tr2.snap, tr2.hl, tr2.leaders = True, hl, {"0xs": [1.0]}
         tr2.history_step()
         self.assertEqual(len(asked), 4, "в те же сутки после перезапуска — не снова")
+        tr2.leaders = {}   # владелец удалил, история уже свежая — из файла сразу, без новой страницы
+        tr2.history_step()
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["traders"], {}, "удалённого — вон сразу (проверка на сервере 13.12.2026)")
+        self.assertEqual(len(asked), 4)
 
     def test_failure_retried_then_given_up_for_the_day(self) -> None:
         tr = self.go()

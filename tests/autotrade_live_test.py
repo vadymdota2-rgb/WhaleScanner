@@ -3213,6 +3213,19 @@ class KeptCardTest(Base):
         tr2.cards_step()
         self.assertEqual(set(self.cards()), {"0xv"})
 
+    def test_cards_queue_candidates_then_saved_then_near(self) -> None:
+        """Очередь сверки (проверка на сервере 13.12.2026: после смены вида
+        карточки сохранённые ждали за 20 пограничными): кандидаты, затем
+        сохранённые (по их карточкам — порядок входов), затем пограничные."""
+        def first(leaders: dict, near: dict) -> str:   # кандидаты первыми — test_near_miss_found_…
+            tr = self.trader()
+            tr._pick, tr.leaders, tr.near = (self.day, {}, {}, 0), leaders, near
+            tr.hl = mock.Mock(return_value=[])
+            tr.cards_step()
+            return str(tr.hl.call_args[0][0]["user"])
+        saved, near = {"0xs": [1.0]}, {"0xa": "правило"}
+        self.assertEqual([first(saved, near), first({}, near)], ["0xs", "0xa"])
+
     def test_near_miss_found_by_full_trades_and_candidates_by_card_numbers(self) -> None:
         """«Доведи до идеала» (12.12.2026): база — сито, Hyperliquid — правда.
         Пограничный по базе (20 позиций — «от 25» не прошёл) по полным сделкам

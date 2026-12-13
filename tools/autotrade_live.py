@@ -2307,6 +2307,9 @@ class Trader:
             raw = got.get("traders") if isinstance(got, dict) else None
             self._hist = {w: h for w, h in raw.items() if isinstance(w, str) and isinstance(h, dict)} if isinstance(raw, dict) else {}
         hist = {w: h for w, h in self._hist.items() if w in self.leaders}
+        if len(hist) != len(self._hist):   # удалённых и забаненных — вон из файла сразу, не со следующей страницей
+            with contextlib.suppress(OSError):   # (проверка на сервере 13.12.2026: «лишние в истории — 2»)
+                write_private(path, json.dumps({"at": now, "traders": hist}, ensure_ascii=False).encode())
         day = now // core.DAY_MS * core.DAY_MS
         todo = [w for w in sorted(self.leaders)
                 if (hist.get(w, {}).get("done") is not True or num(hist.get(w, {}).get("at")) < day)
@@ -2365,8 +2368,10 @@ class Trader:
         if len(cards) != len(self._cards):   # не сохранённые, не кандидаты и не пограничные — вон
             self._cards = cards
             self._write_cards(path)
-        # Кандидаты — первыми (их перепроверка решает, показывать ли их), затем пограничные
-        # (вдруг по полным сделкам проходят), затем сохранённые; только когда у него есть
+        # Кандидаты — первыми (их перепроверка решает, показывать ли их), затем сохранённые
+        # (по их карточкам — порядок входов, skill_of; проверка на сервере 13.12.2026: после
+        # смены вида карточки сохранённые ждали за 20 пограничными), затем пограничные
+        # (вдруг по полным сделкам проходят); только когда у него есть
         # свежий профиль (капитал на начало окна) или профиль не дался. Кандидаты и
         # пограничные — каждые сутки; сохранённый (не кандидат) — раз в KEPT_CHECK_DAYS
         # (правило владельца 13.12.2026: «после одной сверки следующая для сохранённых —
@@ -2378,8 +2383,8 @@ class Trader:
             if w in self.near or w in self.picked:   # кандидаты и пограничные — каждые сутки
                 return bool(c.get("day") != start)
             return num(c.get("day")) <= start - KEPT_CHECK_DAYS * core.DAY_MS
-        todo = [w for w in [*sorted(set(self.picked) - set(self.leaders)), *[w for w in self.near if w not in self.leaders],
-                            *sorted(self.leaders)]
+        todo = [w for w in [*sorted(set(self.picked) - set(self.leaders)), *sorted(self.leaders),
+                            *[w for w in self.near if w not in self.leaders]]
                 if due(w) and self._card_fail.get((w, start), 0) < PROFILE_TRIES and self._prof_ready(w, start)]
         now = self.clock()
         if not todo or now - self._card_at < PROFILE_GAP_SEC * 1000:

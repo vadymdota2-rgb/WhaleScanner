@@ -39,7 +39,7 @@ export PYTHONDONTWRITEBYTECODE=1        # никакого __pycache__ в кат
 ## 1. Версии — дошёл ли автодеплой
 
 ```bash
-git -C ~/WhaleScanner log --oneline -1     # ожидается «Автоторговля: очистка от мёртвого кода — лишняя проверка в пополнениях» или новее
+git -C ~/WhaleScanner log --oneline -1     # ожидается «Автоторговля: история удалённых — из файла сразу, сверка сохранённых раньше пограничных» или новее
 git -C ~/WalletTracker log --oneline -1    # ожидается «Автоторговля: у сохранённых, прошедших сверку с Hyperliquid, — галочка и дата следующей» или новее
 systemctl show whale-autotrade -p ActiveEnterTimestamp   # служба перезапускается сама, когда меняется её код
 git -C ~/WhaleScanner log -1 --format=%ci -- tools/autotrade_live.py tools/autotrade_core.py
@@ -392,10 +392,11 @@ PY
 устройства), — один трейдер в минуту, и при «Стопе» (кандидатов смотрят до «Старта»).
 
 ```bash
-python3 - <<'PY'
-import json, os, time
+python3 -B - <<'PY'
+import json, os, re, time
 d = os.environ.get("WT_AUTOTRADE_DIR") or os.path.expanduser("~/WalletTracker/autotrade_data")
 p = os.path.join(d, "profiles.json")
+V = int(re.search(r"^PROFILE_V = (\d+)", open(os.path.expanduser("~/WhaleScanner/tools/autotrade_live.py"), encoding="utf-8").read(), re.M).group(1))
 try:
     got = json.load(open(p, encoding="utf-8")).get("traders", {})
 except (OSError, ValueError) as e:
@@ -408,12 +409,12 @@ for w, x in sorted(got.items(), key=lambda kv: -kv[1].get("at", 0))[:5]:
     print(w[:10] + "…", time.strftime("%H:%M", time.gmtime(x.get("at", 0) / 1000)),
           "вид", x.get("v"), "первая фьючерсная", time.strftime("%Y-%m-%d", time.gmtime(x.get("first", 0) / 1000)) if x.get("first") else "—",
           "фьючерсных сделок", f.get("n"), "винрейт", f.get("win_pct"), "капитал", (x.get("perp", {}).get("main") or {}).get("acct"))
-print("прежнего вида (не 3):", sum(1 for x in got.values() if x.get("v") != 3))
+print(f"нынешний вид (PROFILE_V в коде службы): {V}; прежнего вида:", sum(1 for x in got.values() if x.get("v") != V))
 PY
 ```
 
 Ожидается: права 600; сегодняшние профили у сохранённых и кандидатов
-(новые сутки — за ~минуту на трейдера); у всех — вид 3 и первая фьючерсная
+(новые сутки — за ~минуту на трейдера); у всех — нынешний вид (из кода) и первая фьючерсная
 сделка (прежнего вида — 0 через час после обновления: служба переснимает
 их сразу, сохранённых первыми); профилей — только у сохранённых и
 кандидатов (забаненных и выбывших служба стирает из файла). Кошельки —
@@ -470,7 +471,7 @@ PY
 
 ```bash
 cd "$T" && PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=~/WalletTracker python3 - <<'PY'
-import json, os, time
+import json, os, re, time
 import wt_autotrade as at   # из временного каталога и без __pycache__: в каталоге API ничего не пишется
 d = at.DATA_DIR
 p = os.path.join(d, "kept_cards.json")
@@ -488,6 +489,9 @@ print("сохранённых:", len(kept), "без карточки:", len(kept
       "| прочих (пограничные, не больше", ld.get("near_total"), "):", len(rest))
 now_day = int(time.time() * 1000) // 86_400_000 * 86_400_000
 ok = [w for w in kept if cards.get(w, {}).get("day") and cards[w].get("fails") == [] and not cards[w].get("unsure")]
+V = int(re.search(r"^CARD_V = (\d+)", open(os.path.expanduser("~/WhaleScanner/tools/autotrade_live.py"), encoding="utf-8").read(), re.M).group(1))
+print("нынешний вид карточки (CARD_V в коде службы):", V, "| прежнего вида:", sum(1 for c in cards.values() if c.get("v") != V),
+      "(после смены вида служба пересчитывает: кандидаты, сохранённые, затем пограничные — до 10 минут на трейдера)")
 old = [w[:10] + "…" for w in kept if cards.get(w, {}).get("day") is not None and now_day - cards[w]["day"] >= 8 * 86_400_000]
 print("сохранённых со сверкой ✓ (раздел 166):", len(ok), "| карточек сохранённых старше 7 суток (ожидается 0):", len(old), old)
 for w, c in sorted(cards.items(), key=lambda kv: (kv[0] not in kept, kv[0] not in cand)):
@@ -540,7 +544,7 @@ PY
 перепроверки).
 
 Карточки теперь и у кандидатов, и у пограничных (разделы 159–160): «прочих» —
-не больше числа пограничных. Ожидается: права 600; карточка у каждого сохранённого, вид 5 (разделы 158, 162–164:
+не больше числа пограничных. Ожидается: права 600; карточка у каждого сохранённого, нынешнего вида — из кода (разделы 158, 162–164, 167:
 после обновления служба пересчитывает прежние в те же сутки — до 10 минут
 на трейдера, страница в минуту), сутки — у кандидатов и пограничных сегодняшние,
 у остальных сохранённых — не старше 7 дней (раздел 166: их сверка раз в неделю;
