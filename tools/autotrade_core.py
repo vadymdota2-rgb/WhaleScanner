@@ -185,8 +185,12 @@ def trader_results(rows: Iterable[Any], until: int, since: int | None = None,
     13 последняя сделка мс, 14 позиций короче TRADER_SHORT_MS, 15 сумма хода
     цены в его пользу за позицию (доля), 16 позиций с известным ходом, 17
     наибольший убыток позиции (доля его капитала при открытии), 18 позиций с
-    доливом в убыток, 19 оборот $, 20 коэффициент Шарпа, 21 дефлированный
-    Шарп (20–21 — score; до него 0 и −1)]}.
+    доливом в убыток, 19 оборот в его капиталах (каждая сделка — от его
+    капитала на неё), 20 коэффициент Шарпа, 21 дефлированный Шарп (20–21 —
+    score; до него 0 и −1), 22 итог в его капиталах (доля: каждая сделка — от
+    его капитала на неё; столько заработала бы копия — пополнения ROI не
+    раздувают, проверка на сервере 13.12.2026)]}. Капитал на сделку
+    неизвестен — её оборот и итог — от капитала на самой ранней сделке окна.
 
     Полное закрытие — сделка, после которой позиция 0 или развёрнута: один
     заход, сколькими бы частями он ни закрывался. Ход позиции — от его
@@ -222,6 +226,7 @@ def trader_results(rows: Iterable[Any], until: int, since: int | None = None,
     dep = False   # пополнял ли в этой позиции
     down = False  # доливал ли в убыток в этой позиции
     pos_pnl = exit_q = exit_v = 0.0   # итог позиции $, закрыто (нано) и на сколько $·нано
+    unknown: dict[str, list[float]] = {}   # кошелёк → [оборот $, итог $] сделок без капитала
 
     def hold(r: list[float], till: int) -> None:
         if opened is not None and pos:
@@ -229,7 +234,7 @@ def trader_results(rows: Iterable[Any], until: int, since: int | None = None,
 
     for wallet, coin, ts, code, flat, nanos, start, sz, side, *more in rows:
         r = out.setdefault(str(wallet), [0, 0, 0.0, 0, int(ts), 0, 0, 0.0, 0.0, 0, 0.0, 0, 0,
-                                         0, 0, 0.0, 0, 0.0, 0, 0.0, 0.0, -1.0])
+                                         0, 0, 0.0, 0, 0.0, 0, 0.0, 0.0, -1.0, 0.0])
         r[4] = min(r[4], int(ts))
         r[13] = max(r[13], int(ts))
         px, acct = (_num(more[0]), _num(more[1]) / NANOS) if len(more) >= 2 else (0.0, 0.0)
@@ -254,7 +259,12 @@ def trader_results(rows: Iterable[Any], until: int, since: int | None = None,
         if btc is not None and coin == "BTC" and px > 0 and int(ts) >= btc.get(int(ts) // DAY_MS, (-1, 0.0))[0]:
             btc[int(ts) // DAY_MS] = (int(ts), px)
         n = size_nanos(sz)
-        r[19] += (n or 0) / NANOS * px
+        if acct > 0:   # оборот и итог — в его капиталах на сделку
+            r[19] += (n or 0) / NANOS * px / acct
+            r[22] += pnl / NANOS / acct
+        else:          # капитал неизвестен — от капитала на самой ранней сделке окна (в конце)
+            u = unknown.setdefault(str(wallet), [0.0, 0.0])
+            u[0], u[1] = u[0] + (n or 0) / NANOS * px, u[1] + pnl / NANOS
         was = int(start) if start is not None else pos if pos is not None else 0 if code in (OPEN_LONG, OPEN_SHORT) else None
         after = position_after(was, sz, side)
         if was is None or after is None:
@@ -305,6 +315,10 @@ def trader_results(rows: Iterable[Any], until: int, since: int | None = None,
         hold(out[key[0]], until)
     for w, d in days.items():
         out[w][5] = len(d)
+    for w, (val, got) in unknown.items():
+        if out[w][10] > 0:
+            out[w][19] += val / out[w][10]
+            out[w][22] += got / out[w][10]
     return out
 
 
@@ -355,7 +369,7 @@ def trader_rules(start: int, sieve: bool = False) -> list[tuple[str, bool, Calla
              lambda r: part * r[18] < r[12]),
             (f"пополнял счёт в убытке не больше {deps:g} раз", True, lambda r: r[9] <= deps),
             (f"оборот не больше {turn:g} капиталов в сутки", False,
-             lambda r: r[10] > 0 and r[19] <= turn * r[10] * LEADER_DAYS),
+             lambda r: r[10] > 0 and r[19] <= turn * LEADER_DAYS),
             (f"профит-фактор от {pf:g}", True, lambda r: r[7] > 0 and r[7] >= pf * r[8]),
             (f"умение доказано: дефлированный Шарп от {dsr:g} %", False, lambda r: 100 * r[21] >= dsr)]
 

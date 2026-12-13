@@ -16,6 +16,7 @@ PEPE × 1000; испорченные файлы; автоочистка; без 
 понятная ошибка; секреты не попадают в файлы.
 """
 import base64
+import contextlib
 import hashlib
 import hmac
 import json
@@ -1570,7 +1571,7 @@ class CopyTest(Base):
                          "в 25 ч — двое суток")
         self.assertEqual(got["0xh"][4:13], [h, 1, 1, 0.0, 9.0, 0, 0.0, 0, 1], "ликвидация — сделка, минус и ликвидация; первая — по всем бумагам")
         self.assertEqual(got["0xc"][4:13], [0, 0, 0, 0.0, 0.0, 0, 0.0, 0, 0])
-        self.assertEqual(got["0xa"][20:], [0.0, -1.0], "умения до score нет")
+        self.assertEqual(got["0xa"][20:22], [0.0, -1.0], "умения до score нет")
         self.assertEqual({w: [r[5], r[12]] for w, r in got.items()},
                          {"0xa": [2, 2], "0xb": [0, 0], "0xc": [0, 0], "0xd": [0, 0], "0xe": [0, 0], "0xf": [1, 1],
                           "0xg": [1, 1], "0xh": [1, 1], "0xi": [1, 1], "0xj": [0, 0], "0xk": [0, 0]},
@@ -1583,14 +1584,14 @@ class CopyTest(Base):
 
         def t(pos: int = 30, hold: int = day, first: int = -100 * day, last: int = -day, liq: int = 0, plus: float = 10.0,
               minus: float = 1.0, dep: int = 0, acct: float = 50.0, short: int = 0, edge: float = 0.01, edge_n: int = 30,
-              worst: float = 0.05, down: int = 0, turn: float = 1000.0, dsr: float = 0.9) -> list[float]:
+              worst: float = 0.05, down: int = 0, turn: float = 20.0, dsr: float = 0.9) -> list[float]:
             return [pos, pos, plus - minus, hold, first, 10, liq, plus, minus, dep, acct, 0, pos, last, short,
-                    edge * edge_n, edge_n, worst, down, turn, 1.0, dsr]
+                    edge * edge_n, edge_n, worst, down, turn, 1.0, dsr, 0.18]
         cases = {"ok": t(), "pos24": t(pos=24), "pos25": t(pos=25), "young": t(first=-59 * day), "age60": t(first=-60 * day),
                  "idle": t(last=-14 * day - 1), "last14": t(last=-14 * day), "scalp": t(short=15), "short14": t(short=14),
                  "thin": t(edge=0.0029), "edge": t(edge=0.0031), "noedge": t(edge_n=0), "long": t(hold=14 * day + 1),
                  "liq": t(liq=1), "bomb": t(worst=0.2501), "worst25": t(worst=0.25), "avgdown": t(down=10), "down9": t(down=9),
-                 "dep3": t(dep=3), "dep2": t(dep=2), "robot": t(turn=450_001.0), "turn": t(turn=450_000.0),
+                 "dep3": t(dep=3), "dep2": t(dep=2), "robot": t(turn=9_000.5), "turn": t(turn=9_000.0),
                  "noacct": t(acct=0.0), "pf": t(plus=1.4, minus=1.0), "pf15": t(plus=1.5, minus=1.0),
                  "noplus": t(plus=0.0, minus=0.0), "dsr49": t(dsr=0.49), "dsr50": t(dsr=0.5),
                  "opens": t(pos=0, plus=0.0, minus=0.0)}   # одни открытия — не «с закрытиями»
@@ -2636,11 +2637,30 @@ class GeniusTest(Base):
         self.assertAlmostEqual(got[15], -0.1 + (115 - 95) / 95 - 0.1, places=9)
         self.assertAlmostEqual(got[17], 0.01, msg="наибольший убыток — 10 $ при капитале 1000 $")
         self.assertEqual(got[18], 1, "доливал в минус — в одной позиции")
-        self.assertAlmostEqual(got[19], 50 + 45 + 100 + 90 + 110 + 120 + 100 + 110 + 1)
+        self.assertAlmostEqual(got[19], (50 + 45 + 100 + 90 + 110 + 120 + 100 + 110 + 1) / 1000,
+                               msg="оборот — в его капиталах на сделку; без капитала (BTC) — от капитала на самой ранней")
+        self.assertAlmostEqual(got[22], (15 + 25 - 10 + 2 - 5) / 1000, msg="итог — в его капиталах на сделку (ROI копии)")
         self.assertEqual(daily["0xa"], {t0 // day: (15 + 25 + 2) / 1000, t1 // day: -10 / 1000}, "закрытия / капитал по суткам")
         self.assertEqual(btc, {t1 // day: (t1 + 9 * m, 31000.0)}, "цена BTC — последней сделки суток")
         r = core.trader_results(rows[:2], 20 * day, 0)["0xa"]
         self.assertEqual(r[17], 0.0, "капитала при открытии нет — доля убытка неизвестна")
+
+    def test_roi_and_turnover_per_trade_capital(self) -> None:
+        """ROI и оборот — каждая сделка от его капитала на неё (проверка на
+        сервере 13.12.2026: пополнил с 12 тыс. до 116 тыс. $ — ROI от капитала
+        на первой сделке 1128 % вместо 172 %): +10 $ при 100 $ и +100 $ при
+        10 000 $ — копия заработала бы 11 %, а не 110 %."""
+        core, n, day = lv.core, 10**9, lv.core.DAY_MS
+
+        def row(ts: int, code: int, pnl: float, start: float, side: str, acct: float) -> tuple:
+            return ("0xd", "ETH", ts, code, 0, int(pnl * n), int(start * n), "1", side, "100", int(acct * n))
+        rows = [row(day, 1, 0, 0, "B", 100), row(day + 1, 3, 10, 1, "A", 100),
+                row(2 * day, 1, 0, 0, "B", 10_000), row(2 * day + 1, 3, 100, 1, "A", 10_000)]
+        r = core.trader_results(rows, 3 * day, 0)["0xd"]
+        self.assertAlmostEqual(r[22], 0.1 + 0.01)
+        self.assertAlmostEqual(r[19], 2 * 100 / 100 + 2 * 100 / 10_000, msg="оборот — тоже в его капиталах на сделку")
+        card = lv.trader_card(r)
+        self.assertEqual((card["roi"], card["acct"]), (11.0, 100.0), "ROI — копии; капитал — на первой сделке, как был")
 
     def test_score_skill_beyond_btc_twins_and_bar(self) -> None:
         core = lv.core
@@ -2651,8 +2671,8 @@ class GeniusTest(Base):
         ret = {d: btc[d][1] / btc[d - 1][1] - 1 for d in span}
 
         def vec(**kw: float) -> list[float]:
-            r = [30, 30, 9.0, day, -100 * day + start, 10, 0, 10.0, 1.0, 0, 50.0, 0, 30, start - day, 0, 0.3, 30, 0.05, 0, 1000.0,
-                 0.0, -1.0]
+            r = [30, 30, 9.0, day, -100 * day + start, 10, 0, 10.0, 1.0, 0, 50.0, 0, 30, start - day, 0, 0.3, 30, 0.05, 0, 20.0,
+                 0.0, -1.0, 0.18]
             for k, v in kw.items():
                 r[int(k[1:])] = v
             return r
@@ -2666,7 +2686,7 @@ class GeniusTest(Base):
         self.assertLess(abs(res["c"][20]), 1e-6)
         self.assertGreaterEqual(res["a"][21], 0.5)
         self.assertGreaterEqual(res["d"][21], 0.5)
-        self.assertEqual(res["e"][20:], [0.0, -1.0], "не прошёл обычное правило — умение не считаем")
+        self.assertEqual(res["e"][20:22], [0.0, -1.0], "не прошёл обычное правило — умение не считаем")
         self.assertGreater(res["f"][21], 0.0, "не прошёл правило «залётных» — умение есть (для «сколько было бы без него»)")
         self.assertEqual(sorted(core.pick_traders(res, start)), ["a", "b", "d"])
         solo = {"a": vec()}
@@ -2804,7 +2824,7 @@ class GeniusTest(Base):
         day = lv.core.DAY_MS
 
         def vec(dsr: float, sr: float) -> list[float]:
-            return [30, 30, 9.0, day, 0, 10, 0, 10.0, 1.0, 0, 50.0, 0, 30, 0, 0, 0.3, 30, 0.05, 0, 1000.0, sr, dsr]
+            return [30, 30, 9.0, day, 0, 10, 0, 10.0, 1.0, 0, 50.0, 0, 30, 0, 0, 0.3, 30, 0.05, 0, 20.0, sr, dsr, 0.18]
         picked = {"0xu": vec(0.7, 0.2), "0xv": vec(0.9, 0.1), "0xw": vec(0.9, 0.3)}
         with mock.patch.object(tr.sig, "leaders", return_value=(picked, {"steps": [], "without": []}, 3)), \
                 mock.patch.object(tr.sig, "twins", return_value={"0xv": "0xw"}):
@@ -2932,7 +2952,7 @@ class KeptCardTest(Base):
         def hl(q: dict) -> object:
             src = (ledger or {}) if q["type"] == "userNonFundingLedgerUpdates" else fills
             (asked if src is fills else KeptCardTest.asked_led).append(q)
-            got = sorted((f for f in src.get(q["user"], []) if q["startTime"] <= f["time"] <= q["endTime"]), key=lambda f: f["time"])
+            got = sorted((f for f in src.get(q["user"], []) if q["startTime"] <= f["time"] <= q.get("endTime", 1 << 62)), key=lambda f: f["time"])
             return got[:lv.HIST_PAGE]
         return hl
 
@@ -3055,9 +3075,10 @@ class KeptCardTest(Base):
         self.assertTrue(any("сделки трейдера 0xm… для карточки не получены — сеть" in x for x in self.logs))
         tr.cards_step()
         self.assertEqual(asked, [], "не ответил — повтор не раньше чем через минуту")
-        self.steps(tr, 4)
-        self.assertEqual([(q["startTime"], q["endTime"]) for q in asked],
-                         [(start - day, start - 1), (start - 180 * day, start - day - 1), (fills[lv.HIST_PAGE - 1]["time"], start - day - 1)])
+        self.steps(tr, 5)   # три страницы, сегодняшние сделки и пополнения
+        self.assertEqual([(q["startTime"], q.get("endTime")) for q in asked],
+                         [(start - day, start - 1), (start - 180 * day, start - day - 1), (fills[lv.HIST_PAGE - 1]["time"], start - day - 1),
+                          (start, None)], "в начале окна сделок нет, а их больше страницы — сколько сегодняшних (card_tail)")
         c = self.cards()["0xm"]
         self.assertEqual((c["entries"], c["acct"], c["edge"], c["from"], c["first"]),
                          (1000, 200.0, 1.0, start - 180 * day, start - 170 * day),
@@ -3213,6 +3234,52 @@ class KeptCardTest(Base):
         tr2.cards_step()
         self.assertEqual(set(self.cards()), {"0xv"})
 
+    def test_frequent_trader_window_cut_by_todays_fills(self) -> None:
+        """Hyperliquid хранит последние CARD_KEEP сделок вместе с сегодняшними
+        (проверка на сервере 13.12.2026: у частого к вечеру окно «полное», а в нём
+        две позиции): в начале окна пусто, а сделок больше страницы — считаем
+        сегодняшние; вместе набралось CARD_KEEP (или не досчитали) — окно сплошь
+        только с его самой ранней сделки, правила по данным — «не проверить»."""
+        start, day = self.day, lv.core.DAY_MS
+        since = start - lv.core.LEADER_DAYS * day
+        before = self.positions([start - 2 * day + i * 150_000 for i in range(lv.HIST_PAGE // 2)], hold=60_000)
+        old = min(f["time"] for f in before)
+
+        make_db(self.db, [])
+
+        def card(keep: int, today: int, pages: int = lv.CARD_PAGES) -> tuple[dict, list[dict]]:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(os.path.join(self.dir, lv.CARDS_FILE))   # карточка — заново
+            tr = self.trader()
+            tr._pick, tr.leaders = (start, {}, {}, 0), {"0xf": [1.0]}
+            tr._profiles = {"0xf": {"perp": {"main": {"acct": 1000.0}}}}
+            asked: list[dict] = []
+            tr.hl = self.fake_hl({"0xf": [*before, *self.positions([start + i * 1000 for i in range(today // 2)], hold=500)]}, asked)
+            with mock.patch.object(lv, "CARD_KEEP", keep), mock.patch.object(lv, "CARD_PAGES", pages):
+                self.steps(tr, 14)
+            return self.cards()["0xf"], [q for q in asked if "endTime" not in q]
+        c, tail = card(2600, 600)
+        self.assertEqual((c["from"], c.get("capped"), [q["startTime"] for q in tail]), (old, True, [start]),
+                         "2000 в окне + 600 сегодня = ровно CARD_KEEP: старее его самой ранней — не видно")
+        self.assertIn("торгует от 60 дней", c["unsure"], "по неполному окну — «не проверить», не «не прошёл бы»")
+        self.assertNotIn("торгует от 60 дней", c["fails"])
+        self.assertTrue(any(u.startswith("сделки Hyperliquid не за все 180 дней") for u in c["unsure"]))
+        c, tail = card(2700, 600)
+        self.assertEqual((c["from"], c.get("capped"), len(tail)), (since, None, 1), "до CARD_KEEP не дотянули — окно и правда всё")
+        c, tail = card(5000, 2500)
+        self.assertEqual((c["from"], c.get("capped"), len(tail)), (since, None, 2), "сегодняшние — страницами, пока не кончатся")
+        c, tail = card(4000, 2500)
+        self.assertEqual((c["from"], len(tail)), (old, 1), "набралось на первой же странице — дальше не листаем")
+        c, tail = card(100_000, 12_000, pages=5)   # окно — 4 страницы, сегодняшние — 5 полных и ещё есть
+        self.assertEqual((c["from"], len(tail)), (old, 5), "не досчитали (страницы кончились) — строго: не всё окно")
+        before.append({**before[0], "time": since + 1000, "tid": "early"})   # окно — с самого начала: сегодняшние не нужны
+        c, tail = card(2600, 600)
+        self.assertEqual((c["from"], tail), (since, []))
+        few = self.positions([start - 2 * day + i * 150_000 for i in range(lv.HIST_PAGE // 2 - 1)], hold=60_000)
+        before[:] = few
+        c, tail = card(2500, 600)
+        self.assertEqual((c["from"], tail), (since, []), "в окне меньше страницы — сегодняшние не считаем")
+
     def test_cards_queue_candidates_then_saved_then_near(self) -> None:
         """Очередь сверки (проверка на сервере 13.12.2026: после смены вида
         карточки сохранённые ждали за 20 пограничными): кандидаты, затем
@@ -3305,7 +3372,7 @@ class KeptCardTest(Base):
         self.assertEqual(kept.skills(), {})
         tr = self.trader()
         tr.kept = mock.Mock(skills=lambda: {"0xa": 80.0, "0xz": 0.0})
-        db = [0.0] * 22
+        db = [0.0] * 23
         tr.picked = {"0xb": [*db[:21], 0.6], "0xa": [*db[:21], 0.99], "0xc": [*db[:21], -1.0]}
         self.assertEqual([tr.skill_of(w) for w in ("0xa", "0xb", "0xc", "0xd", "0xz")], [80.0, 60.0, -1.0, -1.0, 0.0],
                          "карточка Hyperliquid — первой; нет — отбор по базе; нет умения нигде — последним")

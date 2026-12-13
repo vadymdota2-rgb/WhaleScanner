@@ -2394,11 +2394,12 @@ class Trader:
         since = start - core.LEADER_DAYS * core.DAY_MS
         page = self._card_hl.get(w)
         if page is None or page.get("day") != start:   # недолистанное прошлых суток — заново (ревизия 13.12.2026)
-            page = card_window({"hi": start, "fills": [], "pages": 0, "n": 0, "day": start}, since, core.DAY_MS)
+            page = card_window({"hi": start, "fills": [], "pages": 0, "n": 0, "day": start, "old": start}, since, core.DAY_MS)
         led = page.get("led")   # сделки собраны — пополнения счёта (ledger), страницами
         try:
             got = self.hl({"type": "userNonFundingLedgerUpdates", "user": w, "startTime": int(page["led_next"]), "endTime": start - 1}
                           if isinstance(led, list) else
+                          {"type": "userFillsByTime", "user": w, "startTime": int(page["tail_next"])} if "tail" in page else
                           {"type": "userFillsByTime", "user": w, "startTime": int(page["next"]), "endTime": int(page["hi"]) - 1})
         except (OkxError, OSError, ValueError) as e:
             self._card_fail = {k: v for k, v in self._card_fail.items() if k[1] == start}
@@ -2406,7 +2407,17 @@ class Trader:
             self._log_once("cards", f"[AUTO-LIVE] сделки трейдера {w[:10]}… для карточки не получены — {e}; повтор позже")
             return
         if not isinstance(led, list):
-            page, done = card_page(page, _rows(got), since)
+            if "tail" in page:
+                page, done = card_tail(page, _rows(got))
+            else:
+                page, done = card_page(page, _rows(got), since)
+                if done and int(page["hi"]) <= since and int(page["old"]) > since + core.DAY_MS and int(page["n"]) >= HIST_PAGE:
+                    # Дошли до начала окна, а в его начале сделок нет: пусто на самом деле или
+                    # Hyperliquid больше не отдаёт (хранит последние CARD_KEEP, и сегодняшние
+                    # тоже)? Считаем сегодняшние (card_tail) — проверка на сервере 13.12.2026.
+                    # Сделок в окне меньше страницы — не нужно: иначе за одни сутки — больше
+                    # CARD_KEEP − HIST_PAGE сделок.
+                    page, done = {**page, "tail": 0, "tail_next": start, "tail_edge": [], "tail_pages": 0}, False
             # Сделки — все, что можно: дальше — его пополнения счёта с начала окна сделок.
             self._card_hl[w] = page if not done else {**page, "led": [], "led_next": int(page["hi"]), "led_pages": 0}
             return
@@ -2423,7 +2434,7 @@ class Trader:
         cover = int(page["hi"])   # сделки — сплошь с cover до начала суток отбора
         res = core.trader_results(core.hl_rows(w, page["fills"], card_capital((self._profiles or {}).get(w))), start, cover,
                                   ledger={w: page["led"]})
-        r = res.get(w) or [0, 0, 0.0, 0, 0, 0, 0, 0.0, 0.0, 0, 0.0, 0, 0, 0, 0, 0.0, 0, 0.0, 0, 0.0, 0.0, -1.0]
+        r = res.get(w) or [0, 0, 0.0, 0, 0, 0, 0, 0.0, 0.0, 0, 0.0, 0, 0, 0, 0, 0.0, 0, 0.0, 0, 0.0, 0.0, -1.0, 0.0]
         r[19] *= core.LEADER_DAYS * core.DAY_MS / max(1, start - cover)   # оборот — за сутки, что есть, а не за 180
         daily: dict[int, float] = {}
         for fl in page["fills"]:   # дневной доход — в $: капитала в сделках нет, а Шарп от масштаба не зависит
@@ -3666,7 +3677,7 @@ CARDS_FILE = "kept_cards.json"
 # 4 — см. ниже).
 # 4 — «Settlement» и прочее — не ликвидация, рынки событий «#…» — не фьючерсы;
 # 5 — пополнения — настоящие (ledger), сверка строгая: неполное — «не проверить» (13.12.2026).
-CARD_V = 5
+CARD_V = 6
 KEPT_CHECK_DAYS = 7   # сверка сохранённого (не кандидата) — раз в неделю (правило владельца 13.12.2026)
 LEDGER_PAGES = 5   # страниц пополнений счёта на карточку — не больше (больше — «не проверить»)
 CARD_MIN_ACCT = 10.0   # капитал меньше — «нет данных», а не делитель (0,01 $ давал ROI в миллиарды %)
@@ -3693,7 +3704,7 @@ def card_page(page: dict[str, Any], rows: list[dict[str, Any]], since: int) -> t
     сделки в fills всегда сплошь с hi до начала суток."""
     new, nxt, edge = page_walk(int(page["next"]), set(page["edge"]), rows)
     p = {**page, "next": nxt, "edge": sorted(edge), "win": [*page["win"], *new], "raw": int(page["raw"]) + len(new),
-         "pages": int(page["pages"]) + 1}
+         "pages": int(page["pages"]) + 1, "old": min([int(page["old"]), *(int(num(f.get("time"))) for f in new)])}
     if len(rows) >= HIST_PAGE:   # окно не кончилось
         return p, p["pages"] >= CARD_PAGES
     span = int(p["hi"]) - int(p["lo"])
@@ -3701,6 +3712,25 @@ def card_page(page: dict[str, Any], rows: list[dict[str, Any]], since: int) -> t
     if int(p["hi"]) <= since or p["pages"] >= CARD_PAGES or p["n"] >= CARD_KEEP:
         return p, True
     return card_window(p, since, span * HIST_PAGE * 0.8 / max(1, int(p["raw"]))), False
+
+
+def card_tail(page: dict[str, Any], rows: list[dict[str, Any]]) -> tuple[dict[str, Any], bool]:
+    """Сегодняшние сделки трейдера (с начала суток отбора до сейчас) —
+    страница userFillsByTime (page_walk): Hyperliquid хранит последние
+    CARD_KEEP сделок вместе с сегодняшними, и у частого к вечеру до начала
+    суток их уже меньше — старее его самой ранней (old) пусто не потому, что
+    не торговал (проверка на сервере 13.12.2026: окно «полное», а в нём две
+    позиции). Вместе с окном набралось CARD_KEEP или не досчитали — окно
+    сплошь только с old (hi = old: «не всё окно»). → (страница, всё ли)."""
+    new, nxt, edge = page_walk(int(page["tail_next"]), set(page["tail_edge"]), rows)
+    p = {**page, "tail": int(page["tail"]) + len(new), "tail_next": nxt, "tail_edge": sorted(edge),
+         "tail_pages": int(page["tail_pages"]) + 1}
+    full = len(rows) >= HIST_PAGE
+    if full and int(p["n"]) + p["tail"] < CARD_KEEP and p["tail_pages"] < CARD_PAGES:
+        return p, False
+    if full or int(p["n"]) + p["tail"] >= CARD_KEEP:
+        p["hi"] = int(p["old"])
+    return p, True
 
 
 def ledger_deposits(user: str, rows: list[dict[str, Any]]) -> list[tuple[int, float]]:
@@ -3909,16 +3939,16 @@ def trader_card(r: list[float]) -> dict[str, Any]:
     для разворота во вкладке: первая и последняя сделка окна, суток с
     полными закрытиями, полностью закрытых позиций, ликвидаций, сумма плюсов
     и минусов $, позиций с пополнением в убытке, капитал на первой сделке
-    окна $, ROI %, доля коротких позиций %, средний ход в его пользу %,
+    окна $, ROI % (каждая сделка — от его капитала на неё), доля коротких позиций %, средний ход в его пользу %,
     наибольший убыток позиции % капитала, позиций с доливом в убыток, оборот
     в капиталах за сутки, коэффициент Шарпа (дневной) и дефлированный %."""
     known = r[16] > 0
     return {"first": int(r[4]), "days": int(r[5]), "entries": int(r[12]), "liq": int(r[6]),
             "plus": round(r[7], 2), "minus": round(r[8], 2), "deps": int(r[9]), "acct": round(r[10], 2),
-            "roi": round(100 * r[2] / r[10], 1) if r[10] > 0 else 0.0,
+            "roi": round(100 * r[22], 1),
             "last": int(r[13]), "short": round(100 * r[14] / r[12], 1) if r[12] > 0 else 0.0,
             "edge": round(100 * r[15] / r[16], 2) if known else 0.0, "worst": round(100 * r[17], 1),
-            "down": int(r[18]), "turn": round(r[19] / r[10] / core.LEADER_DAYS, 1) if r[10] > 0 else 0.0,
+            "down": int(r[18]), "turn": round(r[19] / core.LEADER_DAYS, 1),
             "sr": round(r[20], 3), "dsr": round(100 * r[21], 1) if r[21] >= 0 else None}
 
 

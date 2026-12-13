@@ -281,7 +281,7 @@ class TraderEdgeTest(base.Base):
         self.assertIn(w, tr.leaders)
         self.assertNotIn("leaders", tr.st)
         self.assertTrue(any("сохранённые трейдеры" in e for e in tr.st["events"]))
-        row = [5.0, 5.0, 1.0, 0.0, 0.0, 2.0, 0.0, 1.0, 0.0, 0.0, 100.0, 0.0, 5.0, 0.0, 0.0, 0.05, 5.0, 0.0, 0.0, 10.0, 0.4, 0.9]
+        row = [5.0, 5.0, 1.0, 0.0, 0.0, 2.0, 0.0, 1.0, 0.0, 0.0, 100.0, 0.0, 5.0, 0.0, 0.0, 0.05, 5.0, 0.0, 0.0, 0.1, 0.4, 0.9, 0.01]
         tr._pick = (0, {"0xu": row, "0xv": row}, {"steps": [], "without": []}, 9)
         ban.add("0xu")
         with mock.patch.object(tr.sig, "leaders", side_effect=lv.sqlite3.OperationalError("занята")):
@@ -1417,7 +1417,7 @@ class TraderCardTest(base.Base):
                          "за 180 дней — 0,2 капитала в сутки")
         self.assertGreater(top["sr"], 0)
         self.assertGreaterEqual(top["dsr"], 50)
-        row = [1, 1, 5.0, 0, 0, 1, 0, 5.0, 0.0, 0, 0.0, 0, 0, 0, 0, 0.0, 0, 0.0, 0, 0.0, 0.0, -1.0]
+        row = [1, 1, 5.0, 0, 0, 1, 0, 5.0, 0.0, 0, 0.0, 0, 0, 0, 0, 0.0, 0, 0.0, 0, 0.0, 0.0, -1.0, 0.0]
         self.assertEqual({k: lv.trader_card(row)[k] for k in ("roi", "short", "edge", "turn", "dsr")},
                          {"roi": 0.0, "short": 0.0, "edge": 0.0, "turn": 0.0, "dsr": None},
                          "капитала, позиций и умения нет — нули, а умения — «нет»")
