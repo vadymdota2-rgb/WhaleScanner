@@ -2783,9 +2783,17 @@ class Trader:
                     "hold_h": round(r[3] / core.HOUR_MS, 1), **trader_card(r),
                     **({"twin": twins[w]} if w in twins else {}), "hl": "wait"}))
         near = 0
+        near_out: dict[str, tuple[str, list[str]]] = {}   # пограничные, не прошедшие сверку: {кошелёк: (правило базы, причины)}
         for w, rule in self.near.items():
             c = self._hl_card(w)
-            if c is not None and c.get("fails") == [] and c.get("unsure") == []:
+            if c is None:
+                continue
+            nf, nu = c.get("fails"), c.get("unsure")
+            bad = [*(nf if isinstance(nf, list) else ["карточка испорчена"]),
+                   *(f"не проверить: {u}" for u in (nu if isinstance(nu, list) else []))]
+            if bad:   # не прошёл сверку — во вкладку с причинами (ревизия 13.12.2026: видно было только «из 20 прошли N»)
+                near_out[w] = (rule, [str(x)[:120] for x in bad[:16]])
+            else:
                 rows.append(card_row(w, c, {"hl": "ok", "near": rule}))
                 near += 1
         order = [e for _, e in sorted(rows, key=lambda x: x[0])]
@@ -2796,6 +2804,7 @@ class Trader:
                               "hl_ok": len(self.picked) - len(out) - wait, "hl_wait": wait,
                               "hl_out": [{"wallet": w, "fails": f} for w, f in sorted(out.items())],
                               "hl_near": near, "near_total": len(self.near),
+                              "near_out": [{"wallet": w, "rule": r_, "fails": f} for w, (r_, f) in sorted(near_out.items())],
                               "near_wait": sum(1 for w in self.near if self._hl_card(w) is None), "top": top}
 
     def _skip(self, code: str, why: str) -> str:

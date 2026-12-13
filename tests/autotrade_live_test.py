@@ -3371,6 +3371,8 @@ class KeptCardTest(Base):
         self.assertEqual((top["0xu"]["entries"], top["0xu"]["hl"], top["0xu"]["dsr"]), (40, "ok", cards["0xu"]["dsr"]),
                          "проверенный кандидат — цифры с Hyperliquid (40 позиций), а не из базы (30)")
         self.assertEqual((ld["hl_near"], ld["near_wait"], ld["hl_ok"], ld["hl_wait"], ld["hl_out"]), (1, 0, 1, 0, []))
+        self.assertEqual(ld["near_out"], [{"wallet": "0xm", "rule": "от 25 закрытых позиций за 180 дней", "fails": ["без ликвидаций"]}],
+                         "пограничный, не прошедший сверку, — во вкладку с причинами")
         self.assertEqual(lv.card_row("0xz", {"dsr": None, "sr": 0.5, "entries": True, "trades": "x", "pnl": 2.0}, {"hl": "ok"}),
                          ((1.0, -0.5, "0xz"), {"wallet": "0xz", "pnl": 2.0, "sr": 0.5, "hl": "ok"}),
                          "умения нет — в конец; не числа — мимо")
@@ -3514,6 +3516,13 @@ class KeptCardTest(Base):
         tr._cards = {"0xu": {"day": start, "v": lv.CARD_V, "fails": "порча", "unsure": "порча"}}
         tr._leaders_view(tr._kept_keys)
         self.assertEqual(self.state_of(tr)["hl_out"], [{"wallet": "0xu", "fails": ["карточка испорчена"]}])
+        tr.near = {"0xn": "правило", "0xk": "правило"}   # пограничные: не проверить — тоже не прошёл; порча — причина
+        tr._cards = {"0xn": {"day": start, "v": lv.CARD_V, "fails": [], "unsure": ["торгует от 60 дней"]},
+                     "0xk": {"day": start, "v": lv.CARD_V, "fails": "порча", "unsure": "порча"}}
+        tr._leaders_view(tr._kept_keys)
+        self.assertEqual(self.state_of(tr)["near_out"],
+                         [{"wallet": "0xk", "rule": "правило", "fails": ["карточка испорчена"]},
+                          {"wallet": "0xn", "rule": "правило", "fails": ["не проверить: торгует от 60 дней"]}])
         tr2 = self.trader()
         tr2._pick, tr2.leaders = (start, {}, {}, 0), {"0xl": [1.0]}
         led = [{"time": start - 100 * day + i, "delta": {"type": "deposit", "usdc": "1"}} for i in range(lv.HIST_PAGE * 3)]
