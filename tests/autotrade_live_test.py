@@ -3234,6 +3234,49 @@ class KeptCardTest(Base):
         tr2.cards_step()
         self.assertEqual(set(self.cards()), {"0xv"})
 
+    def test_open_loss_and_skill_in_capital_shares(self) -> None:
+        """Ревизия 13.12.2026: открытая позиция в минусе — тоже убыток позиции
+        (сидящий в открытом −40 % проходил сверку); умение карточки — по
+        дневному доходу в долях капитала, как планка базы (было — в $:
+        пополнения раздували поздние сутки); капитала нет — умение «не проверить»."""
+        self.assertEqual(lv.open_loss(None), 0.0)
+        prof = {"perp": {"main": {"acct": 1000.0, "pos": [["ETH", 1, 2000, 2000, -500.0], ["BTC", 1, 1, 1, 300.0], "мусор", [1]]},
+                         "xyz": {"acct": 500.0, "pos": [["xyz:TSLA", 1, 1, 1, -100.0]]}, "bad": None}}
+        self.assertAlmostEqual(lv.open_loss(prof), 500 / 2000, msg="капитал всех площадок до этого убытка; плюс и мусор — мимо")
+        self.assertEqual(lv.open_loss({"perp": {"main": {"acct": 0.0, "pos": [["ETH", 1, 1, 1, -5.0]]}}}), 1.0)
+        self.assertEqual(lv.open_loss({"perp": {"main": {"acct": -5.0, "pos": [["ETH", 1, 1, 1, -5.0]]}}}), 0.0, "капитал — мусор")
+        make_db(self.db, [])
+        start, day = self.day, lv.core.DAY_MS
+        good = self.positions([start - (i + 1) * 4 * day for i in range(40)])
+        rich = [{"t": start - 200 * day, "v": 1000.0}, {"t": start - 2 * day, "v": 100_000.0}]   # пополнял: 1000 → 100 000 $
+
+        def card(prof: dict | None) -> dict:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(os.path.join(self.dir, lv.CARDS_FILE))
+            tr = self.trader()
+            tr._pick, tr.leaders = (start, {}, {}, 0), {"0xs": [1.0]}
+            tr._profiles = {"0xs": prof} if prof is not None else {}
+            tr.sig.btc = lambda: {d: (0, 100.0) for d in range(start // day - 181, start // day)}
+            tr.sig.bar = lambda _s: 0.0
+            tr.hl = self.fake_hl({"0xs": good}, [])
+            self.steps(tr, 6)
+            return self.cards()["0xs"]
+        c = card({"perp": {"main": {"acct": 1000.0, "pos": [["ETH", 1, 2000, 2000, -400.0]]}}})
+        self.assertEqual(c["worst"], round(100 * 400 / 1400, 1))
+        self.assertIn("убыток позиции не больше 25 % капитала", c["fails"], "сидит в открытом минусе −29 % — не прошёл бы")
+        c = card({"perp": {"main": {"acct": 1000.0}}, "portfolio": {"perpAllTime": {"hist": [[x["t"], x["v"]] for x in rich]}}})
+        rows = lv.core.hl_rows("0xs", good, lv.card_capital({"portfolio": {"perpAllTime": {"hist": [[x["t"], x["v"]] for x in rich]}}}))
+        daily: dict[str, dict[int, float]] = {}
+        lv.core.trader_results(rows, start, start - 180 * day, daily)
+        btc = {d: (0, 100.0) for d in range(start // day - 181, start // day)}
+        sr = lv.core.skill_one(daily["0xs"], lv.core._skill_base(btc, start))[0]
+        dollars = {f["time"] // day: float(f["closedPnl"]) for f in good if float(f["closedPnl"])}
+        self.assertNotEqual(round(sr, 3), round(lv.core.skill_one(dollars, lv.core._skill_base(btc, start))[0], 3))
+        self.assertEqual(c["sr"], round(sr, 3), "умение — по доле капитала на сделку, не по $")
+        c = card(None)
+        self.assertEqual((c["dsr"], c["acct"]), (None, 0.0))
+        self.assertIn("умение доказано: дефлированный Шарп от 50 %", c["unsure"], "капитала нет — умение не проверить")
+
     def test_frequent_trader_window_cut_by_todays_fills(self) -> None:
         """Hyperliquid хранит последние CARD_KEEP сделок вместе с сегодняшними
         (проверка на сервере 13.12.2026: у частого к вечеру окно «полное», а в нём
@@ -3437,8 +3480,10 @@ class KeptCardTest(Base):
                 {"time": 0, "delta": {"type": "deposit", "usdc": "1"}}, {"time": 10, "delta": "мусор"},
                 {"time": 11, "delta": {"type": "deposit", "usdc": "-5"}},
                 {"time": 12, "delta": {"type": "internalTransfer", "user": me, "destination": me, "usdc": "40"}},   # себе — не пополнение
-                {"time": 13, "delta": {"type": "send", "user": other, "destination": "0xthird", "usdcValue": "7"}}]   # не ему
-        self.assertEqual(lv.ledger_deposits(me, rows), [(1, 100.0), (2, 50.0), (4, 30.0), (6, 20.0), (7, 10.0), (8, 5.0)])
+                {"time": 13, "delta": {"type": "send", "user": other, "destination": "0xthird", "usdcValue": "7"}},   # не ему
+                {"time": 14, "delta": {"type": "vaultWithdraw", "user": "0xME", "netWithdrawnUsd": "60"}},   # из хранилища — себе
+                {"time": 15, "delta": {"type": "vaultWithdraw", "user": other, "netWithdrawnUsd": "80"}}]    # чужой вывод — нет
+        self.assertEqual(lv.ledger_deposits(me, rows), [(1, 100.0), (2, 50.0), (4, 30.0), (6, 20.0), (7, 10.0), (8, 5.0), (14, 60.0)])
         core = lv.core
         fills = [("0xa", "ETH", 100, 1, 0, 0, 0, "1", "B", "100", 1000 * core.NANOS),
                  ("0xa", "ETH", 300, 1, 0, 0, core.NANOS, "1", "B", "90", 1000 * core.NANOS),   # долил в убытке

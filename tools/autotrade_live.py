@@ -2432,19 +2432,19 @@ class Trader:
             return
         self._card_hl.pop(w, None)
         cover = int(page["hi"])   # сделки — сплошь с cover до начала суток отбора
-        res = core.trader_results(core.hl_rows(w, page["fills"], card_capital((self._profiles or {}).get(w))), start, cover,
+        prof = (self._profiles or {}).get(w)
+        daily: dict[str, dict[int, float]] = {}   # дневной доход — доля его капитала на сделку, как в базе (core.score)
+        res = core.trader_results(core.hl_rows(w, page["fills"], card_capital(prof)), start, cover, daily,
                                   ledger={w: page["led"]})
         r = res.get(w) or [0, 0, 0.0, 0, 0, 0, 0, 0.0, 0.0, 0, 0.0, 0, 0, 0, 0, 0.0, 0, 0.0, 0, 0.0, 0.0, -1.0, 0.0]
         r[19] *= core.LEADER_DAYS * core.DAY_MS / max(1, start - cover)   # оборот — за сутки, что есть, а не за 180
-        daily: dict[int, float] = {}
-        for fl in page["fills"]:   # дневной доход — в $: капитала в сделках нет, а Шарп от масштаба не зависит
-            c, day = num(fl.get("closedPnl")), int(num(fl.get("time"))) // core.DAY_MS
-            if c:
-                daily[day] = daily.get(day, 0.0) + c
+        r[17] = max(r[17], open_loss(prof))   # открытая в минусе — тоже убыток позиции (сидит в убытке — факт)
         r[20], r[21] = 0.0, -1.0
-        if start - cover >= CARD_MIN_DAYS * core.DAY_MS:   # умение — по суткам, за которые есть его сделки
+        # Умение — по суткам, за которые есть его сделки, и только с капиталом: доход — доля
+        # капитала, как у планки базы (было — в $: пополнения раздували поздние сутки).
+        if start - cover >= CARD_MIN_DAYS * core.DAY_MS and r[10] > 0:
             btc = {d: v for d, v in self.sig.btc().items() if d >= cover // core.DAY_MS}
-            sr, se, _e = core.skill_one(daily, core._skill_base(btc, start))
+            sr, se, _e = core.skill_one(daily.get(w, {}), core._skill_base(btc, start))
             r[20], r[21] = sr, core.dsr_of(sr, se, self.sig.bar(start))
         box = trader_box(r, start, cover > since, start - cover < core.TRADER_ACTIVE_DAYS * core.DAY_MS)
         # Сверка строгая (правило владельца 13.12.2026): что по Hyperliquid не проверено целиком —
@@ -3677,7 +3677,7 @@ CARDS_FILE = "kept_cards.json"
 # 4 — см. ниже).
 # 4 — «Settlement» и прочее — не ликвидация, рынки событий «#…» — не фьючерсы;
 # 5 — пополнения — настоящие (ledger), сверка строгая: неполное — «не проверить» (13.12.2026).
-CARD_V = 6
+CARD_V = 7
 KEPT_CHECK_DAYS = 7   # сверка сохранённого (не кандидата) — раз в неделю (правило владельца 13.12.2026)
 LEDGER_PAGES = 5   # страниц пополнений счёта на карточку — не больше (больше — «не проверить»)
 CARD_MIN_ACCT = 10.0   # капитал меньше — «нет данных», а не делитель (0,01 $ давал ROI в миллиарды %)
@@ -3739,7 +3739,8 @@ def ledger_deposits(user: str, rows: list[dict[str, Any]]) -> list[tuple[int, fl
     пополнениям): ввод (deposit), перевод со спота на фьючерсы
     (accountClassTransfer toPerp) и входящие переводы от других
     (internalTransfer, subAccountTransfer, send, spotTransfer — ему, не от
-    него); → [(время мс, $)]. Выводы, исходящие и мусор — мимо."""
+    него), вывод из хранилища на свой счёт (vaultWithdraw, ревизия
+    13.12.2026); → [(время мс, $)]. Выводы, исходящие и мусор — мимо."""
     me = user.lower()
     out: list[tuple[int, float]] = []
     for x in rows:
@@ -3751,6 +3752,8 @@ def ledger_deposits(user: str, rows: list[dict[str, Any]]) -> list[tuple[int, fl
             amt = num(d.get("usdc"))
         elif kind == "accountClassTransfer":
             amt = num(d.get("usdc")) if d.get("toPerp") is True else 0.0
+        elif kind == "vaultWithdraw" and str(d.get("user") or "").lower() == me:
+            amt = num(d.get("netWithdrawnUsd"))   # из хранилища (vault) — на свой счёт
         elif kind in ("internalTransfer", "subAccountTransfer", "send", "spotTransfer") \
                 and str(d.get("destination") or "").lower() == me and str(d.get("user") or "").lower() != me:
             amt = num(d.get("usdcValue") or d.get("usdc") or d.get("amount"))
@@ -3759,6 +3762,25 @@ def ledger_deposits(user: str, rows: list[dict[str, Any]]) -> list[tuple[int, fl
         if amt > 0:
             out.append((t, amt))
     return out
+
+
+def open_loss(prof: object) -> float:
+    """Наибольший нынешний убыток открытой позиции трейдера — доля его
+    капитала до этого убытка (капитал всех площадок фьючерсов минус её итог)
+    по профилю (clearinghouseState): правило «убыток позиции не больше 25 %
+    капитала» смотрело только на закрытые — сидящий в открытом минусе −40 %
+    проходил (ревизия 13.12.2026). Профиля нет — 0."""
+    perp = prof.get("perp") if isinstance(prof, dict) else None
+    books = [p for p in perp.values() if isinstance(p, dict)] if isinstance(perp, dict) else []
+    total = sum(num(p.get("acct")) for p in books)
+    worst = 0.0
+    for p in books:
+        rows = p.get("pos")
+        for row in rows if isinstance(rows, list) else ():
+            upl = num(row[4]) if isinstance(row, list) and len(row) > 4 else 0.0
+            if total - upl > 0:   # в плюсе — доля меньше нуля, мимо
+                worst = max(worst, -upl / (total - upl))
+    return worst
 
 
 def card_capital(prof: object) -> Callable[[int], float]:
