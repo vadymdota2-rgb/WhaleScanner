@@ -2995,13 +2995,27 @@ class KeptCardTest(Base):
         tr2._pick, tr2.leaders = (start, {}, {}, 0), {"0xs": [1.0]}
         tr2.hl = mock.Mock(side_effect=AssertionError("уже есть"))
         tr2.cards_step()
-        tr3 = self.trader()   # новые сутки — заново
-        tr3._pick, tr3.leaders = (start + day, {}, {}, 0), {"0xs": [1.0]}
+        tr4 = self.trader()   # сохранённый (не кандидат) — сверка раз в неделю (правило владельца 13.12.2026)
+        tr4._pick, tr4.leaders = (start + 6 * day, {}, {}, 0), {"0xs": [1.0]}
+        tr4.hl = mock.Mock(side_effect=AssertionError("неделя не прошла"))
+        tr4.cards_step()
+        tr4.hl.assert_not_called()
+        tr4.picked = {"0xs": [1.0]}   # но он сегодня в кандидатах — сверка на сутки
+        tr4.hl = mock.Mock(return_value=[])
+        self.steps(tr4, 1)
+        self.assertEqual(tr4.hl.call_count, 1, "кандидат — каждые сутки")
+        tr5 = self.trader()   # пограничный по базе — тоже каждые сутки
+        tr5._pick, tr5.leaders, tr5.near = (start + 6 * day, {}, {}, 0), {"0xs": [1.0]}, {"0xs": "правило"}
+        tr5.hl = mock.Mock(return_value=[])
+        tr5.cards_step()
+        self.assertEqual(tr5.hl.call_count, 1, "пограничный — каждые сутки")
+        tr3 = self.trader()   # неделя прошла — заново
+        tr3._pick, tr3.leaders = (start + 7 * day, {}, {}, 0), {"0xs": [1.0]}
         tr3.hl = mock.Mock(return_value=[])
         tr3.cards_step()
-        self.assertEqual(tr3._card_hl["0xs"]["hi"], start, "первое окно — пусто, дальше — следующее")
+        self.assertEqual(tr3._card_hl["0xs"]["hi"], start + 6 * day, "первое окно — пусто, дальше — следующее")
         self.steps(tr3, 2)   # второе окно и пополнения счёта
-        self.assertEqual(self.cards()["0xs"]["day"], start + day)
+        self.assertEqual(self.cards()["0xs"]["day"], start + 7 * day)
         self.trader().cards_step()   # отбора нет — ничего
 
     def test_old_card_recounted(self) -> None:

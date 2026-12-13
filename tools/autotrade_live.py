@@ -2367,11 +2367,20 @@ class Trader:
             self._write_cards(path)
         # Кандидаты — первыми (их перепроверка решает, показывать ли их), затем пограничные
         # (вдруг по полным сделкам проходят), затем сохранённые; только когда у него есть
-        # свежий профиль (капитал на начало окна) или профиль не дался.
+        # свежий профиль (капитал на начало окна) или профиль не дался. Кандидаты и
+        # пограничные — каждые сутки; сохранённый (не кандидат) — раз в KEPT_CHECK_DAYS
+        # (правило владельца 13.12.2026: «после одной сверки следующая для сохранённых —
+        # раз в неделю»); карточка прежнего вида — сразу.
+        def due(w: str) -> bool:
+            c = cards.get(w, {})
+            if c.get("v") != CARD_V:
+                return True
+            if w in self.near or w in self.picked:   # кандидаты и пограничные — каждые сутки
+                return bool(c.get("day") != start)
+            return num(c.get("day")) <= start - KEPT_CHECK_DAYS * core.DAY_MS
         todo = [w for w in [*sorted(set(self.picked) - set(self.leaders)), *[w for w in self.near if w not in self.leaders],
                             *sorted(self.leaders)]
-                if (cards.get(w, {}).get("day"), cards.get(w, {}).get("v")) != (start, CARD_V)
-                and self._card_fail.get((w, start), 0) < PROFILE_TRIES and self._prof_ready(w, start)]
+                if due(w) and self._card_fail.get((w, start), 0) < PROFILE_TRIES and self._prof_ready(w, start)]
         now = self.clock()
         if not todo or now - self._card_at < PROFILE_GAP_SEC * 1000:
             return
@@ -3653,6 +3662,7 @@ CARDS_FILE = "kept_cards.json"
 # 4 — «Settlement» и прочее — не ликвидация, рынки событий «#…» — не фьючерсы;
 # 5 — пополнения — настоящие (ledger), сверка строгая: неполное — «не проверить» (13.12.2026).
 CARD_V = 5
+KEPT_CHECK_DAYS = 7   # сверка сохранённого (не кандидата) — раз в неделю (правило владельца 13.12.2026)
 LEDGER_PAGES = 5   # страниц пополнений счёта на карточку — не больше (больше — «не проверить»)
 CARD_MIN_ACCT = 10.0   # капитал меньше — «нет данных», а не делитель (0,01 $ давал ROI в миллиарды %)
 CARD_PAGES = 10   # страниц по HIST_PAGE сделок на карточку — не больше (страница в минуту)
