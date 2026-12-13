@@ -49,8 +49,9 @@ def open_ro(path: str) -> sqlite3.Connection:
 
 def is_perp(coin: str) -> bool:
     """Фьючерс (бессрочный): основная площадка (BTC, ETH, …) и HIP-3
-    (xyz:TSLA, …). Спот у Hyperliquid — «@107» или «PURR/USDC» — не берём."""
-    return bool(coin) and not coin.startswith("@") and "/" not in coin
+    (xyz:TSLA, …). Спот у Hyperliquid — «@107» или «PURR/USDC» — и рынки
+    событий — «#1890» (13.12.2026) — не берём."""
+    return bool(coin) and not coin.startswith(("@", "#")) and "/" not in coin
 
 
 # Неликвидные монеты (правило владельца 04.12.2026: «запрет торговать
@@ -454,13 +455,16 @@ HL_DIRS = {"Open Long": OPEN_LONG, "Open Short": OPEN_SHORT, "Close Long": CLOSE
 
 
 def hl_dir(d: str) -> int:
-    """Код направления сделки Hyperliquid: открытие, закрытие, разворот,
-    ликвидация лонга (6) или шорта (7), иное (8)."""
+    """Код направления сделки Hyperliquid — как у бота (hyperliquid_core.cpp,
+    dir_code): открытие, закрытие, разворот; ликвидация шорта (7), лонга (6),
+    иная ликвидация и авто-делевередж (8); прочее (Settlement — расчёт рынка
+    событий, Buy/Sell, …) — 0, обычная сделка: не ликвидация (проверка
+    13.12.2026: «Settlement» в минус считался ликвидацией)."""
     if d in HL_DIRS:
         return HL_DIRS[d]
-    if "Liquidat" in d:
-        return LIQ_LONG if "Long" in d else 7
-    return 8
+    if "Liquidat" in d or "ADL" in d or "Deleverag" in d:
+        return 7 if "Short" in d else LIQ_LONG if "Long" in d else 8
+    return 0
 
 
 def _signed_nanos(v: Any) -> int | None:

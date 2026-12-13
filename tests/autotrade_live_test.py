@@ -2838,7 +2838,14 @@ class KeptCardTest(Base):
         core = lv.core
         self.assertEqual([core.hl_dir(d) for d in ("Open Long", "Open Short", "Close Long", "Close Short", "Long > Short",
                                                     "Short > Long", "Liquidated Isolated Long", "Liquidated Cross Short",
-                                                    "Auto-Deleveraging", "")], [1, 2, 3, 4, 5, 5, 6, 7, 8, 8])
+                                                    "Auto-Deleveraging", "Liquidated", "Settlement", "Buy", "")],
+                         [1, 2, 3, 4, 5, 5, 6, 7, 8, 8, 0, 0, 0],
+                         "как у бота: ликвидация шорта 7, лонга 6, иная и авто-делевередж 8; Settlement, Buy и прочее — "
+                         "обычная сделка, не ликвидация (13.12.2026)")
+        settle = [{"coin": "ETH", "time": 1000, "dir": "Settlement", "closedPnl": "-5092.7", "startPosition": "1", "sz": "1",
+                   "side": "A", "px": "1", "tid": 1}]
+        self.assertEqual(core.trader_results(core.hl_rows("0xa", settle, 100.0), 10_000, 0)["0xa"][6], 0,
+                         "расчёт рынка в минус — не ликвидация")
         fills = [{"coin": "ETH", "time": 2000, "dir": "Close Long", "closedPnl": "5.5", "startPosition": "1", "sz": "1",
                   "side": "A", "px": "110", "tid": 2},
                  {"coin": "ETH", "time": 1000, "dir": "Open Long", "closedPnl": "0", "startPosition": "0", "sz": "1",
@@ -3305,7 +3312,7 @@ class KeptCardTest(Base):
         with mock.patch.object(lv, "CARD_KEEP", 20):
             self.steps(tr, 3)
         d, sp = self.cards()["0xd"], self.cards()["0xs"]
-        self.assertEqual((d["deps"], d["down"], d["worst"], d["acct"], d["v"]), (1, 1, 15.0, 100.0, 3),
+        self.assertEqual((d["deps"], d["down"], d["worst"], d["acct"], d["v"]), (1, 1, 15.0, 100.0, lv.CARD_V),
                          "пополнение в убытке видно; убыток позиции — от капитала при открытии (100 $), не нынешнего (5000 $)")
         self.assertEqual((sp["entries"], sp["fails"], sp["capped"], sp["from"]), (0, [], True, start - day))
         self.assertIn("торговал за последние 14 дней", sp["unsure"])

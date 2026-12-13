@@ -56,6 +56,7 @@ class CoreTest(unittest.TestCase):
         self.assertEqual(core.okx_candidate("xyz:kAPPA"), ("kAPPA", 1.0))  # у акций «k» — часть имени
         self.assertTrue(core.is_perp("xyz:TSLA") and core.is_perp("BTC"))
         self.assertFalse(core.is_perp("@107") or core.is_perp("PURR/USDC") or core.is_perp(""))
+        self.assertFalse(core.is_perp("#1890"), "рынок событий — не фьючерс (13.12.2026)")
 
 if __name__ == "__main__":
     r = unittest.main(exit=False, verbosity=1).result
