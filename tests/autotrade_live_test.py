@@ -3288,12 +3288,12 @@ class KeptCardTest(Base):
 
         make_db(self.db, [])
 
-        def card(keep: int, today: int, pages: int = lv.CARD_PAGES) -> tuple[dict, list[dict]]:
+        def card(keep: int, today: int, pages: int = lv.CARD_PAGES, first: int = 0) -> tuple[dict, list[dict]]:
             with contextlib.suppress(FileNotFoundError):
                 os.remove(os.path.join(self.dir, lv.CARDS_FILE))   # карточка — заново
             tr = self.trader()
             tr._pick, tr.leaders = (start, {}, {}, 0), {"0xf": [1.0]}
-            tr._profiles = {"0xf": {"perp": {"main": {"acct": 1000.0}}}}
+            tr._profiles = {"0xf": {"perp": {"main": {"acct": 1000.0}}, **({"first": first} if first else {})}}
             asked: list[dict] = []
             tr.hl = self.fake_hl({"0xf": [*before, *self.positions([start + i * 1000 for i in range(today // 2)], hold=500)]}, asked)
             with mock.patch.object(lv, "CARD_KEEP", keep), mock.patch.object(lv, "CARD_PAGES", pages):
@@ -3302,8 +3302,17 @@ class KeptCardTest(Base):
         c, tail = card(2600, 600)
         self.assertEqual((c["from"], c.get("capped"), [q["startTime"] for q in tail]), (old, True, [start]),
                          "2000 в окне + 600 сегодня = ровно CARD_KEEP: старее его самой ранней — не видно")
-        self.assertIn("торгует от 60 дней", c["unsure"], "по неполному окну — «не проверить», не «не прошёл бы»")
+        self.assertIn("торгует от 60 дней", c["unsure"], "по неполному окну, без профиля — «не проверить», не «не прошёл бы»")
         self.assertNotIn("торгует от 60 дней", c["fails"])
+        # Возраст счёта — из профиля Hyperliquid (правило владельца 14.12.2026): факт и по неполному окну.
+        c, _tail = card(2600, 600, first=start - 214 * day)
+        self.assertEqual((c["first"], "торгует от 60 дней" in c["unsure"] + c["fails"]), (start - 214 * day, False),
+                         "счёту 214 дней — правило прошёл")
+        c, _tail = card(2600, 600, first=start - 30 * day)
+        self.assertEqual(("торгует от 60 дней" in c["fails"], "торгует от 60 дней" in c["unsure"]), (True, False),
+                         "счёту 30 дней — не прошёл бы (факт)")
+        c, _tail = card(2600, 600, first=start - day // 2)   # профиль новее окна — первая сделка окна раньше
+        self.assertEqual(c["first"], old)
         self.assertTrue(any(u.startswith("сделки Hyperliquid не за все 180 дней") for u in c["unsure"]))
         c, tail = card(2700, 600)
         self.assertEqual((c["from"], c.get("capped"), len(tail)), (since, None, 1), "до CARD_KEEP не дотянули — окно и правда всё")
@@ -3320,6 +3329,15 @@ class KeptCardTest(Base):
         before[:] = few
         c, tail = card(2500, 600)
         self.assertEqual((c["from"], tail), (since, []), "в окне меньше страницы — сегодняшние не считаем")
+        before[:] = [*self.positions([start - 2 * day + i * 3_600_000 for i in range(10)], hold=60_000),
+                     *({"coin": "@107", "time": start - 2 * day + i * 1000, "tid": f"s{i}"} for i in range(lv.HIST_PAGE))]
+        c, _tail = card(2600, 600, first=start - 214 * day)   # частый: 10 позиций в неполном окне, счёту 214 дней
+        self.assertEqual((c.get("capped"), "от 25 закрытых позиций за 180 дней" in c["unsure"],
+                          "торгует от 60 дней" in c["unsure"] + c["fails"]), (True, True, False),
+                         "по профилю — только возраст; позиций по неполному окну — по-прежнему не проверить")
+        before[:] = []
+        c, _tail = card(2600, 0, first=start - 100 * day)
+        self.assertEqual((c["entries"], c["first"]), (0, start - 100 * day), "сделок в окне нет — возраст счёта из профиля")
 
     def test_budget_refusal_is_not_a_failure_and_pace(self) -> None:
         """Бюджет Hyperliquid сервера выбран — не неответ (14.12.2026: три отказа

@@ -2444,6 +2444,11 @@ class Trader:
         r = res.get(w) or [0, 0, 0.0, 0, 0, 0, 0, 0.0, 0.0, 0, 0.0, 0, 0, 0, 0, 0.0, 0, 0.0, 0, 0.0, 0.0, -1.0, 0.0]
         r[19] *= core.LEADER_DAYS * core.DAY_MS / max(1, start - cover)   # оборот — за сутки, что есть, а не за 180
         r[17] = max(r[17], open_loss(prof))   # открытая в минусе — тоже убыток позиции (сидит в убытке — факт)
+        # Возраст счёта — из профиля Hyperliquid, не из окна сделок (правило владельца 14.12.2026: у частого
+        # окно — сутки, и «торгует от 60 дней» было «не проверить» при счёте 214 дней): первая фьючерсная сделка.
+        first = int(num(prof.get("first"))) if isinstance(prof, dict) else 0
+        if first > 0:
+            r[4] = min(r[4], first) if r[4] > 0 else first
         r[20], r[21] = 0.0, -1.0
         # Умение — по суткам, за которые есть его сделки, и только с капиталом: доход — доля
         # капитала, как у планки базы (было — в $: пополнения раздували поздние сутки).
@@ -2451,7 +2456,7 @@ class Trader:
             btc = {d: v for d, v in self.sig.btc().items() if d >= cover // core.DAY_MS}
             sr, se, _e = core.skill_one(daily.get(w, {}), core._skill_base(btc, start))
             r[20], r[21] = sr, core.dsr_of(sr, se, self.sig.bar(start))
-        box = trader_box(r, start, cover > since, start - cover < core.TRADER_ACTIVE_DAYS * core.DAY_MS)
+        box = trader_box(r, start, cover > since, start - cover < core.TRADER_ACTIVE_DAYS * core.DAY_MS, aged=first > 0)
         # Сверка строгая (правило владельца 13.12.2026): что по Hyperliquid не проверено целиком —
         # тоже «не проверить» (не подтверждён), даже если по части данных правило проходит.
         box["unsure"] = [*box["unsure"],
@@ -3691,7 +3696,7 @@ CARDS_FILE = "kept_cards.json"
 # 4 — см. ниже).
 # 4 — «Settlement» и прочее — не ликвидация, рынки событий «#…» — не фьючерсы;
 # 5 — пополнения — настоящие (ledger), сверка строгая: неполное — «не проверить» (13.12.2026).
-CARD_V = 7
+CARD_V = 8
 CARD_GAP_SEC = 20   # страница сверки — раз в 20 с (было — в минуту: на трейдера — 4–8 страниц, 14.12.2026)
 CARDS_KEEP = 1000   # карточек в файле — нынешние и свежие (сверка один раз: хранится и у выбывших)
 LEDGER_PAGES = 5   # страниц пополнений счёта на карточку — не больше (больше — «не проверить»)
@@ -3866,7 +3871,7 @@ def page_walk(nxt: int, edge: set[str], rows: list[dict[str, Any]]) -> tuple[lis
 # фактор): по двум позициям за сутки ничего не доказать (проверка на сервере
 # 12.12.2026). Факты (ликвидация, убыток позиции, пополнения, торговал за 14
 # дней) — и по части окна факты.
-RULES_WINDOW, RULES_ACCT, RULE_SKILL, RULES_SAMPLE, RULE_ACTIVE = (0, 1), (6, 9), 11, (3, 4, 7, 10), 2
+RULES_WINDOW, RULES_ACCT, RULE_SKILL, RULES_SAMPLE, RULE_ACTIVE, RULE_AGE = (0, 1), (6, 9), 11, (3, 4, 7, 10), 2, 1
 
 
 CARD_ROW = ("trades", "wins", "pnl", "hold_h", "first", "days", "entries", "liq", "plus", "minus", "deps", "acct", "roi",
@@ -3881,14 +3886,15 @@ def card_row(w: str, c: dict[str, Any], extra: dict[str, Any]) -> tuple[tuple[fl
     return (-num(c.get("dsr") if c.get("dsr") is not None else -1), -num(c.get("sr")), w), {"wallet": w, **row, **extra}
 
 
-def trader_box(r: list[float], start: int, part: bool = False, short: bool = False) -> dict[str, Any]:
+def trader_box(r: list[float], start: int, part: bool = False, short: bool = False, aged: bool = False) -> dict[str, Any]:
     """Карточка отбора сохранённого: как у кандидата (сделок, в плюс, итог,
     самая долгая позиция, trader_card), какие правила он не прошёл бы
     (fails) и каких не проверить (unsure: окно неполное — part, короче 14
     дней — short, капитала нет, умение не посчитано), на какие сутки. Капитала нет — ROI, худшей
-    позиции и оборота нет (None), а не 0."""
+    позиции и оборота нет (None), а не 0. aged — первая сделка (r[4]) — из профиля Hyperliquid
+    (возраст счёта): «торгует от 60 дней» — факт и по неполному окну."""
     names = [n for n, _, _ in core.trader_rules(start)]
-    skip = {*(RULES_WINDOW if part else ()), *(RULES_ACCT if r[10] <= 0 else ()), *((RULE_SKILL,) if r[21] < 0 else ()),
+    skip = {*((i for i in RULES_WINDOW if not (aged and i == RULE_AGE)) if part else ()), *(RULES_ACCT if r[10] <= 0 else ()), *((RULE_SKILL,) if r[21] < 0 else ()),
             *(RULES_SAMPLE if part and r[12] < core.TRADER_MIN_POSITIONS else ()), *((RULE_ACTIVE,) if part and short else ())}
     fails = core.trader_fails(r, start)
     card = trader_card(r)
