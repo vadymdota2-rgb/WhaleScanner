@@ -662,8 +662,6 @@ MUTS = [
      '                                                                   "startTime": start - core.LEADER_DAYS * core.DAY_MS,', 'свечи BTC: с суток до окна (доход первых суток)'),
     ('        if t > 0 and px > 0:\n            out[t // core.DAY_MS]', '        if px > 0:\n            out[t // core.DAY_MS]', 'свечи BTC: без времени — мимо'),
     ('            out[t // core.DAY_MS] = (int(num(c.get("T"))) or t, px)', '            out[t // core.DAY_MS] = (t, px)', 'свечи BTC: время — закрытия'),
-    ('            self._card_hl[w] = page\n            if not (isinstance(e, OkxError) and e.code == "hl_budget"):\n                self._card_fail[(w, start)]',
-     '            if not (isinstance(e, OkxError) and e.code == "hl_budget"):\n                self._card_fail[(w, start)]', 'свечи BTC: нет — страницы сверки целы'),
     ('            if not (isinstance(e, OkxError) and e.code == "hl_budget"):\n                self._card_fail[(w, start)] = self._card_fail.get((w, start), 0) + 1\n            self._log_once("cards", f"[AUTO-LIVE] свечи',
      '            if True:\n                self._card_fail[(w, start)] = self._card_fail.get((w, start), 0) + 1\n            self._log_once("cards", f"[AUTO-LIVE] свечи', 'свечи BTC: бюджет — не неудача'),
     ('            mac = hmac.new(self._secret.encode(), (ts + method + path + q + raw).encode(), hashlib.sha256)',

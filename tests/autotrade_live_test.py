@@ -3345,8 +3345,8 @@ class KeptCardTest(Base):
     def test_btc_from_hyperliquid(self) -> None:
         """Цена BTC для умения сверки — с Hyperliquid (дневные свечи; правило
         владельца 14.12.2026: «после сита все данные — именно с Hyperliquid»),
-        один запрос на сутки отбора; свечей нет или сбой — сверка ждёт, бюджет
-        выбран — не неудача."""
+        один запрос на сутки отбора; свечей нет или сбой — сверка ждёт (последняя
+        страница пополнений — снова), бюджет выбран — не неудача."""
         day, start = lv.core.DAY_MS, self.day
         self.assertEqual(lv.hl_btc([{"t": 2 * day, "T": 3 * day - 1, "c": "100"}, {"t": 3 * day, "c": "101"}, {"t": 0, "c": "5"},
                                     {"t": 4 * day, "c": "x"}, "мусор"]), {2: (3 * day - 1, 100.0), 3: (3 * day, 101.0)})
@@ -3385,7 +3385,7 @@ class KeptCardTest(Base):
             self.steps(tr, 3)   # два окна и пополнения — свечей нет (бюджет)
             self.assertNotIn("0xs", self.cards() if os.path.exists(os.path.join(self.dir, lv.CARDS_FILE)) else {})
             self.assertEqual(tr._card_fail, {}, "бюджет выбран — не неудача")
-            self.steps(tr, 1)   # сбой — неудача, страницы целы
+            self.steps(tr, 1)   # сбой — неудача
             self.assertEqual(tr._card_fail, {("0xs", start): 1})
             self.assertTrue(any("свечи BTC с Hyperliquid для сверки не получены" in x for x in self.logs))
             self.steps(tr, 2)

@@ -2725,8 +2725,7 @@ class Trader:
             return
         try:   # цена BTC (бета умения) — тоже с Hyperliquid, не из базы (правило владельца 14.12.2026)
             btc_all = self._btc_day(start)
-        except (OkxError, OSError, ValueError) as e:
-            self._card_hl[w] = page
+        except (OkxError, OSError, ValueError) as e:   # сверка ждёт: последняя страница пополнений — снова (итог тот же)
             if not (isinstance(e, OkxError) and e.code == "hl_budget"):
                 self._card_fail[(w, start)] = self._card_fail.get((w, start), 0) + 1
             self._log_once("cards", f"[AUTO-LIVE] свечи BTC с Hyperliquid для сверки не получены — {e}; повтор позже")
