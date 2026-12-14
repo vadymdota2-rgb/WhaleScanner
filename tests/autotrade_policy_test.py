@@ -41,7 +41,7 @@ BANNED_CALLS = {"eval", "exec", "compile", "__import__", "input", "breakpoint", 
 BANNED_ATTRS = {("os", "system"), ("os", "popen"), ("os", "execv"), ("os", "execve"), ("os", "execvp"), ("os", "spawnv"),
                 ("os", "fork"), ("os", "kill"), ("shutil", "chown")}
 # Адреса — только https и только бирж: OKX (три адреса ключа) и Hyperliquid.
-HOSTS = {"www.okx.com", "eea.okx.com", "us.okx.com", "api.hyperliquid.xyz"}
+HOSTS = {"www.okx.com", "eea.okx.com", "us.okx.com", "api.hyperliquid.xyz", "api.bitget.com"}   # Bitget — свой счёт владельца (14.12.2026)
 # Запросы к OKX, которые служба вообще делает. Вывода, перевода, субсчетов,
 # займов — нет; новый путь — только правкой этого списка.
 OKX_PATHS = {"/api/v5/account/balance", "/api/v5/account/config", "/api/v5/account/position/margin-balance",
@@ -133,14 +133,14 @@ class NetworkTest(unittest.TestCase):
             for u in urls:
                 self.assertRegex(u, r"^https://[a-z.]+(/|$)", f"{name}: {u}")
                 self.assertIn(u.split("/")[2], HOSTS, f"{name}: {u}")
-        self.assertEqual({b.split("/")[2] for b in lv.OKX_BASES} | {lv.HL_INFO.split("/")[2]}, HOSTS)
+        self.assertEqual({b.split("/")[2] for b in lv.OKX_BASES} | {lv.HL_INFO.split("/")[2], lv.BITGET_API.split("/")[2]}, HOSTS)
 
     def test_network_goes_through_known_doors(self) -> None:
         # В сеть — только через «открывалку» без прокси и перенаправлений:
-        # служба — http_transport (OKX) и hl_info (Hyperliquid); у ядра своей нет.
+        # служба — http_transport (OKX), bitget_transport (Bitget) и hl_info (Hyperliquid); у ядра своей нет.
         live = {(w, n.attr) for n, w in owned(tree("live")) if isinstance(n, ast.Attribute)
                 and isinstance(n.value, ast.Name) and n.value.id == "_OPENER"}
-        self.assertEqual(live, {("http_transport", "open"), ("hl_info", "open")})
+        self.assertEqual(live, {("http_transport", "open"), ("bitget_transport", "open"), ("hl_info", "open")})
         core_doors = [n.lineno for n in ast.walk(tree("core")) if isinstance(n, ast.Attribute) and n.attr == "open"
                       and not (isinstance(n.value, ast.Name) and n.value.id == "os")]   # os.open — файл учёта
         self.assertEqual(core_doors, [], "ядро в сеть не ходит")
@@ -244,7 +244,7 @@ class AccountActionsTest(unittest.TestCase):
 class SecretsTest(unittest.TestCase):
     def test_key_attributes_stay_inside_the_client(self) -> None:
         users = {w for n, w in owned(tree("live")) if isinstance(n, ast.Attribute) and n.attr in SECRET_ATTRS}
-        self.assertEqual(users, {"Okx.__init__", "Okx._sign", "Okx._call"})
+        self.assertEqual(users, {"Okx.__init__", "Okx._sign", "Okx._call", "Bitget.__init__", "Bitget.call"})
 
     def test_keys_read_from_environment_in_one_place(self) -> None:
         t = tree("live")
@@ -253,6 +253,10 @@ class SecretsTest(unittest.TestCase):
         self.assertEqual(env_keys, {"OKX_API_KEY", "OKX_API_SECRET", "OKX_API_PASSPHRASE"})
         where = {w for n, w in owned(t) if isinstance(n, ast.Constant) and n.value in env_keys}
         self.assertEqual(where, {"owner_trader"})
+        bitget = {n.value for n in ast.walk(t) if isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value.startswith("BITGET_API_")}
+        self.assertEqual(bitget, {"BITGET_API_KEY", "BITGET_API_SECRET", "BITGET_API_PASSPHRASE"})
+        self.assertEqual({w for n, w in owned(t) if isinstance(n, ast.Constant) and n.value in bitget}, {"bitget_trader"},
+                         "ключ Bitget — только из окружения службы, в одном месте")
         self.assertEqual({w for n, w in owned(t) if isinstance(n, ast.Name) and n.id == "VAULT_ENV"} - {""},
                          {"vault_key", "Accounts._take_inbox", "Accounts._build_one"}, "ключ хранилища — только читается")
 
