@@ -2052,9 +2052,6 @@ class OkxBudgetTest(unittest.TestCase):
         self.assertEqual(self.read(), {"auto_at": now, "ep": {ep: {str(now // 1000): [51, 1]}}},
                          "запрос торговли — в учёте (путь без параметров) и признак жизни")
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class FakeBitget:
     """Поддельный Bitget v2: ответы по пути запроса (без адреса и параметров);
@@ -2512,3 +2509,7 @@ class BitgetScenarioTest(base.Base):
         t = self.trades()
         self.assertEqual(len(t), 1)
         self.assertAlmostEqual(t[0]["pnl"], float(sim.closed[0]["netProfit"]), msg="итог — из истории позиций Bitget (с комиссиями)")
+
+
+if __name__ == "__main__":
+    unittest.main()

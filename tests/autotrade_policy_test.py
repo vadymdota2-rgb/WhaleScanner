@@ -293,6 +293,17 @@ class SecretsTest(unittest.TestCase):
         self.assertIn("write_private(", src)
         self.assertIn("0o600", inspect.getsource(lv.write_private))
 
+    def test_tests_run_whole_as_script(self) -> None:
+        # CI и мутации запускают файлы тестов скриптом: классы, объявленные после
+        # unittest.main(), не выполнились бы (так было с тестами Bitget, 14.12.2026).
+        tests = os.path.join(ROOT, "tests")
+        for name in sorted(os.listdir(tests)):
+            if name.startswith("autotrade_") and name.endswith("_test.py"):
+                with open(os.path.join(tests, name), encoding="utf-8") as f:
+                    body = ast.parse(f.read()).body
+                mains = [i for i, n in enumerate(body) if isinstance(n, ast.If) and "__main__" in ast.unparse(n.test)]
+                self.assertEqual(mains, [len(body) - 1], f"{name}: запуск unittest.main() — один и в самом конце")
+
 
 if __name__ == "__main__":
     unittest.main()
