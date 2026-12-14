@@ -2267,10 +2267,13 @@ class Trader:
         # сутки нет); у прежних кандидатов — как обычно, раз в сутки. Сохранённые —
         # первыми; профиль прежнего вида (PROFILE_V) — снова.
         # Забаненных здесь нет (picked — без них): с Hyperliquid о них не берём.
+        # Кандидатам и пограничным профиль — только до их сверки (капитал на сделку; сверка —
+        # один раз, 14.12.2026): сверен — его профиль не снимаем каждые сутки.
         todo = [w for w in [*sorted(self.leaders), *sorted(set(self.picked) - set(self.leaders)),
                             *sorted(set(self.near) - set(self.leaders))]
                 if (num(profiles.get(w, {}).get("at")) < day or (w in self.leaders and profiles.get(w, {}).get("rules") != rules)
                     or profiles.get(w, {}).get("v") != PROFILE_V)
+                and (w in self.leaders or self._hl_card(w) is None)
                 and self._prof_fail.get((w, day), 0) < PROFILE_TRIES]
         if not todo:
             return
@@ -2279,8 +2282,9 @@ class Trader:
         try:
             profiles[w] = {**hl_profile(self.hl, w, now), "rules": rules}
         except (OkxError, OSError, ValueError) as e:
-            self._prof_fail = {k: v for k, v in self._prof_fail.items() if k[1] == day}
-            self._prof_fail[(w, day)] = self._prof_fail.get((w, day), 0) + 1
+            if not (isinstance(e, OkxError) and e.code == "hl_budget"):   # бюджет выбран — не неответ: просто позже
+                self._prof_fail = {k: v for k, v in self._prof_fail.items() if k[1] == day}
+                self._prof_fail[(w, day)] = self._prof_fail.get((w, day), 0) + 1
             self._log_once("profile", f"[AUTO-LIVE] профиль трейдера {w[:10]}… не получен — {e}; повтор позже")
             return
         self._profiles = profiles = dict(sorted(profiles.items(), key=lambda kv: -num(kv[1].get("at")))[:PROFILE_KEEP])
@@ -2346,9 +2350,14 @@ class Trader:
         Умение — с бетой к BTC и планкой сегодняшнего отбора, если сделки есть
         хотя бы за CARD_MIN_DAYS суток. Чего по неполному окну или без
         капитала не проверить — не в fails, а в unsure (trader_box). Не
-        ответил — повтор, до PROFILE_TRIES раз за сутки. Файл —
-        kept_cards.json (600): {"traders": {кошелёк: карточка}}; удалённых —
-        вон; карточка прежнего вида (v) — заново."""
+        ответил — повтор, до PROFILE_TRIES раз за сутки (бюджет Hyperliquid
+        сервера выбран — не неответ: просто позже). Сверка — один раз (правило
+        владельца 14.12.2026: «сверка с Hyperliquid один раз — этого достаточно,
+        чтобы понять, нужен он или нет»): карточка нынешнего вида (CARD_V) —
+        окончательная, хранится и у выбывших (вернётся в кандидаты — не
+        заново); заново — только карточка прежнего вида (изменилась логика).
+        Страница — раз в CARD_GAP_SEC. Файл — kept_cards.json (600):
+        {"traders": {кошелёк: карточка}}, до CARDS_KEEP свежих; забаненных — вон."""
         if self._pick is None:
             return   # отбора ещё нет: ни окна, ни планки
         start = self._pick[0]
@@ -2363,31 +2372,26 @@ class Trader:
             self._cards = {w: c for w, c in raw.items() if isinstance(w, str) and isinstance(c, dict)} if isinstance(raw, dict) else {}
             self._leaders_view(self._kept_keys)   # перепроверка кандидатов — из файла, после перезапуска
         keep = {*self.leaders, *self.picked, *self.near}
-        cards = {w: c for w, c in self._cards.items() if w in keep}
+        # Карточки — и у выбывших (сверка один раз), кроме забаненных (о них не храним); больше
+        # CARDS_KEEP — нынешние и свежие.
+        cards = dict(sorted(((w, c) for w, c in self._cards.items() if w not in self._ban),
+                            key=lambda wc: (wc[0] not in keep, -num(wc[1].get("day")), wc[0]))[:CARDS_KEEP])
         self._card_hl = {w: v for w, v in self._card_hl.items() if w in keep}
-        if len(cards) != len(self._cards):   # не сохранённые, не кандидаты и не пограничные — вон
+        if len(cards) != len(self._cards):
             self._cards = cards
             self._write_cards(path)
         # Кандидаты — первыми (их перепроверка решает, показывать ли их), затем сохранённые
         # (по их карточкам — порядок входов, skill_of; проверка на сервере 13.12.2026: после
         # смены вида карточки сохранённые ждали за 20 пограничными), затем пограничные
-        # (вдруг по полным сделкам проходят); только когда у него есть
-        # свежий профиль (капитал на начало окна) или профиль не дался. Кандидаты и
-        # пограничные — каждые сутки; сохранённый (не кандидат) — раз в KEPT_CHECK_DAYS
-        # (правило владельца 13.12.2026: «после одной сверки следующая для сохранённых —
-        # раз в неделю»); карточка прежнего вида — сразу.
-        def due(w: str) -> bool:
-            c = cards.get(w, {})
-            if c.get("v") != CARD_V:
-                return True
-            if w in self.near or w in self.picked:   # кандидаты и пограничные — каждые сутки
-                return bool(c.get("day") != start)
-            return num(c.get("day")) <= start - KEPT_CHECK_DAYS * core.DAY_MS
+        # (вдруг по полным сделкам проходят); только когда у него есть свежий профиль
+        # (капитал на сделку) или профиль не дался. Сверка — один раз: карточки нынешнего
+        # вида нет — сверяем.
         todo = [w for w in [*sorted(set(self.picked) - set(self.leaders)), *sorted(self.leaders),
                             *[w for w in self.near if w not in self.leaders]]
-                if due(w) and self._card_fail.get((w, start), 0) < PROFILE_TRIES and self._prof_ready(w, start)]
+                if cards.get(w, {}).get("v") != CARD_V and self._card_fail.get((w, start), 0) < PROFILE_TRIES
+                and self._prof_ready(w, start)]
         now = self.clock()
-        if not todo or now - self._card_at < PROFILE_GAP_SEC * 1000:
+        if not todo or now - self._card_at < CARD_GAP_SEC * 1000:
             return
         w = todo[0]
         self._card_at = now
@@ -2402,8 +2406,9 @@ class Trader:
                           {"type": "userFillsByTime", "user": w, "startTime": int(page["tail_next"])} if "tail" in page else
                           {"type": "userFillsByTime", "user": w, "startTime": int(page["next"]), "endTime": int(page["hi"]) - 1})
         except (OkxError, OSError, ValueError) as e:
-            self._card_fail = {k: v for k, v in self._card_fail.items() if k[1] == start}
-            self._card_fail[(w, start)] = self._card_fail.get((w, start), 0) + 1
+            if not (isinstance(e, OkxError) and e.code == "hl_budget"):   # бюджет выбран — не неответ: просто позже
+                self._card_fail = {k: v for k, v in self._card_fail.items() if k[1] == start}
+                self._card_fail[(w, start)] = self._card_fail.get((w, start), 0) + 1
             self._log_once("cards", f"[AUTO-LIVE] сделки трейдера {w[:10]}… для карточки не получены — {e}; повтор позже")
             return
         if not isinstance(led, list):
@@ -2741,10 +2746,10 @@ class Trader:
         self.leaders = {w: self.picked.get(w) or [float(r["trades"]), float(r["wins"]), r["pnl"], 0.0] for w, r in kept.items()}
 
     def _hl_card(self, w: str) -> dict[str, Any] | None:
-        """Карточка трейдера по его полным сделкам с Hyperliquid на сутки
-        отбора (cards_step, нынешнего вида CARD_V); нет — None."""
+        """Карточка трейдера по его полным сделкам с Hyperliquid (cards_step,
+        нынешнего вида CARD_V; сверка — один раз, 14.12.2026: и прошлых суток); нет — None."""
         c = (self._cards or {}).get(w)
-        ok = self._pick is not None and isinstance(c, dict) and c.get("day") == self._pick[0] and c.get("v") == CARD_V
+        ok = self._pick is not None and isinstance(c, dict) and c.get("v") == CARD_V
         return c if ok and isinstance(c, dict) else None
 
     def _leaders_view(self, keys: frozenset[str]) -> None:
@@ -3687,7 +3692,8 @@ CARDS_FILE = "kept_cards.json"
 # 4 — «Settlement» и прочее — не ликвидация, рынки событий «#…» — не фьючерсы;
 # 5 — пополнения — настоящие (ledger), сверка строгая: неполное — «не проверить» (13.12.2026).
 CARD_V = 7
-KEPT_CHECK_DAYS = 7   # сверка сохранённого (не кандидата) — раз в неделю (правило владельца 13.12.2026)
+CARD_GAP_SEC = 20   # страница сверки — раз в 20 с (было — в минуту: на трейдера — 4–8 страниц, 14.12.2026)
+CARDS_KEEP = 1000   # карточек в файле — нынешние и свежие (сверка один раз: хранится и у выбывших)
 LEDGER_PAGES = 5   # страниц пополнений счёта на карточку — не больше (больше — «не проверить»)
 CARD_MIN_ACCT = 10.0   # капитал меньше — «нет данных», а не делитель (0,01 $ давал ROI в миллиарды %)
 CARD_PAGES = 10   # страниц по HIST_PAGE сделок на карточку — не больше (страница в минуту)

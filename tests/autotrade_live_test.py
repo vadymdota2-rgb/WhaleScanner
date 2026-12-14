@@ -3011,34 +3011,26 @@ class KeptCardTest(Base):
         self.assertEqual(oct(os.stat(os.path.join(self.dir, lv.CARDS_FILE)).st_mode & 0o777), "0o600")
         tr.hl = mock.Mock(side_effect=AssertionError("за сутки — один раз"))
         self.steps(tr, 1)
-        tr.leaders = {"0xs": [1.0]}   # удалён из сохранённых — карточка вон
+        tr.leaders = {"0xs": [1.0]}   # удалён из сохранённых — карточка остаётся (сверка один раз, 14.12.2026)
+        tr.cards_step()
+        self.assertEqual(set(self.cards()), {"0xs", "0xt"})
+        tr._ban = frozenset({"0xt"})   # забанен — о нём не храним
         tr.cards_step()
         self.assertEqual(set(self.cards()), {"0xs"})
         tr2 = self.trader()   # после перезапуска — из файла
         tr2._pick, tr2.leaders = (start, {}, {}, 0), {"0xs": [1.0]}
         tr2.hl = mock.Mock(side_effect=AssertionError("уже есть"))
         tr2.cards_step()
-        tr4 = self.trader()   # сохранённый (не кандидат) — сверка раз в неделю (правило владельца 13.12.2026)
-        tr4._pick, tr4.leaders = (start + 6 * day, {}, {}, 0), {"0xs": [1.0]}
-        tr4.hl = mock.Mock(side_effect=AssertionError("неделя не прошла"))
-        tr4.cards_step()
-        tr4.hl.assert_not_called()
-        tr4.picked = {"0xs": [1.0]}   # но он сегодня в кандидатах — сверка на сутки
-        tr4.hl = mock.Mock(return_value=[])
-        self.steps(tr4, 1)
-        self.assertEqual(tr4.hl.call_count, 1, "кандидат — каждые сутки")
-        tr5 = self.trader()   # пограничный по базе — тоже каждые сутки
-        tr5._pick, tr5.leaders, tr5.near = (start + 6 * day, {}, {}, 0), {"0xs": [1.0]}, {"0xs": "правило"}
-        tr5.hl = mock.Mock(return_value=[])
-        tr5.cards_step()
-        self.assertEqual(tr5.hl.call_count, 1, "пограничный — каждые сутки")
-        tr3 = self.trader()   # неделя прошла — заново
-        tr3._pick, tr3.leaders = (start + 7 * day, {}, {}, 0), {"0xs": [1.0]}
-        tr3.hl = mock.Mock(return_value=[])
-        tr3.cards_step()
-        self.assertEqual(tr3._card_hl["0xs"]["hi"], start + 6 * day, "первое окно — пусто, дальше — следующее")
-        self.steps(tr3, 2)   # второе окно и пополнения счёта
-        self.assertEqual(self.cards()["0xs"]["day"], start + 7 * day)
+        # Сверка — один раз (правило владельца 14.12.2026): ни через неделю, ни кандидатом, ни пограничным — не заново.
+        for later, picked, near in ((start + 7 * day, {}, {}), (start + 30 * day, {"0xs": [1.0]}, {}), (start + 400 * day, {}, {"0xs": "п"})):
+            tr4 = self.trader()
+            tr4._pick, tr4.leaders, tr4.picked, tr4.near = (later, {}, {}, 0), {"0xs": [1.0]}, picked, near
+            tr4.hl = mock.Mock(side_effect=AssertionError("сверка — один раз"))
+            self.steps(tr4, 2)
+            tr4.hl.assert_not_called()
+            if picked:
+                tr4._leaders_view(tr4._kept_keys)
+                self.assertEqual([o["wallet"] for o in self.state_of(tr4)["hl_out"]], ["0xs"], "кандидату — прежняя сверка")
         self.trader().cards_step()   # отбора нет — ничего
 
     def test_old_card_recounted(self) -> None:
@@ -3232,10 +3224,13 @@ class KeptCardTest(Base):
         tr2._profiles = tr._profiles
         tr2.cards_step()
         self.assertEqual(sorted(o["wallet"] for o in self.state_of(tr2)["hl_out"]), ["0xu", "0xv"])
-        tr2.leaders = {}   # и не сохранённые, и не кандидаты — карточка вон; кандидатов — нет
+        tr2.leaders = {}   # выбыли — карточки хранятся (сверка один раз, 14.12.2026); больше CARDS_KEEP — нынешние и свежие
         tr2.picked = {"0xv": tr2.picked["0xv"]}
-        tr2.cards_step()
-        self.assertEqual(set(self.cards()), {"0xv"})
+        tr2._cards["0xu"] = {**tr2._cards["0xu"], "day": start - lv.core.DAY_MS}   # сверен вчера
+        tr2._cards["0xv"] = {**tr2._cards["0xv"], "day": start - 2 * lv.core.DAY_MS}   # нынешний кандидат — хоть и раньше всех
+        with mock.patch.object(lv, "CARDS_KEEP", 2):
+            tr2.cards_step()
+        self.assertEqual(set(self.cards()), {"0xv", "0xt"}, "нынешний кандидат и свежий — да; вчерашний выбывший — нет")
 
     def test_open_loss_and_skill_in_capital_shares(self) -> None:
         """Ревизия 13.12.2026: открытая позиция в минусе — тоже убыток позиции
@@ -3326,6 +3321,36 @@ class KeptCardTest(Base):
         c, tail = card(2500, 600)
         self.assertEqual((c["from"], tail), (since, []), "в окне меньше страницы — сегодняшние не считаем")
 
+    def test_budget_refusal_is_not_a_failure_and_pace(self) -> None:
+        """Бюджет Hyperliquid сервера выбран — не неответ (14.12.2026: три отказа
+        бюджета — и трейдер ждал до завтра): сверка и профиль — снова позже, без
+        счёта неудач. Страница сверки — раз в CARD_GAP_SEC (было — в минуту)."""
+        start = self.day
+        tr = self.trader()
+        tr._pick, tr.leaders = (start, {}, {}, 0), {"0xs": [1.0]}
+        tr.hl = mock.Mock(side_effect=lv.OkxError("hl_budget", "бюджет Hyperliquid сервера выбран — запрос позже"))
+        for _ in range(lv.PROFILE_TRIES + 2):
+            self.now += lv.CARD_GAP_SEC * 1000
+            tr.cards_step()
+        self.assertEqual((tr.hl.call_count, tr._card_fail), (lv.PROFILE_TRIES + 2, {}), "отказ бюджета — не неудача")
+        tr._profiles, tr._prof_at = {}, 0
+        tr._cards = {"0xs": {"v": lv.CARD_V, "day": start}}   # сверен — а сохранённому профиль всё равно каждые сутки
+        tr.hl.reset_mock()
+        for _ in range(lv.PROFILE_TRIES + 2):
+            self.now += lv.PROFILE_GAP_SEC * 1000
+            tr.profiles_step()
+        self.assertEqual((tr.hl.call_count, tr._prof_fail), (lv.PROFILE_TRIES + 2, {}))
+        tr._cards = {}
+        tr._prof_ready = lambda _w, _d: True   # type: ignore[method-assign]
+        tr.hl = mock.Mock(return_value=[])
+        tr._card_at = self.now
+        self.now += lv.CARD_GAP_SEC * 1000 - 1
+        tr.cards_step()
+        tr.hl.assert_not_called()
+        self.now += 1
+        tr.cards_step()
+        self.assertEqual((tr.hl.call_count, lv.CARD_GAP_SEC), (1, 20), "страница — раз в CARD_GAP_SEC (20 с)")
+
     def test_cards_queue_candidates_then_saved_then_near(self) -> None:
         """Очередь сверки (проверка на сервере 13.12.2026: после смены вида
         карточки сохранённые ждали за 20 пограничными): кандидаты, затем
@@ -3384,7 +3409,10 @@ class KeptCardTest(Base):
         tr.hl = mock.Mock(side_effect=OSError("нет"))
         tr.profiles_step()
         self.assertEqual(set(tr._profiles), {"0xu", "0xm"}, "профили кандидатов и пограничных — храним, выбывших — нет")
-        self.assertEqual(tr.hl.call_args[0][0]["user"], "0xn", "профиль пограничного — тоже (капитал на начало окна)")
+        tr.hl.assert_not_called()   # 0xn сверен — профиль ему больше не нужен (сверка один раз, 14.12.2026)
+        tr._cards.pop("0xn")
+        tr.profiles_step()
+        self.assertEqual(tr.hl.call_args[0][0]["user"], "0xn", "не сверен — профиль пограничного (капитал на сделку)")
         ban = os.path.join(self.dir, "kept_banned.json")
         with open(ban, "w", encoding="utf-8") as f:
             json.dump({"0xn": self.now}, f)
