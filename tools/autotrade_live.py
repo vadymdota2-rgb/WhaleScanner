@@ -910,11 +910,6 @@ class Signals:
                 self._bar = (start, core.skill_bar(self._picked[0], start))
             return self._bar[1]
 
-    def btc(self) -> dict[int, tuple[int, float]]:
-        """Цена BTC на конец суток — того же отрезка, что отбор (для беты)."""
-        with self._lock:
-            return dict(self._btc)
-
     def near(self, start: int) -> dict[str, str]:
         """Пограничные отбора на сутки start (core.near_miss): {кошелёк:
         правило, которое он не прошёл по базе бота}; отбора нет — пусто."""
@@ -1433,6 +1428,7 @@ class Trader:
         self._hist_fail: dict[tuple[str, int], int] = {}
         self._cards: dict[str, Any] | None = None      # карточки отбора сохранённых (kept_cards.json)
         self._card_at = -math.inf                      # последняя страница сделок для карточки — когда (мс)
+        self._btc_hl: tuple[int, dict[int, tuple[int, float]]] | None = None   # свечи BTC с Hyperliquid: сутки отбора, цены
         self._card_fail: dict[tuple[str, int], int] = {}
         self._card_hl: dict[str, dict[str, Any]] = {}  # сделки с Hyperliquid по страницам: кошелёк → next, edge, fills, pages
         self._saved: tuple[str, float] = ("", -math.inf)   # что и когда записано в state.json (без сигнала жизни)
@@ -2435,6 +2431,14 @@ class Trader:
         if full and page["led_pages"] < LEDGER_PAGES:
             self._card_hl[w] = page   # дальше — следующей страницей
             return
+        try:   # цена BTC (бета умения) — тоже с Hyperliquid, не из базы (правило владельца 14.12.2026)
+            btc_all = self._btc_day(start)
+        except (OkxError, OSError, ValueError) as e:
+            self._card_hl[w] = page
+            if not (isinstance(e, OkxError) and e.code == "hl_budget"):
+                self._card_fail[(w, start)] = self._card_fail.get((w, start), 0) + 1
+            self._log_once("cards", f"[AUTO-LIVE] свечи BTC с Hyperliquid для сверки не получены — {e}; повтор позже")
+            return
         self._card_hl.pop(w, None)
         cover = int(page["hi"])   # сделки — сплошь с cover до начала суток отбора
         prof = (self._profiles or {}).get(w)
@@ -2453,7 +2457,7 @@ class Trader:
         # Умение — по суткам, за которые есть его сделки, и только с капиталом: доход — доля
         # капитала, как у планки базы (было — в $: пополнения раздували поздние сутки).
         if start - cover >= CARD_MIN_DAYS * core.DAY_MS and r[10] > 0:
-            btc = {d: v for d, v in self.sig.btc().items() if d >= cover // core.DAY_MS}
+            btc = {d: v for d, v in btc_all.items() if d >= cover // core.DAY_MS}
             sr, se, _e = core.skill_one(daily.get(w, {}), core._skill_base(btc, start))
             r[20], r[21] = sr, core.dsr_of(sr, se, self.sig.bar(start))
         box = trader_box(r, start, cover > since, start - cover < core.TRADER_ACTIVE_DAYS * core.DAY_MS, aged=first > 0)
@@ -2469,6 +2473,20 @@ class Trader:
         self._write_cards(path)
         if w in self.picked or w in self.near:
             self._leaders_view(self._kept_keys)
+
+    def _btc_day(self, start: int) -> dict[int, tuple[int, float]]:
+        """Цена BTC на конец суток за окно отбора — с Hyperliquid (candleSnapshot,
+        дневные свечи; правило владельца 14.12.2026: «после сита все данные
+        проверяем именно с Hyperliquid»; было — из базы бота): один запрос на
+        сутки отбора. Свечей нет — ValueError (сверка подождёт)."""
+        if self._btc_hl is None or self._btc_hl[0] != start:
+            got = hl_btc(self.hl({"type": "candleSnapshot", "req": {"coin": "BTC", "interval": "1d",
+                                                                   "startTime": start - (core.LEADER_DAYS + 1) * core.DAY_MS,
+                                                                   "endTime": start - 1}}))
+            if not got:
+                raise ValueError("Hyperliquid не отдал свечи BTC")
+            self._btc_hl = (start, got)
+        return self._btc_hl[1]
 
     def _prof_ready(self, w: str, day: int) -> bool:
         """Профиль трейдера за сутки day нынешнего вида есть (капитал на
@@ -3696,7 +3714,7 @@ CARDS_FILE = "kept_cards.json"
 # 4 — см. ниже).
 # 4 — «Settlement» и прочее — не ликвидация, рынки событий «#…» — не фьючерсы;
 # 5 — пополнения — настоящие (ledger), сверка строгая: неполное — «не проверить» (13.12.2026).
-CARD_V = 8
+CARD_V = 9
 CARD_GAP_SEC = 20   # страница сверки — раз в 20 с (было — в минуту: на трейдера — 4–8 страниц, 14.12.2026)
 CARDS_KEEP = 1000   # карточек в файле — нынешние и свежие (сверка один раз: хранится и у выбывших)
 LEDGER_PAGES = 5   # страниц пополнений счёта на карточку — не больше (больше — «не проверить»)
@@ -3781,6 +3799,18 @@ def ledger_deposits(user: str, rows: list[dict[str, Any]]) -> list[tuple[int, fl
             amt = 0.0
         if amt > 0:
             out.append((t, amt))
+    return out
+
+
+def hl_btc(rows: object) -> dict[int, tuple[int, float]]:
+    """Дневные свечи BTC с Hyperliquid (candleSnapshot: t — открытие, T —
+    закрытие, c — цена закрытия) → {сутки: (закрытие мс, цена)}, как у отбора
+    по базе (core._skill_base); мусор — мимо."""
+    out: dict[int, tuple[int, float]] = {}
+    for c in _rows(rows):
+        t, px = int(num(c.get("t"))), num(c.get("c"))
+        if t > 0 and px > 0:
+            out[t // core.DAY_MS] = (int(num(c.get("T"))) or t, px)
     return out
 
 

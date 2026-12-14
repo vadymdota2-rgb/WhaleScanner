@@ -264,6 +264,9 @@ class Base(unittest.TestCase):
             json.dump({"on": value}, f)
 
     def hl(self, payload: dict) -> object:
+        if payload.get("type") == "candleSnapshot":   # свечи BTC для сверки — ровная цена (не в счёт запросов сценария)
+            r = payload["req"]
+            return [{"t": t, "c": "100"} for t in range(r["startTime"], r["endTime"], lv.core.DAY_MS)]
         self.hl_calls.append(payload)
         if isinstance(self.hl_orders, Exception):
             raise self.hl_orders
@@ -2788,7 +2791,7 @@ class GeniusTest(Base):
             t = time.monotonic()
             with self.assertRaises(lv.Pending):
                 sig.leaders(start)
-            self.assertEqual((sig.bar(start), sig.btc(), sig.twins(start), sig.near(start)), (0.0, {}, {}, {}))
+            self.assertEqual((sig.bar(start), sig.twins(start), sig.near(start)), (0.0, {}, {}))
             self.assertLess(time.monotonic() - t, 1.0, "проход по базе идёт — торговые вызовы его не ждут")
             gate.set()
             self.join(sig)
@@ -2845,13 +2848,17 @@ class KeptCardTest(Base):
     — с планкой сегодняшнего отбора, даже не прошедшему правила."""
 
     REAL_READY = lv.Trader._prof_ready
+    REAL_BTC = lv.Trader._btc_day
 
     def setUp(self) -> None:
         super().setUp()
         # Профиль на сутки (капитал на начало окна) — готов; когда нет — test_waits_for_profile.
-        ready = mock.patch.object(lv.Trader, "_prof_ready", lambda _self, _w, _day: True)
-        ready.start()
-        self.addCleanup(ready.stop)
+        # Свечи BTC с Hyperliquid — ровная цена; настоящие — test_btc_from_hyperliquid.
+        for patch in (mock.patch.object(lv.Trader, "_prof_ready", lambda _self, _w, _day: True),
+                      mock.patch.object(lv.Trader, "_btc_day", lambda _self, s: {d: (0, 100.0) for d in range(
+                          s // lv.core.DAY_MS - 181, s // lv.core.DAY_MS)})):
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def cards(self) -> dict:
         with open(os.path.join(self.dir, lv.CARDS_FILE), encoding="utf-8") as f:
@@ -2923,7 +2930,7 @@ class KeptCardTest(Base):
         con.close()
         start = self.day
         sig = lv.Signals(self.db)
-        self.assertEqual((sig.bar(start), sig.btc()), (0.0, {}), "отбора ещё нет")
+        self.assertEqual(sig.bar(start), 0.0, "отбора ещё нет")
         sig.leaders(start)
         bar = lv.core.skill_bar(sig._picked[0], start)
         self.assertGreater(bar, 0)
@@ -2931,10 +2938,7 @@ class KeptCardTest(Base):
         with mock.patch.object(lv.core, "skill_bar", side_effect=AssertionError("за сутки — один раз")):
             self.assertEqual(sig.bar(start), bar)
         self.assertEqual(sig.bar(start + lv.core.DAY_MS), 0.0, "другие сутки — 0")
-        btc = sig.btc()
-        self.assertEqual(len(btc), 170)
-        btc.clear()
-        self.assertEqual(len(sig.btc()), 170, "копия — свою не испортить")
+        self.assertEqual(len(sig._btc), 170, "цена BTC — для умения отбора по базе (сверка — свечи с Hyperliquid)")
 
     @staticmethod
     def positions(times: list[int], hold: int = 2 * 3_600_000, pnl: Callable[[int], float] = lambda i: 1 + i % 3) -> list[dict]:
@@ -2982,7 +2986,7 @@ class KeptCardTest(Base):
             px *= 1 + 0.002 * daily.get(d, 0.0) + 0.001 * (d % 3 - 1)
             btc[d] = (0, px)
         btc[start // day - 181] = (0, 1.0)   # до окна — не в счёт (иначе выброс в первые сутки)
-        tr.sig.btc = lambda: dict(btc)
+        tr._btc_day = lambda _s: dict(btc)   # type: ignore[method-assign]
         mine = {d: v for d, v in btc.items() if d >= start // day - 180}   # окно — с начала 180 дней
         sr, se, _e = lv.core.skill_one(daily, lv.core._skill_base(mine, start))
         self.assertNotEqual(round(sr, 3), round(lv.core.skill_one(daily, lv.core._skill_base({}, start))[0], 3))
@@ -3254,7 +3258,6 @@ class KeptCardTest(Base):
             tr = self.trader()
             tr._pick, tr.leaders = (start, {}, {}, 0), {"0xs": [1.0]}
             tr._profiles = {"0xs": prof} if prof is not None else {}
-            tr.sig.btc = lambda: {d: (0, 100.0) for d in range(start // day - 181, start // day)}
             tr.sig.bar = lambda _s: 0.0
             tr.hl = self.fake_hl({"0xs": good}, [])
             self.steps(tr, 6)
@@ -3338,6 +3341,55 @@ class KeptCardTest(Base):
         before[:] = []
         c, _tail = card(2600, 0, first=start - 100 * day)
         self.assertEqual((c["entries"], c["first"]), (0, start - 100 * day), "сделок в окне нет — возраст счёта из профиля")
+
+    def test_btc_from_hyperliquid(self) -> None:
+        """Цена BTC для умения сверки — с Hyperliquid (дневные свечи; правило
+        владельца 14.12.2026: «после сита все данные — именно с Hyperliquid»),
+        один запрос на сутки отбора; свечей нет или сбой — сверка ждёт, бюджет
+        выбран — не неудача."""
+        day, start = lv.core.DAY_MS, self.day
+        self.assertEqual(lv.hl_btc([{"t": 2 * day, "T": 3 * day - 1, "c": "100"}, {"t": 3 * day, "c": "101"}, {"t": 0, "c": "5"},
+                                    {"t": 4 * day, "c": "x"}, "мусор"]), {2: (3 * day - 1, 100.0), 3: (3 * day, 101.0)})
+        self.assertEqual(lv.hl_btc("мусор"), {})
+        tr = self.trader()
+        asked: list[dict] = []
+
+        def hl(q: dict) -> object:
+            asked.append(q)
+            return [{"t": d * day, "T": (d + 1) * day - 1, "c": str(100 + d % 7)} for d in range(start // day - 181, start // day)]
+        tr.hl = hl
+        got = KeptCardTest.REAL_BTC(tr, start)
+        self.assertEqual((len(got), got[start // day - 1], asked[0]["req"]),
+                         (181, ((start // day) * day - 1, 100.0 + (start // day - 1) % 7),
+                          {"coin": "BTC", "interval": "1d", "startTime": start - 181 * day, "endTime": start - 1}))
+        KeptCardTest.REAL_BTC(tr, start)
+        self.assertEqual(len(asked), 1, "на сутки отбора — один запрос")
+        tr.hl = mock.Mock(return_value=[])
+        with self.assertRaises(ValueError):
+            KeptCardTest.REAL_BTC(tr, start + day)
+        # Карточка: свечей нет — ждёт (страницы не теряются), бюджет — не неудача; есть — готова.
+        make_db(self.db, [])
+        tr = self.trader()
+        tr._pick, tr.leaders = (start, {}, {}, 0), {"0xs": [1.0]}
+        tr._profiles = {"0xs": {"perp": {"main": {"acct": 1000.0}}}}
+        fake = self.fake_hl({"0xs": self.positions([start - (i + 1) * 4 * day for i in range(40)])}, [])
+        errors = iter([lv.OkxError("hl_budget", "бюджет"), OSError("сеть")])
+
+        def btc(_self: lv.Trader, s: int) -> dict:
+            e = next(errors, None)
+            if e is not None:
+                raise e
+            return {d: (0, 100.0 + d % 5) for d in range(s // day - 181, s // day)}
+        with mock.patch.object(lv.Trader, "_btc_day", btc):
+            tr.hl = fake
+            self.steps(tr, 3)   # два окна и пополнения — свечей нет (бюджет)
+            self.assertNotIn("0xs", self.cards() if os.path.exists(os.path.join(self.dir, lv.CARDS_FILE)) else {})
+            self.assertEqual(tr._card_fail, {}, "бюджет выбран — не неудача")
+            self.steps(tr, 1)   # сбой — неудача, страницы целы
+            self.assertEqual(tr._card_fail, {("0xs", start): 1})
+            self.assertTrue(any("свечи BTC с Hyperliquid для сверки не получены" in x for x in self.logs))
+            self.steps(tr, 2)
+        self.assertEqual(self.cards()["0xs"]["v"], lv.CARD_V)
 
     def test_budget_refusal_is_not_a_failure_and_pace(self) -> None:
         """Бюджет Hyperliquid сервера выбран — не неответ (14.12.2026: три отказа

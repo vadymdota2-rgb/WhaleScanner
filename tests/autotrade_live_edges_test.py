@@ -1395,6 +1395,8 @@ class TraderCardTest(base.Base):
 
         def hl(payload: dict) -> Any:
             got = real(payload)
+            if payload.get("type") == "candleSnapshot":   # свечи BTC для сверки — как есть
+                return got
             if payload.get("dex"):
                 got["marginSummary"]["accountValue"] = "0.0"   # у площадки xyz — свой счёт
             for ap in got["assetPositions"]:
