@@ -2524,6 +2524,8 @@ class BitgetScenarioTest(base.Base):
         self.assertEqual((op["lev"], float(op["size"])), (5, 0.5),
                          "размер и запись — по правилам, как было (плечо правил — 5×): его плечо меняет только залог на бирже")
         self.assertTrue(any("плечо 5×, на бирже — его 10×" in str(e) for e in self.state()["events"]))
+        tr.positions = tr.okx.positions()   # залог на бирже — 1000 $ (у простого портфеля), не 50 000 / 5
+        self.assertEqual(len(tr.positions), 1)
         self.assertEqual(tr.op_margin(op), op["notional"] / 5, "маржа стойла — объём / плечо правил, не залог биржи")
         sim.px = 101_000.0
         self.his("0xt", "BTC", 0.5, 0.5, "A", 101_000.0)   # вышел
