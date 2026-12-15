@@ -43,6 +43,21 @@ import autotrade_live as lv  # noqa: E402
 SIEVE_REAL = dict(lv.core.SIEVE)   # сито службы — до подмены в проверках (Base: механика — на строгих порогах)
 
 T0 = 1_800_000_000_000
+
+
+def _no_ws() -> object:
+    raise OSError("WebSocket в тестах — без сети")
+
+
+_NO_NET = mock.patch.object(lv, "hl_ws_open", _no_ws)
+
+
+def setUpModule() -> None:   # служба в тестах в сеть не ходит: дверь WebSocket — отказ (наблюдатель — по опросу)
+    _NO_NET.start()
+
+
+def tearDownModule() -> None:
+    _NO_NET.stop()
 MIN = 60_000
 BOOK = object()   # Hyperliquid отвечает позициями из сделок трейдеров в сценарии (Base.his)
 
@@ -4081,6 +4096,7 @@ class AccountsTest(Base):
             with open(os.path.join(self.dir, "accounts", acc, "key.inbox"), "w", encoding="utf-8") as f:
                 json.dump(self.KEY, f)
         shared = lv.Shared(hl=self.hl)
+        shared.ws = lv.HlWatch(mock.Mock())
         acc = lv.Accounts(self.dir, lv.Signals(self.db), self.VAULT, clock=lambda: self.now, log=self.logs.append,
                           transport=self.ex, shared=shared, workers=4)
         self.addCleanup(acc.close)
@@ -4089,7 +4105,7 @@ class AccountsTest(Base):
         self.assertEqual(sorted(acc.traders), ids)
         self.assertTrue(all(t.okx.shared is shared for t in acc.traders.values()))
         self.assertTrue(all(t.hot is shared.hot and t.hl_fresh == shared.hl_fresh and t.last_trade is shared.last
-                            for t in acc.traders.values()),
+                            and t.ws is shared.ws and t.hl_after == shared.hl_after for t in acc.traders.values()),
                         "трейдеры с копиями, подтверждения и последние сделки — общие на все счета")
         hl_before = len(self.hl_calls)
         seen: set[str] = set()

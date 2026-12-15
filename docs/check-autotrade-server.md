@@ -39,7 +39,7 @@ export PYTHONDONTWRITEBYTECODE=1        # никакого __pycache__ в кат
 ## 1. Версии — дошёл ли автодеплой
 
 ```bash
-git -C ~/WhaleScanner log --oneline -1     # ожидается «Автоторговля: Bitget — только портфель элитного трейдера, обычный счёт удалён» или новее
+git -C ~/WhaleScanner log --oneline -1     # ожидается «Автоторговля: WebSocket Hyperliquid — сделки сохранённых трейдеров сразу» или новее
 git -C ~/WalletTracker log --oneline -1    # ожидается «Автоторговля: у сохранённых, прошедших сверку с Hyperliquid, — галочка и дата следующей» или новее
 systemctl show whale-autotrade -p ActiveEnterTimestamp   # служба перезапускается сама, когда меняется её код
 git -C ~/WhaleScanner log -1 --format=%ci -- tools/autotrade_live.py tools/autotrade_core.py
@@ -238,6 +238,11 @@ print("позиции бота (бумага, сторона, вход, объё
 sc = st.get("scan") or {}
 print("опрос:", f"в круге {sc.get('wallets')}, с открытыми копиями (каждые 30 с) {sc.get('hot')}, последний {str(sc.get('wallet'))[:10]}…",
       "ответил" if sc.get("ok") else "НЕ ОТВЕТИЛ", round((now - sc.get("at", now)) / 1000), "с назад")
+ws = sc.get("ws") or {}   # WebSocket Hyperliquid (раздел 178): нет ключа — служба старее выката 15.12.2026
+print("WebSocket:", "на связи" if ws.get("on") else "НЕТ СВЯЗИ", "| подписан на сделки:", ws.get("users"), "трейдеров",
+      "| на связи с", round((now - ws.get("since", now)) / 60000) if ws.get("since") else "—", "мин",
+      "| последняя сделка трейдера:", round((now - ws["event"]) / 60000) if ws.get("event") else "—", "мин назад",
+      "| ошибка:", ws.get("err") or "нет")
 print("ордер входа ждёт:", st.get("entering") or "нет")
 print("своя без записи:", st.get("own_unknown") or "нет")
 print("рынок закрыт ключу:", st.get("market_block") or "нет")
@@ -257,6 +262,7 @@ tail -n 15 "$D/live/trades.jsonl" 2>/dev/null   # закрытые сделки:
 journalctl -u whale-autotrade --since "-6 hour" --no-pager | grep -v -iE 'key|secret|pass' \
   | grep -iE 'сбой|ошибк|не принят|отказ|traceback|error' | tail -n 20
 # Защиты, которые должны срабатывать редко: каждая строка — доложить с временем.
+journalctl -u whale-autotrade --since "-24 hour" --no-pager | grep -E 'WebSocket Hyperliquid' | tail -n 10   # связь, обрывы, отказы — дословно
 grep -hE 'Hyperliquid не отвечает|снова отвечает|другой размер контракта|позиция меньше записи бота|своя позиция без записи|не принимаю|стоп-кран|ответ на ордер не получен|не сверена|сопровождение не удалось|повторный запрос — позиция есть' \
   "$D/live/live.log" "$D"/accounts/*/live/live.log 2>/dev/null | tail -n 30
 ```
@@ -746,6 +752,7 @@ rm -rf "$T"
    сами ключи и содержимое хранилища не открывать и не выводить.
 9. Права на файлы модуля (шаг 8а): состояние и ключи — 600, входящий ключ
    не висит; учёт бюджетов открывается API.
-10. Bitget — портфель элитного трейдера (шаг 4з): подключён ли, жив ли, старый каталог `bitget` и его позиции,
+10. WebSocket Hyperliquid (шаг 4а, строка «WebSocket»): на связи ли, на скольких трейдеров подписан, последняя сделка; строки журнала «WebSocket Hyperliquid» — дословно.
+11. Bitget — портфель элитного трейдера (шаг 4з): подключён ли, жив ли, старый каталог `bitget` и его позиции,
     капитал, позиции, ошибка; дословно — каждая строка отказа Bitget.
-11. Что не так — отдельным списком, с точной строкой из журнала.
+12. Что не так — отдельным списком, с точной строкой из журнала.

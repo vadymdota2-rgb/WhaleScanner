@@ -31,8 +31,9 @@ STD = {"__future__", "collections.abc", "contextlib", "decimal", "json", "math",
 # Только стандартная библиотека и только то, что нужно каждому файлу.
 IMPORTS = {
     # bisect — капитал трейдера на время сделки из истории (card_capital, 12.12.2026).
+    # socket — WebSocket Hyperliquid (15.12.2026: звонок «трейдер торговал»): только hl_ws_open, ниже.
     "live": STD | {"argparse", "autotrade_core", "base64", "bisect", "concurrent.futures", "datetime", "functools", "gc",
-                   "hashlib", "hmac", "http.client", "shutil", "sqlite3", "sys", "threading", "urllib.error",
+                   "hashlib", "hmac", "http.client", "shutil", "socket", "sqlite3", "sys", "threading", "urllib.error",
                    "urllib.parse", "urllib.request"},
     "core": STD | {"fcntl", "sqlite3", "ssl", "statistics", "urllib.request"},
 }
@@ -144,14 +145,50 @@ class NetworkTest(unittest.TestCase):
         core_doors = [n.lineno for n in ast.walk(tree("core")) if isinstance(n, ast.Attribute) and n.attr == "open"
                       and not (isinstance(n.value, ast.Name) and n.value.id == "os")]   # os.open — файл учёта
         self.assertEqual(core_doors, [], "ядро в сеть не ходит")
+        # Вторая дверь — одна: WebSocket Hyperliquid (urllib его не умеет), 15.12.2026.
+        doors = {"live": [("hl_ws_open", "create_connection")], "core": []}
         for name in FILES:
             raw = [(w, n.attr) for n, w in owned(tree(name)) if isinstance(n, ast.Attribute)
-                   and n.attr in ("urlopen", "urlretrieve", "create_connection", "getaddrinfo", "socket")]
-            self.assertEqual(raw, [], f"{name}: сеть мимо «открывалки»")
+                   and n.attr in ("urlopen", "urlretrieve", "create_connection", "getaddrinfo", "socket", "wrap_socket",
+                                  "socketpair", "fromfd")]
+            self.assertEqual([r for r in raw if r[1] != "wrap_socket"], doors[name], f"{name}: сеть мимо «открывалки»")
+            self.assertEqual({w for w, a in raw if a == "wrap_socket"}, {"hl_ws_open"} if name == "live" else set())
+            sock = {w for n, w in owned(tree(name)) if isinstance(n, ast.Name) and n.id == "socket"}
+            self.assertEqual(sock, {"hl_ws_open"} if name == "live" else set(), f"{name}: socket — только в hl_ws_open")
         body = inspect.getsource(lv.http_transport)
         self.assertLess(body.index("if not url.startswith("), body.index("_OPENER.open("), "адрес — до запроса")
         self.assertEqual(inspect.getsource(lv.hl_info).count("_OPENER.open(req"), 1)
         self.assertIn("urllib.request.Request(HL_INFO,", inspect.getsource(lv.hl_info), "Hyperliquid — только свой адрес")
+
+    def test_websocket_door_is_hyperliquid_only_and_strict(self) -> None:
+        # WebSocket — тот же адрес, что у запросов Hyperliquid (нового адреса нет), порт 443,
+        # TLS — core.tls_context (не старше 1.2, сертификат и имя проверяются), имя — тот же адрес.
+        self.assertEqual(lv.HL_HOST, "api.hyperliquid.xyz")
+        self.assertIn(lv.HL_HOST, HOSTS)
+        body = inspect.getsource(lv.hl_ws_open)
+        self.assertIn("socket.create_connection((HL_HOST, 443), timeout=15)", body)
+        self.assertIn("core.tls_context().wrap_socket(raw, server_hostname=HL_HOST)", body)
+        seen: dict[str, object] = {}
+
+        class Ctx:
+            def wrap_socket(self, raw: object, server_hostname: str) -> str:
+                seen["wrap"] = (raw, server_hostname)
+                return "tls"
+        raw = mock.Mock()
+        with mock.patch.object(lv.socket, "create_connection", return_value=raw) as conn, \
+                mock.patch.object(core, "tls_context", return_value=Ctx()):
+            self.assertEqual(lv.hl_ws_open(), "tls")
+        conn.assert_called_once_with(("api.hyperliquid.xyz", 443), timeout=15)
+        self.assertEqual(seen["wrap"], (raw, "api.hyperliquid.xyz"))
+
+        class Bad:
+            def wrap_socket(self, raw: object, server_hostname: str) -> str:
+                raise ssl.SSLError("чужой сертификат")
+        raw = mock.Mock()
+        with mock.patch.object(lv.socket, "create_connection", return_value=raw), \
+                mock.patch.object(core, "tls_context", return_value=Bad()), self.assertRaises(ssl.SSLError):
+            lv.hl_ws_open()
+        raw.close.assert_called_once_with()   # TLS не сошёлся — сокет закрыт, не висит
 
     def test_openers_are_direct_and_strict(self) -> None:
         # Прокси из окружения не берётся: «открывалка» собрана заново с

@@ -7,6 +7,7 @@
 
     python3 tests/autotrade_live_edges_test.py
 """
+import base64
 import http.client
 import io
 import json
@@ -28,6 +29,21 @@ import autotrade_live as lv  # noqa: E402
 import autotrade_live_test as base  # noqa: E402 — общие поддельные биржа и Hyperliquid (модулем: их тесты здесь не повторяются)
 
 MIN = base.MIN
+
+
+def _no_ws() -> object:
+    raise OSError("WebSocket в тестах — без сети")
+
+
+_NO_NET = mock.patch.object(lv, "hl_ws_open", _no_ws)
+
+
+def setUpModule() -> None:   # служба в тестах в сеть не ходит: дверь WebSocket — отказ (наблюдатель — по опросу)
+    _NO_NET.start()
+
+
+def tearDownModule() -> None:
+    _NO_NET.stop()
 
 
 class Reply(io.BytesIO):
@@ -382,6 +398,7 @@ class OwnerAndMainTest(base.Base):
 
     def test_owner_key_refused_and_without_friends(self) -> None:
         sh = lv.Shared(hl=self.hl)
+        sh.ws = lv.HlWatch(mock.Mock())
         with mock.patch.dict(os.environ, self.KEYS), \
                 mock.patch.object(lv.Okx, "detect", side_effect=lv.OkxError("50111", "ключ не тот")):
             self.assertIsNone(lv.owner_trader(self.dir, lv.Signals(self.db), sh))
@@ -393,6 +410,8 @@ class OwnerAndMainTest(base.Base):
         self.assertEqual(tr.st["uid"] if tr is not None else None, "7")
         self.assertIs(getattr(tr, "hot", None), sh.hot, "трейдеры с копиями — общие со счетами друзей")
         self.assertEqual(getattr(tr, "hl_fresh", None), sh.hl_fresh)
+        self.assertIs(getattr(tr, "ws", None), sh.ws, "звонок WebSocket — один на все счета")
+        self.assertEqual(getattr(tr, "hl_after", None), sh.hl_after)
 
     def test_main_loop_survives_every_failure(self) -> None:
         """Главный цикл: своего трейдера нет — повтор через минуту (строки — в
@@ -2383,6 +2402,7 @@ class BitgetPortfolioTest(base.Base):
 
     def test_bitget_trader_from_env(self) -> None:
         sh = lv.Shared(hl=self.hl)
+        sh.ws = lv.HlWatch(mock.Mock())
         sig = lv.Signals(self.db)
         self.assertIsNone(lv.bitget_trader(self.dir, sig, sh, env={"BITGET_API_KEY": "k", "BITGET_DEMO": "1"}))
         self.assertFalse(os.path.exists(os.path.join(self.dir, lv.BITGET_DIR)), "ключа портфеля нет — не подключали (обычного Bitget нет)")
@@ -2401,6 +2421,7 @@ class BitgetPortfolioTest(base.Base):
         if tr is None:
             self.fail("ключ принят — трейдер есть")
         self.assertIsInstance(tr.okx, lv.Bitget)
+        self.assertEqual((tr.ws, tr.hl_after), (sh.ws, sh.hl_after), "звонок WebSocket — общий и у Bitget")
         self.assertEqual((tr.okx.simulated, tr.st["venue"], tr.st["error"], tr.kept is kept, tr.snap, list(tr.instr), tr.switch),
                          (False, "Bitget", "", True, False, ["BTC-USDT-SWAP"], os.path.join(self.dir, lv.BITGET_DIR, "switch.json")))
         self.assertFalse(tr.is_on(), "по умолчанию — выключен")
@@ -2551,6 +2572,478 @@ class BitgetScenarioTest(base.Base):
         tr.step()
         lev = [b["leverage"] for path, b in sim.posts if path == "/api/v3/account/set-leverage"]
         self.assertEqual(lev, [str(lv.core.ISO_MAX_LEV)], "его плеча нет — плечо правил")
+
+
+class WsSock:
+    """Поддельное TLS-соединение WebSocket: inbox — что «пришло» от
+    Hyperliquid по порядку (байты или исключение; пусто — тайм-аут чтения),
+    sent — что ушло (по вызову sendall)."""
+
+    def __init__(self, *inbox: bytes | Exception) -> None:
+        self.inbox = list(inbox)
+        self.sent: list[bytes] = []
+        self.timeouts: list[float] = []
+        self.closed = 0
+        self.send_err: Exception | None = None
+        self.close_err: Exception | None = None
+
+    def settimeout(self, t: float) -> None:
+        self.timeouts.append(t)
+
+    def sendall(self, b: bytes) -> None:
+        if self.send_err is not None and self.sent:
+            raise self.send_err
+        self.sent.append(bytes(b))
+
+    def recv(self, _n: int) -> bytes:
+        if not self.inbox:
+            raise TimeoutError("timed out")
+        x = self.inbox.pop(0)
+        if isinstance(x, Exception):
+            raise x
+        return x
+
+    def close(self) -> None:
+        self.closed += 1
+        if self.close_err is not None:
+            raise self.close_err
+
+
+WS_KEY = base64.b64encode(bytes(16)).decode()   # rand — нули: ключ рукопожатия известен заранее
+WS_HEAD = ("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+           f"Sec-WebSocket-Accept: {lv.ws_accept(WS_KEY)}\r\n\r\n").encode()
+
+
+def srv(op: int, data: bytes = b"", fin: bool = True) -> bytes:
+    """Кадр Hyperliquid (сервер — без маски)."""
+    n = len(data)
+    size = bytes([n]) if n < 126 else bytes([126]) + n.to_bytes(2, "big") if n < 1 << 16 else bytes([127]) + n.to_bytes(8, "big")
+    return bytes([(0x80 if fin else 0) | op]) + size + data
+
+
+def srv_json(obj: object, fin: bool = True) -> bytes:
+    return srv(1, json.dumps(obj).encode(), fin)
+
+
+def fills(user: str, n: int = 1, snapshot: bool | None = None) -> bytes:
+    d: dict = {"user": user, "fills": [{"coin": "BTC", "px": "100", "sz": "1"}] * n}
+    if snapshot is not None:
+        d["isSnapshot"] = snapshot
+    return srv_json({"channel": "userFills", "data": d})
+
+
+def client(frame: bytes) -> tuple[int, bool, bytes]:
+    """Кадр клиента → (код, последний ли, данные без маски); маска обязательна."""
+    b0, b1 = frame[0], frame[1]
+    if not b1 & 0x80:
+        raise AssertionError("клиент обязан маскировать")
+    n, at = b1 & 0x7F, 2
+    if n == 126:
+        n, at = int.from_bytes(frame[2:4], "big"), 4
+    elif n == 127:
+        n, at = int.from_bytes(frame[2:10], "big"), 10
+    mask = frame[at:at + 4]
+    data = bytes(b ^ mask[i % 4] for i, b in enumerate(frame[at + 4:at + 4 + n]))
+    if len(frame) != at + 4 + n:
+        raise AssertionError("в кадре лишнее или не хватает")
+    return b0 & 0x0F, bool(b0 & 0x80), data
+
+
+class WsFrameTest(unittest.TestCase):
+    """Кадры WebSocket (RFC 6455): свои — с маской и тремя видами длины;
+    чужие — по правилам, частями, с пределом размера."""
+
+    def test_client_frames_roundtrip(self) -> None:
+        for n in (0, 125, 126, 65535, 65536):
+            data = bytes(i % 251 for i in range(n))
+            fr = lv.ws_frame(1, data, b"\x01\x02\x03\x04")
+            self.assertEqual(client(fr), (1, True, data), n)
+        self.assertEqual(lv.ws_frame(10, b"x", b"\x00\x00\x00\x00")[:2], b"\x8a\x81", "pong, длина 1, маска есть")
+
+    def test_server_frames(self) -> None:
+        buf = bytearray()
+        self.assertIsNone(lv.ws_take(buf, 100), "пусто — кадра нет")
+        buf += srv(1, b"hi")[:1]
+        self.assertIsNone(lv.ws_take(buf, 100), "один байт — ждём")
+        buf[:] = srv(1, b"hi") + srv(9, b"p", fin=False)
+        self.assertEqual(lv.ws_take(buf, 100), (1, True, b"hi"))
+        self.assertEqual(lv.ws_take(buf, 100), (9, False, b"p"))
+        self.assertEqual(buf, bytearray(), "забранные кадры — из буфера вон")
+        big = bytes(300)
+        whole = srv(1, big)
+        buf[:] = whole[:3]
+        self.assertIsNone(lv.ws_take(buf, 1000), "длина в 2 байта — ещё не дошла")
+        buf[:] = whole[:100]
+        self.assertIsNone(lv.ws_take(buf, 1000), "данные — не целиком")
+        self.assertEqual(len(buf), 100, "неполный кадр — остаётся")
+        buf[:] = whole
+        self.assertEqual(lv.ws_take(buf, 300), (1, True, big), "ровно предел — можно")
+        huge = srv(2, bytes(70_000))
+        buf[:] = huge[:9]
+        self.assertIsNone(lv.ws_take(buf, 100_000), "длина в 8 байт — ещё не дошла")
+        buf[:] = huge
+        self.assertEqual(lv.ws_take(buf, 100_000), (2, True, bytes(70_000)))
+        for bad, why in ((srv(1, big), "больше предела"), (b"\x81\x82abcdxy", "с маской"), (b"\xc1\x00", "RSV1"),
+                         (b"\xa1\x00", "RSV2"), (b"\x91\x00", "RSV3")):
+            buf[:] = bad
+            with self.assertRaises(ValueError, msg=why):
+                lv.ws_take(buf, 299)
+
+    def test_accept_key(self) -> None:
+        # Пример из RFC 6455, раздел 1.3.
+        self.assertEqual(lv.ws_accept("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+
+
+class HlWatchTest(unittest.TestCase):
+    """Звонок «трейдер торговал» (правило владельца 15.12.2026): одно
+    соединение, подписка на сделки до 10 кошельков, сделка — счётчик и
+    будильник; обрыв, молчание, кадр не по правилам — заново, по нарастающей."""
+
+    def setUp(self) -> None:
+        self.t = 1000.0
+        self.logs: list[str] = []
+        self.socks: list[WsSock | Exception] = []
+
+    def watch(self, *socks: WsSock | Exception) -> lv.HlWatch:
+        self.socks = list(socks)
+
+        def connect() -> WsSock:
+            s = self.socks.pop(0)
+            if isinstance(s, Exception):
+                raise s
+            return s
+        return lv.HlWatch(connect, clock=lambda: self.t, wall=lambda: int(self.t * 1000), rand=bytes,
+                          log=self.logs.append)
+
+    def sent(self, sock: WsSock) -> list[object]:
+        """Что ушло после рукопожатия: сообщения JSON, pong — ('pong', данные)."""
+        out: list[object] = []
+        for fr in sock.sent[1:]:
+            op, fin, data = client(fr)
+            self.assertTrue(fin)
+            out.append(json.loads(data) if op == 1 else ("pong", data))
+        sock.sent[1:] = []
+        return out
+
+    def test_subscribe_events_and_wake(self) -> None:
+        sock = WsSock(WS_HEAD + fills("0xa", snapshot=True) + srv(9, b"hs"))   # хвост рукопожатия — разобрать сразу
+        w = self.watch(sock)
+        w.want(["0xb", "0xa", "0xb"])
+        self.assertEqual(w.status(), {"on": False, "users": 0, "since": 0, "event": 0, "err": ""})
+        self.assertEqual(w.pump(), 0.0)
+        hand = sock.sent[0].decode()
+        self.assertTrue(hand.startswith("GET /ws HTTP/1.1\r\nHost: api.hyperliquid.xyz\r\nUpgrade: websocket\r\n"), hand)
+        self.assertIn(f"Sec-WebSocket-Key: {WS_KEY}\r\nSec-WebSocket-Version: 13\r\n", hand)
+        self.assertEqual(sock.timeouts, [15, lv.HL_WS_WAIT_SEC], "рукопожатие — 15 с, потом чтение по секунде")
+        self.assertEqual(self.sent(sock), [{"method": "subscribe", "subscription": {"type": "userFills", "user": "0xa"}},
+                                           {"method": "subscribe", "subscription": {"type": "userFills", "user": "0xb"}},
+                                           ("pong", b"hs")], "кадры, пришедшие с ответом на рукопожатие, — сразу")
+        self.assertEqual(w.events(), {}, "снимок при подписке — не сделка")
+        self.assertEqual(w.status(), {"on": True, "users": 2, "since": 1_000_000, "event": 0, "err": ""})
+        self.assertEqual(self.logs, ["WebSocket Hyperliquid на связи — сделки сохранённых трейдеров видны сразу"])
+        # Сделка 0xa (адрес — в любом регистре): счётчик и будильник через WS_SETTLE_SEC.
+        sock.inbox.append(fills("0xA", n=3, snapshot=False))
+        w.pump()
+        self.assertEqual(w.events(), {"0xa": (1, 1000.0)})
+        self.assertEqual(w.status()["event"], 1_000_000)
+        self.t += lv.WS_SETTLE_SEC - 0.5
+        w.pump()
+        self.assertFalse(w.wake.is_set(), "серия исполнений ещё идёт — не будим")
+        self.t += 0.5
+        w.pump()
+        self.assertTrue(w.wake.is_set(), "через WS_SETTLE_SEC — будим главный цикл")
+        w.wake.clear()
+        # Две сделки подряд — будильник по первой; ping сервера — pong с теми же данными.
+        sock.inbox += [fills("0xb") + srv(9, b"hb") + srv(10), fills("0xa")]
+        w.pump()
+        self.t += 0.5
+        w.pump()
+        self.assertEqual(w.events(), {"0xa": (2, 1002.0), "0xb": (1, 1001.5)})
+        self.assertEqual(self.sent(sock), [("pong", b"hb")])
+        self.t += lv.WS_SETTLE_SEC - 0.5
+        w.pump()
+        self.assertTrue(w.wake.is_set(), "по первой из двух")
+        # Сообщение из двух кадров (продолжение — код 0) — одно.
+        msg = json.dumps({"channel": "userFills", "data": {"user": "0xb", "fills": [{}]}}).encode()
+        sock.inbox.append(srv(1, msg[:10], fin=False) + srv(0, msg[10:]))
+        w.pump()
+        self.assertEqual(w.events()["0xb"][0], 2)
+        # Не сделки: не JSON, не объект, чужой канал, не подписан, пусто, мусор; двоичный кадр.
+        junk = [srv(1, b"{not json"), srv_json([1, 2]), srv_json({"channel": "pong"}), fills("0xc"),
+                srv_json({"channel": "userFills", "data": {"user": "0xa", "fills": []}}),
+                srv_json({"channel": "userFills", "data": {"user": 5, "fills": [{}]}}),
+                srv_json({"channel": "userFills", "data": {"user": "0xa", "fills": {"x": 1}}}),
+                srv_json({"channel": "userFills", "data": [1]}), srv(2, b"\x00")]
+        sock.inbox.append(b"".join(junk))
+        before = w.events()
+        w.pump()
+        self.assertEqual(w.events(), before)
+        # Отказ Hyperliquid — в журнал по разу.
+        err = srv_json({"channel": "error", "data": "Cannot track more than 10 total users."})
+        sock.inbox.append(err + err)
+        w.pump()
+        self.assertEqual(self.logs[-1], "WebSocket Hyperliquid: отказ — Cannot track more than 10 total users.")
+        self.assertEqual(sum("отказ" in x for x in self.logs), 1)
+        # ping — раз в HL_WS_PING_SEC.
+        self.t = w._ping + lv.HL_WS_PING_SEC - 1
+        w.pump()
+        self.assertEqual(self.sent(sock), [])
+        self.t += 1
+        w.pump()
+        self.assertEqual(self.sent(sock), [{"method": "ping"}])
+        # Кого слушать — поменялся: лишних — отписать, их сделки — забыть; больше 10 — первые 10.
+        w.want(["0xb", "0xd"])
+        w.pump()
+        self.assertEqual(self.sent(sock), [{"method": "unsubscribe", "subscription": {"type": "userFills", "user": "0xa"}},
+                                           {"method": "subscribe", "subscription": {"type": "userFills", "user": "0xd"}}])
+        self.assertEqual(set(w.events()), {"0xb"})
+        w.want([f"0x{i:02d}" for i in range(15)])
+        w.pump()
+        self.assertEqual(w.status()["users"], lv.HL_WS_USERS, "Hyperliquid: не больше 10 кошельков на адрес")
+        self.assertNotIn("0x10", {m["subscription"]["user"] for m in self.sent(sock) if isinstance(m, dict)})
+
+    def test_refusals_and_retry(self) -> None:
+        bad_status = WsSock(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+        bad_key = WsSock(WS_HEAD.replace(lv.ws_accept(WS_KEY).encode(), b"x" * 28))
+        no_upgrade = WsSock(WS_HEAD.replace(b"Upgrade: websocket", b"Upgrade: h2c"))
+        closed = WsSock(b"HTTP/1.1 101", b"")
+        long_head = WsSock(*[b"x" * 4096] * 5)
+        good = WsSock(WS_HEAD[:20], WS_HEAD[20:])
+        w = self.watch(OSError("нет сети"), bad_status, bad_key, no_upgrade, closed, long_head, good)
+        self.assertEqual(w.pump(), lv.HL_WS_WAIT_SEC)
+        st = w.status()
+        self.assertEqual((st["on"], st["err"]), (False, "нет сети"))
+        self.assertEqual(self.logs, ["WebSocket Hyperliquid: нет связи — нет сети; сделки трейдеров — по опросу, переподключение"])
+        self.t += 1.5
+        self.assertEqual(w.pump(), 0.5, "до повтора — ждём (2 с после первого сбоя)")
+        waits, errs = [], []
+        for s in (bad_status, bad_key, no_upgrade, closed, long_head):
+            self.t = w._retry_at
+            self.assertEqual(w.pump(), lv.HL_WS_WAIT_SEC)
+            waits.append(w._retry_at - self.t)
+            errs.append(w.status()["err"])
+            self.assertEqual(s.closed, 1, "соединение после отказа — закрыто")
+            self.assertFalse(w.status()["on"])
+        self.assertEqual(waits, [4, 8, 16, 32, 60], "повторы — по нарастающей, не реже раза в минуту")
+        self.assertEqual(errs[:3], ["WebSocket: Hyperliquid не принял — HTTP/1.1 403 Forbidden"]
+                         + ["WebSocket: Hyperliquid не принял — HTTP/1.1 101 Switching Protocols"] * 2)
+        self.assertEqual(errs[3:], ["WebSocket: соединение закрыто до ответа", "WebSocket: ответ на рукопожатие слишком длинный"])
+        self.assertEqual(len(self.logs), 1, "о сбоях подряд — одна строка")
+        self.t = w._retry_at
+        self.assertEqual(w.pump(), 0.0)
+        self.assertTrue(w.status()["on"], "ответ частями — рукопожатие собрано")
+        self.assertEqual(self.logs[-1], "WebSocket Hyperliquid на связи — сделки сохранённых трейдеров видны сразу"
+                                        " (после 6 неудачных попыток)")
+        self.assertEqual(w._fails, 0)
+
+    def test_drops(self) -> None:
+        # Каждый обрыв: соединение закрыто, подписки забыты, переподключение — по сроку.
+        cases = [(b"", "закрыл соединение"), (srv(8, b"\x03\xe8"), "кадр close"), (b"\x81\x85mask!", "не по правилам"),
+                 (OSError("reset"), "reset")]
+        for got, why in cases:
+            sock = WsSock(WS_HEAD, TimeoutError("timed out"), got)
+            w = self.watch(sock)
+            w.want(["0xa"])
+            w.pump()
+            self.assertTrue(w.status()["on"])
+            w.pump()
+            st = w.status()
+            self.assertEqual((st["on"], st["users"], sock.closed), (False, 0, 1), why)
+            self.assertIn(why, st["err"])
+            self.assertEqual(w._subs, set())
+        # Молчание дольше HL_WS_SILENT_SEC (даже на ping) — соединение мёртвое.
+        sock = WsSock(WS_HEAD)
+        w = self.watch(sock, WsSock(WS_HEAD))
+        w.pump()
+        self.t += lv.HL_WS_SILENT_SEC
+        w.pump()
+        self.assertTrue(w.status()["on"], "ровно предел — ещё живо")
+        self.t += 1
+        w.pump()
+        self.assertIn("молчит", w.status()["err"])
+        # Сообщение частями больше предела — обрыв; не отправилось — обрыв; закрыть не вышло — всё равно забыто.
+        with mock.patch.object(lv, "HL_WS_MAX", 10):
+            sock = WsSock(WS_HEAD, TimeoutError("timed out"), srv(1, b"0123456789", fin=False) + srv(0, b"x"))
+            w = self.watch(sock)
+            w.pump()
+            w.pump()
+            self.assertIn("сообщение больше предела", w.status()["err"])
+        sock = WsSock(WS_HEAD)
+        sock.send_err, sock.close_err = OSError("broken pipe"), OSError("уже закрыт")
+        w = self.watch(sock)
+        w.want(["0xa"])
+        w.pump()
+        self.assertEqual((w.status()["err"], w._sock), ("broken pipe", None))
+
+    def test_run_and_nap(self) -> None:
+        sock = WsSock(WS_HEAD)
+        w = self.watch(OSError("нет сети"), sock)
+
+        class Stop:
+            def __init__(self) -> None:
+                self.left, self.waits = 2, []
+
+            def is_set(self) -> bool:
+                self.left -= 1
+                return self.left < 0
+
+            def wait(self, t: float) -> None:
+                self.waits.append(t)
+                tick.t = w._retry_at   # поток ждал — срок повтора пришёл
+        tick = self
+        stop = Stop()
+        w.run(stop)  # type: ignore[arg-type]
+        self.assertEqual(stop.waits, [lv.HL_WS_WAIT_SEC], "без связи — пауза; на связи — сразу дальше")
+        self.assertEqual(sock.closed, 1, "служба остановилась — соединение закрыто")
+        self.assertEqual((w.status()["on"], w.status()["err"]), (False, ""), "остановка — не сбой (ошибки нет: перед ней был на связи)")
+        # Пауза главного цикла: без связи — sleep; на связи — до звонка.
+        with mock.patch.object(lv.time, "sleep") as sleep:
+            w.state["on"] = False
+            w.nap(5)
+            sleep.assert_called_once_with(5)
+            w.state["on"] = True
+            w.wake.set()
+            w.nap(5)
+            self.assertFalse(w.wake.is_set(), "звонок разобран")
+            t0 = time.monotonic()
+            w.nap(0.05)
+            self.assertGreaterEqual(time.monotonic() - t0, 0.04, "звонка нет — ждём срок")
+            self.assertEqual(sleep.call_count, 1)
+
+
+class WsScanTest(base.Base):
+    """Звонок WebSocket в опросе (правило владельца 15.12.2026): сделка
+    трейдера — его позиция сразу, тем же разбором; ответ — не старше
+    сделки; серия исполнений — один раз; не чаще WS_GAP_SEC."""
+
+    class Stub:
+        def __init__(self) -> None:
+            self.t = 100.0
+            self.ev: dict[str, tuple[int, float]] = {}
+            self.wanted: list[str] = []
+
+        def clock(self) -> float:
+            return self.t
+
+        def want(self, wallets: list[str]) -> None:
+            self.wanted = list(wallets)
+
+        def events(self) -> dict[str, tuple[int, float]]:
+            return dict(self.ev)
+
+        def status(self) -> dict:
+            return {"on": True, "users": 2, "since": 1, "event": 2, "err": ""}
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.tr = self.go()
+        self.tr.leaders = {"0xt": [10.0, 10.0, 0.0], "0xu": [10.0, 10.0, 0.0]}
+        self.tr.scan_pos = {"0xt": {}, "0xu": {}}
+        self.ws = self.Stub()
+        self.tr.ws = self.ws  # type: ignore[assignment]
+        self.after: list[tuple[str, float]] = []
+
+        def after(p: dict, t: float) -> object:
+            self.after.append((p["user"], t))
+            return self.hl(p)
+        self.tr.hl_after = after
+        self.book = {}
+        p = mock.patch.object(lv, "SCAN_SEC", 10**9)   # круг — один раз, в первом опросе: сигнал — только по звонку
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_fill_brings_position_now(self) -> None:
+        tr, ws = self.tr, self.ws
+        tr.st["opens"] = [{"inst": "BTC-USDT-SWAP", "copy": {"wallet": "0xt"}}]
+        tr.hot_at["0xt"] = self.now   # с копией — опрошен только что
+        lv.Trader.scan(tr)
+        self.assertEqual(ws.wanted, ["0xt", "0xu"], "слушать — сначала с копиями, потом остальных")
+        self.assertEqual(tr.st["scan"]["ws"], ws.status(), "состояние WebSocket — во вкладку")
+        self.assertEqual(self.after, [])
+        # 0xu открыл позицию; сделка — 1 с назад: серия исполнений ещё может идти — позже.
+        self.book = {"0xu": {"ETH": [1.0, 3000.0, 10]}}
+        self.book_acct = {"0xu": 20_000.0}
+        ws.ev = {"0xu": (1, ws.t - lv.WS_SETTLE_SEC + 0.5)}
+        self.hl_calls.clear()
+        self.assertEqual(lv.Trader.scan(tr), [], "круга нет, звонок — рано: сигнала нет")
+        self.assertEqual((self.after, self.hl_calls), ([], []))
+        ws.t += 0.5
+        self.hl_calls.clear()
+        got = lv.Trader.scan(tr)
+        at = ws.ev["0xu"][1]
+        self.assertEqual(self.after, [("0xu", at), ("0xu", at)], "обе площадки — ответ не старше сделки")
+        self.assertEqual([(s["wallet"], s["coin"]) for s in got if s["wallet"] == "0xu"], [("0xu", "ETH")],
+                         "новая позиция — сигнал сразу, не через круг")
+        self.assertEqual(tr.ws_seen, {"0xu": 1})
+        # Та же сделка — второй раз не разбираем; новая — не раньше WS_GAP_SEC.
+        self.after.clear()
+        lv.Trader.scan(tr)
+        self.assertEqual(self.after, [])
+        ws.ev["0xu"] = (2, ws.t - lv.WS_SETTLE_SEC)
+        lv.Trader.scan(tr)
+        self.assertEqual(self.after, [], "позицию по звонку брали только что — ждём WS_GAP_SEC")
+        ws.t += lv.WS_GAP_SEC
+        lv.Trader.scan(tr)
+        self.assertEqual([u for u, _ in self.after], ["0xu", "0xu"], "через WS_GAP_SEC — снова")
+        # Сделка трейдера с копией — его позиция сразу, и опрос «раз в 30 с» считает от неё.
+        self.after.clear()
+        self.now += 1000
+        ws.ev["0xt"] = (1, ws.t - lv.WS_SETTLE_SEC)
+        self.hl_calls.clear()
+        lv.Trader.scan(tr)
+        self.assertEqual([u for u, _ in self.after], ["0xt", "0xt"])
+        self.assertEqual(tr.hot_at["0xt"], self.now)
+        # Ушёл из сохранённых и без копий — его сделки не разбираем, память о нём — вон.
+        self.after.clear()
+        tr.st["opens"] = []
+        tr.hot = lv.Hot()
+        tr.leaders = {"0xt": [10.0, 10.0, 0.0]}
+        ws.t += lv.WS_GAP_SEC
+        ws.ev["0xu"] = (5, ws.t - lv.WS_SETTLE_SEC)
+        lv.Trader.scan(tr)
+        self.assertEqual(self.after, [])
+        self.assertEqual((set(tr.ws_seen), set(tr.ws_at)), ({"0xt"}, {"0xt"}))
+        self.assertEqual(ws.wanted, ["0xt"])
+
+    def test_listen_copies_first(self) -> None:
+        tr, ws = self.tr, self.ws
+        tr.leaders = {"0xa": [10.0, 10.0, 0.0], "0xt": [10.0, 10.0, 0.0], "0xz": [10.0, 10.0, 0.0]}
+        tr.st["opens"] = [{"inst": "BTC-USDT-SWAP", "copy": {"wallet": "0xt"}}]
+        lv.Trader.scan(tr)
+        self.assertEqual(ws.wanted, ["0xt", "0xa", "0xz"], "сверх 10 кошельков отрезаются последние — копии не теряем")
+
+    def test_no_watch_no_change(self) -> None:
+        tr = self.tr
+        tr.ws = None
+        self.assertEqual(tr._ws_scan(frozenset(), self.now), [])
+        own = lv.Trader(tr.okx, tr.sig, self.dir, clock=lambda: self.now, hl=self.hl)
+        self.hl_calls.clear()
+        own.hl_after({"type": "clearinghouseState", "user": "0xu"}, 5.0)
+        self.assertEqual([c["user"] for c in self.hl_calls], ["0xu"], "свой счёт без общих — просто запрос")
+
+    def test_shared_answer_after_fill(self) -> None:
+        t = [0.0]
+        n = [0]
+
+        def hl(_p: dict) -> dict:
+            n[0] += 1
+            if n[0] == 3:
+                raise lv.OkxError("net", "сеть")
+            return {"n": n[0]}
+        sh = lv.Shared(hl=hl, clock=lambda: t[0])
+        p = {"type": "clearinghouseState", "user": "0xt"}
+        self.assertEqual(sh.hl(p), {"n": 1})
+        t[0] = 2.0
+        self.assertEqual(sh.hl_after(p, 1.0), {"n": 2}, "ответ из памяти — до сделки: заново")
+        self.assertEqual(sh.hl_after(p, 1.5), {"n": 2}, "после сделки — из памяти (другим счетам — тот же)")
+        self.assertEqual(sh.hl(p), {"n": 2})
+        t[0] = 3.0
+        with self.assertRaises(lv.OkxError):
+            sh.hl_after(p, 2.5)
+        with self.assertRaises(lv.OkxError):
+            sh.hl_after(p, 2.9)   # отказ после сделки — помним (SHARED_ERR_SEC): не повторяем всем счетом
+        t[0] = 3.5
+        self.assertEqual(sh.hl_after(p, 3.2), {"n": 4}, "отказ — до сделки: спрашиваем снова")
 
 
 if __name__ == "__main__":

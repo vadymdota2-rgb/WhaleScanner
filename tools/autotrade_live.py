@@ -39,6 +39,12 @@
   05.12; было два в минуту;
   основная площадка и xyz). База бота (только чтение) — лишь для отбора
   трейдеров;
+- WebSocket Hyperliquid (15.12: «переводи автоторговлю на WebSocket»): подписка
+  на сделки до 10 сохранённых (HL_WS_USERS; сначала с открытыми копиями) —
+  его сделка, и через 1,5 с (WS_SETTLE_SEC) его позиция берётся тем же
+  запросом, что в круге, не чаще раза в 10 с (WS_GAP_SEC); круг — страховка
+  (обрыв связи, кошельки сверх 10). Дверь — hl_ws_open: тот же адрес
+  Hyperliquid, тот же строгий TLS;
 - три «стойла» (MAX_OPEN) по трети капитала, одно стойло — на трейдера:
   его первый сигнал занимает свободное стойло, следующие его позиции,
   пока там есть его открытая, — в том же стойле (03.12), каждая — в той же
@@ -137,6 +143,7 @@ import math
 import os
 import re
 import shutil
+import socket
 import sqlite3
 import sys
 import threading
@@ -199,6 +206,19 @@ LEVERAGE = core.COPY_MAX_LEV   # плечо — его, но не выше 10×
 MAX_OPEN = 3     # стойл — 3 по трети капитала (правило владельца 29.11.2026), в каждом одна позиция, по одной на бумагу
 SCAN_SEC = 12    # сохранённые трейдеры — с Hyperliquid по кругу, пять кошельков в минуту (правило владельца 05.12.2026; было два)
 SCAN_DEXES = ("", "xyz")   # площадки кошелька за один опрос: основная и HIP-3 xyz (акции, золото…)
+# WebSocket Hyperliquid — звонок «трейдер торговал» (правило владельца 15.12.2026: «переводи
+# автоторговлю на WebSocket»): подписка на его сделки; сделка — его позиция сразу, тем же
+# запросом, что опрос; круг SCAN_SEC — страховка (обрыв, кошелёк сверх HL_WS_USERS).
+HL_WS_USERS = 10        # Hyperliquid: подписок на сделки — не больше 10 разных кошельков на адрес сервера
+HL_WS_PATH = "/ws"
+HL_WS_PING_SEC = 30     # Hyperliquid закрывает соединение, если от нас 60 с ничего не было
+HL_WS_SILENT_SEC = 90   # от Hyperliquid ничего (даже ответа на ping) дольше — соединение мёртвое: заново
+HL_WS_WAIT_SEC = 1.0    # чтение — с этим сроком: поток успевает подписки, ping и звонок
+HL_WS_HEAD_MAX = 16 << 10   # ответ на рукопожатие больше — не ответ
+HL_WS_MAX = 8 << 20     # сообщение больше — обрыв (снимок сделок при подписке — до 2000 сделок)
+HL_WS_RETRY_MAX = 60    # переподключение — 2, 4, 8… с, не реже раза в минуту
+WS_SETTLE_SEC = 1.5     # после его сделки — позиция через 1,5 с: ордер, исполненный частями, — один сигнал
+WS_GAP_SEC = 10         # позиция по звонку — не чаще раза в 10 с на кошелёк (бюджет Hyperliquid)
 OPENS_KEEP = 12  # записей своих позиций при загрузке — не больше (порча файла — не больше)
 SHORT_CONFIRM_MS = 60_000  # позиция на бирже меньше записи бота дольше — объём бота = позиции (_shrink)
 CONTRACT_KEYS = ("ctVal", "ctMult", "ctValCcy")   # размер контракта бумаги — не меняется (instruments)
@@ -418,6 +438,271 @@ def hl_info(payload: dict[str, Any]) -> Any:
         return _read_json(r, MAX_REPLY)
 
 
+# ── WebSocket Hyperliquid: звонок «трейдер торговал» ────────────────────────
+HL_HOST = HL_INFO.split("/")[2]   # тот же адрес, что у запросов: нового адреса в сети нет
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"   # RFC 6455: ключ ответа на рукопожатие
+
+
+def hl_ws_open() -> Any:
+    """Вторая дверь к Hyperliquid — только для WebSocket (urllib его не умеет):
+    тот же адрес HL_HOST, порт 443, TLS — core.tls_context (не старше 1.2,
+    сертификат и имя проверяются). Прокси из окружения не берётся
+    (create_connection его не знает), перенаправлений у WebSocket нет."""
+    raw = socket.create_connection((HL_HOST, 443), timeout=15)
+    try:
+        return core.tls_context().wrap_socket(raw, server_hostname=HL_HOST)
+    except Exception:
+        raw.close()
+        raise
+
+
+def ws_accept(key: str) -> str:
+    """Ответ сервера на ключ рукопожатия (RFC 6455)."""
+    return base64.b64encode(hashlib.sha1((key + _WS_GUID).encode(), usedforsecurity=False).digest()).decode()
+
+
+def ws_frame(op: int, data: bytes, mask: bytes) -> bytes:
+    """Кадр клиента: последний, код op, с маской (клиент обязан маскировать)."""
+    n = len(data)
+    if n < 126:
+        size = bytes([0x80 | n])
+    elif n < 1 << 16:
+        size = bytes([0x80 | 126]) + n.to_bytes(2, "big")
+    else:
+        size = bytes([0x80 | 127]) + n.to_bytes(8, "big")
+    return bytes([0x80 | op]) + size + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+
+
+def ws_take(buf: bytearray, limit: int) -> tuple[int, bool, bytes] | None:
+    """Кадр сервера из начала buf (забирается): (код, последний ли, данные);
+    кадр дошёл не целиком — None. С маской, с зарезервированными битами или
+    длиннее limit — ValueError (не по правилам — соединение заново)."""
+    if len(buf) < 2:
+        return None
+    b0, b1 = buf[0], buf[1]
+    if b0 & 0x70 or b1 & 0x80:
+        raise ValueError("WebSocket: кадр сервера не по правилам")
+    n, at = b1 & 0x7F, 2
+    if n >= 126:
+        at = 4 if n == 126 else 10
+        if len(buf) < at:
+            return None
+        n = int.from_bytes(buf[2:at], "big")
+    if n > limit:
+        raise ValueError(f"WebSocket: кадр {n} байт — больше предела")
+    if len(buf) < at + n:
+        return None
+    data = bytes(buf[at:at + n])
+    del buf[:at + n]
+    return b0 & 0x0F, bool(b0 & 0x80), data
+
+
+class HlWatch:
+    """Звонок «трейдер торговал» по WebSocket Hyperliquid (правило владельца
+    15.12.2026): одно соединение на службу, подписка на сделки (userFills) до
+    HL_WS_USERS кошельков — сначала с открытыми копиями, потом остальные
+    сохранённые (want). Новая сделка кошелька — его счётчик +1 (events):
+    счета видят его и берут позицию тем же запросом, что опрос (Trader.scan).
+    Снимок при подписке (isSnapshot) — не сделка. ping — раз в
+    HL_WS_PING_SEC; от Hyperliquid ничего дольше HL_WS_SILENT_SEC, обрыв, кадр
+    не по правилам — соединение заново (2, 4… до HL_WS_RETRY_MAX с); пока
+    связи нет — сделки видит опрос по кругу. Свой поток (run), общее — под
+    замком. Через WS_SETTLE_SEC после сделки будит главный цикл (wake)."""
+
+    def __init__(self, connect: Callable[[], Any], clock: Callable[[], float] = time.monotonic,
+                 wall: Callable[[], int] = now_ms, rand: Callable[[int], bytes] = os.urandom,
+                 log: Callable[[str], None] | None = None) -> None:
+        self.connect, self.clock, self.wall, self.rand = connect, clock, wall, rand
+        self.log = log or (lambda s: print(f"[AUTO-LIVE] {s}", flush=True))
+        self._lock = threading.Lock()
+        self.wake = threading.Event()
+        self._want: tuple[str, ...] = ()
+        self._ev: dict[str, tuple[int, float]] = {}   # кошелёк: (сделок с начала, когда последняя — clock)
+        self._sock: Any = None
+        self._buf, self._msg = bytearray(), bytearray()
+        self._subs: set[str] = set()
+        self._ping = self._heard = self._retry_at = 0.0
+        self._fails = 0
+        self._ring: float | None = None   # когда разбудить главный цикл
+        self._said: set[str] = set()      # отказы Hyperliquid — в журнал по разу
+        self.state: dict[str, Any] = {"on": False, "users": 0, "since": 0, "event": 0, "err": ""}
+
+    def want(self, wallets: Iterable[str]) -> None:
+        """Кого слушать — по порядку, первые HL_WS_USERS (остальных — опрос по кругу)."""
+        with self._lock:
+            self._want = tuple(dict.fromkeys(wallets))[:HL_WS_USERS]
+
+    def events(self) -> dict[str, tuple[int, float]]:
+        with self._lock:
+            return dict(self._ev)
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self.state)
+
+    def nap(self, sec: float) -> None:
+        """Пауза главного цикла: на связи — до звонка (сделка трейдера), без связи — как раньше."""
+        if self.status()["on"]:
+            if self.wake.wait(sec):
+                self.wake.clear()
+        else:
+            time.sleep(sec)
+
+    def run(self, stop: threading.Event) -> None:
+        """Поток наблюдателя: шаг за шагом, пока служба не остановится."""
+        while not stop.is_set():
+            pause = self.pump()
+            if pause > 0:
+                stop.wait(pause)
+        self._drop(None)
+
+    def pump(self) -> float:
+        """Один шаг: нет связи — подключиться (в свой срок); есть — подписки,
+        ping, чтение. → сколько подождать до следующего шага."""
+        now = self.clock()
+        if self._ring is not None and now >= self._ring:
+            self._ring = None
+            self.wake.set()
+        if self._sock is None:
+            if now < self._retry_at:
+                return min(self._retry_at - now, HL_WS_WAIT_SEC)
+            try:
+                self._open(now)
+            except (OSError, ValueError) as e:
+                self._drop(e)
+                return HL_WS_WAIT_SEC
+        try:
+            self._sync()
+            if now - self._ping >= HL_WS_PING_SEC:
+                self._send({"method": "ping"})
+                self._ping = now
+            self._read()
+            if self.clock() - self._heard > HL_WS_SILENT_SEC:
+                raise OSError(f"Hyperliquid молчит дольше {HL_WS_SILENT_SEC} с")
+        except (OSError, ValueError) as e:
+            self._drop(e)
+        return 0.0
+
+    def _open(self, now: float) -> None:
+        sock = self.connect()
+        self._sock = sock
+        sock.settimeout(15)
+        key = base64.b64encode(self.rand(16)).decode()
+        sock.sendall((f"GET {HL_WS_PATH} HTTP/1.1\r\nHost: {HL_HOST}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                      f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nUser-Agent: wt-autotrade\r\n\r\n").encode())
+        head = bytearray()
+        while b"\r\n\r\n" not in head:
+            got = sock.recv(4096)
+            if not got:
+                raise OSError("WebSocket: соединение закрыто до ответа")
+            head += got
+            if len(head) > HL_WS_HEAD_MAX:
+                raise ValueError("WebSocket: ответ на рукопожатие слишком длинный")
+        top, rest = bytes(head).split(b"\r\n\r\n", 1)
+        lines = top.decode("latin-1").split("\r\n")
+        hdr = {k.strip().lower(): v.strip() for k, _, v in (ln.partition(":") for ln in lines[1:])}
+        if not lines[0].startswith("HTTP/1.1 101") or hdr.get("upgrade", "").lower() != "websocket" \
+                or hdr.get("sec-websocket-accept") != ws_accept(key):
+            raise ValueError(f"WebSocket: Hyperliquid не принял — {lines[0][:80]}")
+        self._buf[:] = rest
+        sock.settimeout(HL_WS_WAIT_SEC)
+        self._ping = self._heard = now
+        self.log("WebSocket Hyperliquid на связи — сделки сохранённых трейдеров видны сразу"
+                 + (f" (после {self._fails} неудачных попыток)" if self._fails else ""))
+        self._fails = 0
+        with self._lock:
+            self.state.update(on=True, since=self.wall(), err="")
+
+    def _send(self, obj: dict[str, Any]) -> None:
+        self._sock.sendall(ws_frame(1, json.dumps(obj).encode(), self.rand(4)))
+
+    def _sync(self) -> None:
+        """Подписки — как в want: лишние снять, новые добавить."""
+        with self._lock:
+            want = set(self._want)
+            self._ev = {w: v for w, v in self._ev.items() if w in want}
+        for w in sorted(self._subs - want):
+            self._send({"method": "unsubscribe", "subscription": {"type": "userFills", "user": w}})
+            self._subs.discard(w)
+        for w in sorted(want - self._subs):
+            self._send({"method": "subscribe", "subscription": {"type": "userFills", "user": w}})
+            self._subs.add(w)
+        with self._lock:
+            self.state["users"] = len(self._subs)
+
+    def _read(self) -> None:
+        try:
+            got: bytes | None = self._sock.recv(65536)
+        except TimeoutError:
+            got = None   # нового нет — разобрать то, что уже пришло (хвост рукопожатия)
+        if got is not None:
+            if not got:
+                raise OSError("WebSocket: Hyperliquid закрыл соединение")
+            self._buf += got
+        while (fr := ws_take(self._buf, HL_WS_MAX)) is not None:
+            op, fin, data = fr
+            self._heard = self.clock()
+            if op == 8:
+                raise OSError("WebSocket: Hyperliquid закрыл соединение (кадр close)")
+            if op == 9:
+                self._sock.sendall(ws_frame(10, data, self.rand(4)))
+            elif op in (0, 1):
+                self._msg += data
+                if len(self._msg) > HL_WS_MAX:
+                    raise ValueError("WebSocket: сообщение больше предела")
+                if fin:
+                    msg, self._msg = bytes(self._msg), bytearray()
+                    self._on(msg)
+
+    def _on(self, raw: bytes) -> None:
+        """Сообщение Hyperliquid: сделка подписанного кошелька — звонок; отказ — в журнал по разу."""
+        try:
+            msg = json.loads(raw)
+        except ValueError:
+            return   # не JSON — не сигнал; соединение живо
+        if not isinstance(msg, dict):
+            return
+        d = msg.get("data")
+        if msg.get("channel") == "error":
+            text = str(d)[:200]
+            if text not in self._said and len(self._said) < 100:
+                self._said.add(text)
+                self.log(f"WebSocket Hyperliquid: отказ — {text}")
+            return
+        if msg.get("channel") != "userFills" or not isinstance(d, dict) or d.get("isSnapshot") is True:
+            return
+        user, fills = d.get("user"), d.get("fills")
+        w = user.lower() if isinstance(user, str) else ""
+        if w not in self._subs or not (isinstance(fills, list) and fills):
+            return
+        now = self.clock()
+        with self._lock:
+            self._ev[w] = (self._ev.get(w, (0, 0.0))[0] + 1, now)
+            self.state["event"] = self.wall()
+        ring = now + WS_SETTLE_SEC
+        self._ring = ring if self._ring is None else min(self._ring, ring)
+
+    def _drop(self, err: Exception | None) -> None:
+        """Соединение — закрыть; err — сбой: переподключение позже (2, 4, 8… с)."""
+        if self._sock is not None:
+            with contextlib.suppress(OSError):
+                self._sock.close()
+        self._sock = None
+        self._subs.clear()
+        self._buf.clear()
+        self._msg.clear()
+        with self._lock:
+            self.state.update(on=False, users=0)
+            if err is not None:
+                self.state["err"] = str(err)[:200]
+        if err is None:
+            return   # служба остановилась — не сбой
+        self._fails += 1
+        self._retry_at = self.clock() + min(HL_WS_RETRY_MAX, 2 ** min(self._fails, 6))
+        if self._fails == 1:
+            self.log(f"WebSocket Hyperliquid: нет связи — {err}; сделки трейдеров — по опросу, переподключение")
+
+
 class Hot:
     """Трейдеры с открытыми копиями — по всем счетам службы (свой и друзья):
     их опрашивают каждые COPY_POLL_SEC сразу на обеих площадках (этот же
@@ -511,6 +796,7 @@ class Shared:
         self._next = 0.0
         self.hot = Hot()   # трейдеры с открытыми копиями — по всем счетам
         self.last = LastTrade()   # последняя сделка каждого трейдера — по опросу всех счетов
+        self.ws: HlWatch | None = None   # звонок «трейдер торговал» (WebSocket) — один на все счета (main)
 
     def _ttl(self, key: str) -> float:
         """Срок ответа: Hyperliquid — hl_ttl; OKX — по пути запроса (paths), прочее — не помним."""
@@ -519,24 +805,25 @@ class Shared:
         path = urllib.parse.urlparse(key[4:].split(" ", 1)[0]).path if key.startswith("okx ") else ""
         return self.paths.get(path, 0.0)
 
-    def get(self, key: str, fetch: Callable[[], Any]) -> Any:
+    def get(self, key: str, fetch: Callable[[], Any], after: float = -math.inf) -> Any:
         """Ответ по ключу: свежий — из памяти; нет — один запрос (остальные
-        потоки с тем же ключом ждут его, а не спрашивают сами)."""
+        потоки с тем же ключом ждут его, а не спрашивают сами). after — ответ
+        не раньше этого времени (clock): звонок WebSocket — сделка после него."""
         ttl = self._ttl(key)
         if ttl <= 0:
             return fetch()
         with self._lock:
             hit = self._got.get(key)
-            if hit is not None and self.clock() - hit[0] < ttl:
+            if hit is not None and self.clock() - hit[0] < ttl and hit[0] >= after:
                 return hit[1]
             one = self._keys.setdefault(key, threading.Lock())
         with one:
             with self._lock:
                 hit = self._got.get(key)
-                if hit is not None and self.clock() - hit[0] < ttl:
+                if hit is not None and self.clock() - hit[0] < ttl and hit[0] >= after:
                     return hit[1]
                 bad = self._bad.get(key)
-                if bad is not None and self.clock() - bad[0] < min(ttl, SHARED_ERR_SEC):
+                if bad is not None and self.clock() - bad[0] < min(ttl, SHARED_ERR_SEC) and bad[0] >= after:
                     raise bad[1].with_traceback(None)
             try:
                 got = fetch()
@@ -556,6 +843,11 @@ class Shared:
 
     def hl(self, payload: dict[str, Any]) -> Any:
         return self.get("hl " + json.dumps(payload, sort_keys=True), lambda: self._hl(payload))
+
+    def hl_after(self, payload: dict[str, Any], after: float) -> Any:
+        """Ответ Hyperliquid не старше after (звонок WebSocket): из памяти — только
+        полученный после него; нет — один запрос на все счета."""
+        return self.get("hl " + json.dumps(payload, sort_keys=True), lambda: self._hl(payload), after)
 
     def hl_fresh(self, payload: dict[str, Any]) -> Any:
         """Мимо памяти — повторный запрос для подтверждения («трейдер закрыл»,
@@ -1656,6 +1948,11 @@ class Trader:
         self.okx, self.sig, self.clock, self.hl = okx, signals, clock, hl
         # Подтверждение «закрыл» / «пропала» — мимо общей памяти ответов (Shared.hl_fresh).
         self.hl_fresh: Callable[[dict[str, Any]], Any] = hl
+        # По звонку WebSocket — ответ не старше сделки (Shared.hl_after); свой счёт без общих — просто запрос.
+        self.hl_after: Callable[[dict[str, Any], float], Any] = lambda p, _t: hl(p)
+        self.ws: HlWatch | None = None       # звонок «трейдер торговал» (Shared.ws)
+        self.ws_seen: dict[str, int] = {}    # кошелёк → последняя разобранная его сделка (счётчик HlWatch)
+        self.ws_at: dict[str, float] = {}    # кошелёк → когда его позиция взята по звонку (clock HlWatch)
         # Трейдеры с открытыми копиями — по всем счетам (Shared.hot); свой счёт без общих — свой список.
         self.hot = Hot()
         self.last_trade = LastTrade()   # последняя сделка трейдера (опрос); общий — Shared.last
@@ -2354,14 +2651,16 @@ class Trader:
         self.event(f"{op['inst']}: трейдер {op['copy']['wallet'][:10]}… доложил маржу в позицию — докладываем и мы "
                    f"{add:.2f} $ (его маржа — {his_ratio * 100:.1f} % позиции)")
 
-    def _hl_state(self, wallet: str, dex: str = "", fresh: bool = False) -> tuple[dict[str, tuple[Decimal, float, float, float, bool]], float] | None:
+    def _hl_state(self, wallet: str, dex: str = "", fresh: bool = False,
+                  after: float | None = None) -> tuple[dict[str, tuple[Decimal, float, float, float, bool]], float] | None:
         """Позиции кошелька прямо с Hyperliquid (основная площадка или HIP-3
         dex): {бумага: (размер со знаком, его средняя цена входа, плечо, маржа
         позиции $, кросс ли)} и капитал $ (0 — чего-то нет). Не ответил, ответ не похож
         на состояние счёта или размер — мусор — None (как было: по сбою ни
-        позицию не закрываем, ни входим)."""
+        позицию не закрываем, ни входим). after — звонок WebSocket: ответ не старше его."""
+        payload = {"type": "clearinghouseState", "user": wallet, **({"dex": dex} if dex else {})}
         try:
-            got = (self.hl_fresh if fresh else self.hl)({"type": "clearinghouseState", "user": wallet, **({"dex": dex} if dex else {})})
+            got = self.hl_fresh(payload) if fresh else self.hl(payload) if after is None else self.hl_after(payload, after)
         except (OkxError, OSError, ValueError) as e:
             self._log_once("hl", f"[AUTO-LIVE] позиция трейдера не получена — {e}; повтор позже")
             self._hl_down()
@@ -2450,7 +2749,7 @@ class Trader:
         self.hl_seen = {w: v for w, v in self.hl_seen.items() if w in hot}
         if self.hl_more:   # ответы мимо опроса (вход, сопровождение) — снимка не дают: не копить
             self.hl_more = {k: v for k, v in self.hl_more.items() if k[0] in self.leaders}
-        out: list[dict[str, Any]] = []
+        out = self._ws_scan(hot, now)
         for w in sorted(hot):
             if now - self.hot_at.get(w, -COPY_POLL_SEC * 1000) >= COPY_POLL_SEC * 1000:
                 self.hot_at[w] = now
@@ -2460,13 +2759,39 @@ class Trader:
         if m == self.scan_m:
             return out
         self.scan_m = m
+        ws = {"ws": self.ws.status()} if self.ws is not None else {}
         if not wallets:   # все сохранённые — с открытыми копиями: круга нет
-            self.st["scan"] = {"at": now, "wallet": "", "wallets": 0, "hot": len(hot), "ok": True}
+            self.st["scan"] = {"at": now, "wallet": "", "wallets": 0, "hot": len(hot), "ok": True, **ws}
             return out
         w = wallets[m % len(wallets)]
         got = self._scan_wallet(w, now)
-        self.st["scan"] = {"at": now, "wallet": w, "wallets": len(wallets), "hot": len(hot), "ok": got is not None}
+        self.st["scan"] = {"at": now, "wallet": w, "wallets": len(wallets), "hot": len(hot), "ok": got is not None, **ws}
         return out + (got or [])
+
+    def _ws_scan(self, hot: frozenset[str], now: int) -> list[dict[str, Any]]:
+        """Звонок WebSocket (правило владельца 15.12.2026): слушать — сначала
+        трейдеров с копиями, потом остальных сохранённых (HlWatch.want, до
+        HL_WS_USERS); у кого с прошлого разбора была сделка — его позиция сразу
+        (не раньше WS_SETTLE_SEC после сделки и не чаще WS_GAP_SEC), тем же
+        разбором, что опрос, ответ — не старше сделки. Нет наблюдателя — ничего."""
+        ws = self.ws
+        if ws is None:
+            return []
+        ws.want([*sorted(hot), *sorted(set(self.leaders) - hot)])
+        t = ws.clock()
+        self.ws_seen = {w: n for w, n in self.ws_seen.items() if w in hot or w in self.leaders}
+        self.ws_at = {w: a for w, a in self.ws_at.items() if w in self.ws_seen}
+        out: list[dict[str, Any]] = []
+        for w, (n, at) in sorted(ws.events().items()):
+            if n <= self.ws_seen.get(w, 0) or (w not in hot and w not in self.leaders):
+                continue
+            if t - at < WS_SETTLE_SEC or t - self.ws_at.get(w, -math.inf) < WS_GAP_SEC:
+                continue   # серия исполнений ещё идёт или позицию по звонку брали только что — на следующем шаге
+            self.ws_seen[w], self.ws_at[w] = n, t
+            if w in hot:
+                self.hot_at[w] = now   # копии ведём по этому ответу — опрос «раз в 30 с» отсчитывает от него
+            out += self._scan_wallet(w, now, after=at) or []
+        return out
 
     def cl_id(self, kind: str, now: int) -> str:
         """Метка ордера (clOrdId, до 32 знаков): приставка, вид (in — вход, ad/rd —
@@ -2481,13 +2806,13 @@ class Trader:
         return frozenset(str(o["copy"]["wallet"]) for o in self.st["opens"]
                          if isinstance(o.get("copy"), dict) and o["copy"].get("wallet"))
 
-    def _scan_wallet(self, w: str, now: int) -> list[dict[str, Any]] | None:
+    def _scan_wallet(self, w: str, now: int, after: float | None = None) -> list[dict[str, Any]] | None:
         """Опрос кошелька (обе площадки): новые с прошлого опроса позиции —
         сигналы; ждущие его сигналы, которых больше нет, — снять (scan_out).
         Позиция пропала — повторный запрос мимо общей памяти. Не ответил — None
-        (позиции — как были)."""
+        (позиции — как были). after — звонок WebSocket: ответ не старше сделки."""
         prev = self.scan_pos.get(w)
-        pos = self._scan_fetch(w)
+        pos = self._scan_fetch(w, after=after)
         if pos is not None and prev and any(v != 0 and (c not in pos or pos[c][0] == 0) for c, v in prev.items()):
             # Позиция пропала — повторный запрос: неполный ответ Hyperliquid иначе
             # стёр бы её, а следующий опрос выдал бы старую позицию за новый сигнал.
@@ -2810,13 +3135,14 @@ class Trader:
         keep = [k for k in snaps if k in self.leaders]
         self.st["hl_snap"] = {k: snaps[k] for k in sorted(keep, key=lambda k: -snaps[k]["at"])[:SNAP_MAX]}
 
-    def _scan_fetch(self, w: str, fresh: bool = False) -> dict[str, tuple[Decimal, float, float, float, bool, float]] | None:
+    def _scan_fetch(self, w: str, fresh: bool = False,
+                    after: float | None = None) -> dict[str, tuple[Decimal, float, float, float, bool, float]] | None:
         """Позиции кошелька на всех площадках опроса (SCAN_DEXES): {бумага:
         (размер, вход, плечо, маржа, кросс ли, капитал площадки)}; какая-то не
         ответила — None."""
         pos: dict[str, tuple[Decimal, float, float, float, bool, float]] = {}
         for dex in SCAN_DEXES:
-            got = self._hl_state(w, dex, fresh)
+            got = self._hl_state(w, dex, fresh, after)
             if got is None:
                 return None
             for coin, p in got[0].items():
@@ -3686,6 +4012,7 @@ class Accounts:
         tr = Trader(okx, self.sig, self.home(acc), self.clock, functools.partial(self._log_acc, acc), self.hl)
         if self.shared is not None:   # трейдеры с копиями и подтверждения — общие на все счета
             tr.hot, tr.hl_fresh, tr.last_trade = self.shared.hot, self.shared.hl_fresh, self.shared.last
+            tr.hl_after, tr.ws = self.shared.hl_after, self.shared.ws   # звонок WebSocket — общий
         tr.kept = self.kept
         try:
             base = okx.detect(str(tr.st.get("base") or ""))
@@ -4380,6 +4707,7 @@ def owner_trader(data_dir: str, sig: Signals, shared: Shared, friends: Accounts 
     del key, secret, pw
     tr = Trader(okx, sig, data_dir, hl=shared.hl)
     tr.hot, tr.hl_fresh, tr.last_trade = shared.hot, shared.hl_fresh, shared.last   # общие со счетами друзей
+    tr.hl_after, tr.ws = shared.hl_after, shared.ws   # звонок WebSocket — один на все счета
     tr.snap = True   # снимки опроса трейдеров — во вкладку (свой счёт)
     try:
         base = okx.detect(os.environ.get("OKX_API_BASE", "") or str(tr.st.get("base") or ""))
@@ -4439,6 +4767,7 @@ def bitget_trader(data_dir: str, sig: Signals, shared: Shared, kept: Kept | None
     del key, secret, pw
     tr = Trader(bg, sig, home, hl=shared.hl)
     tr.hot, tr.hl_fresh, tr.last_trade, tr.kept = shared.hot, shared.hl_fresh, shared.last, kept
+    tr.hl_after, tr.ws = shared.hl_after, shared.ws
     tr.st["venue"] = "Bitget"
     try:
         bg.detect()
@@ -4506,6 +4835,10 @@ def main(argv: list[str] | None = None) -> int:
     okx_budget = core.okx_budget_path = os.path.join(a.dir, core.OKX_BUDGET_FILE)
     shared = Shared()   # Hyperliquid и публичный OKX — один запрос на все счета
     shared.last.load(os.path.join(a.dir, LAST_FILE))
+    # Звонок «трейдер торговал» — WebSocket Hyperliquid в своём потоке (правило владельца 15.12.2026).
+    ws = shared.ws = HlWatch(hl_ws_open)
+    stop = threading.Event()
+    threading.Thread(target=ws.run, args=(stop,), name="hl-ws", daemon=True).start()
     sig = Signals(a.db, background=True)   # один на все счета: отбор на сутки — общий, в своём потоке
     kept = Kept(a.dir)    # сохранённые трейдеры — одни на все счета
     friends = Accounts(a.dir, sig, vault_key(os.environ), os.environ.get("OKX_SIMULATED") == "1",
@@ -4601,10 +4934,11 @@ def main(argv: list[str] | None = None) -> int:
             shared.last.save(os.path.join(a.dir, LAST_FILE))   # последние сделки трейдеров — во вкладку
             if code_updated(me, stamp, tr):
                 return 0
-            time.sleep(POLL_SEC)
+            ws.nap(POLL_SEC)   # на связи — до звонка о сделке трейдера, не дольше POLL_SEC
     finally:
         # Выход (обновление кода, память): работа счетов друзей в пуле — дождаться
         # (ордер друга не обрывается на полпути), новую — не начинать.
+        stop.set()
         friends.close()
 
 
