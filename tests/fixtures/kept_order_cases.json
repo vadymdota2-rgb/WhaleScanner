@@ -1,0 +1,485 @@
+[
+ {
+  "name": "три признака — среднее мест; прибыльные — до убыточных; без истории — в конце",
+  "rows": [
+   {
+    "wallet": "0xa",
+    "pnl": 1.0
+   },
+   {
+    "wallet": "0xb",
+    "pnl": 5.0
+   },
+   {
+    "wallet": "0xc",
+    "pnl": -2.0
+   },
+   {
+    "wallet": "0xd",
+    "pnl": 0.0
+   },
+   {
+    "wallet": "0xe",
+    "pnl": 3.0
+   }
+  ],
+  "profiles": {
+   "0xa": {
+    "v": 3,
+    "portfolio": {
+     "perpAllTime": {
+      "pnl": 500,
+      "avg": 1000
+     }
+    }
+   },
+   "0xb": {
+    "v": 3,
+    "portfolio": {
+     "perpAllTime": {
+      "pnl": 100,
+      "avg": 1000
+     }
+    }
+   },
+   "0xc": {
+    "v": 3,
+    "portfolio": {
+     "perpAllTime": {
+      "pnl": -50,
+      "avg": 1000
+     }
+    }
+   },
+   "0xe": {
+    "v": 3,
+    "portfolio": {
+     "perpAllTime": {
+      "pnl": 900,
+      "avg": 1000
+     }
+    }
+   }
+  },
+  "hist": {
+   "0xa": {
+    "at": 1,
+    "closes": 100,
+    "wins": 80,
+    "plus": 300,
+    "minus": 100,
+    "from": 5
+   },
+   "0xb": {
+    "at": 1,
+    "closes": 100,
+    "wins": 60,
+    "plus": 500,
+    "minus": 100,
+    "from": 5
+   },
+   "0xc": {
+    "at": 1,
+    "closes": 100,
+    "wins": 90,
+    "plus": 100,
+    "minus": 200,
+    "from": 5
+   },
+   "0xe": {
+    "at": 1,
+    "closes": 100,
+    "wins": 70,
+    "plus": 200,
+    "minus": 100,
+    "from": 5
+   }
+  },
+  "order": [
+   "0xa",
+   "0xe",
+   "0xb",
+   "0xc",
+   "0xd"
+  ]
+ },
+ {
+  "name": "равные места — выше винрейт, потом ROI; без минусов — PF бесконечность; ROI нет — ниже всех",
+  "rows": [
+   {
+    "wallet": "0x1",
+    "pnl": 0.0
+   },
+   {
+    "wallet": "0x2",
+    "pnl": 0.0
+   },
+   {
+    "wallet": "0x3",
+    "pnl": 0.0
+   },
+   {
+    "wallet": "0x4",
+    "pnl": 0.0
+   }
+  ],
+  "profiles": {
+   "0x1": {
+    "v": 3,
+    "portfolio": {
+     "perpAllTime": {
+      "pnl": 100,
+      "avg": 1000
+     }
+    }
+   },
+   "0x2": {
+    "v": 3,
+    "portfolio": {
+     "perpAllTime": {
+      "pnl": 200,
+      "avg": 1000
+     }
+    }
+   },
+   "0x3": {
+    "v": 2,
+    "portfolio": {
+     "perpAllTime": {
+      "pnl": 999,
+      "avg": 1
+     }
+    }
+   },
+   "0x4": {
+    "v": 3,
+    "portfolio": {
+     "perpAllTime": {
+      "pnl": 100,
+      "avg": 0
+     }
+    }
+   }
+  },
+  "hist": {
+   "0x1": {
+    "at": 1,
+    "closes": 10,
+    "wins": 7,
+    "plus": 50,
+    "minus": 0,
+    "from": 5
+   },
+   "0x2": {
+    "at": 1,
+    "closes": 10,
+    "wins": 7,
+    "plus": 50,
+    "minus": 25,
+    "from": 5
+   },
+   "0x3": {
+    "at": 1,
+    "closes": 10,
+    "wins": 9,
+    "plus": 10,
+    "minus": 1,
+    "from": 5
+   },
+   "0x4": {
+    "at": 1,
+    "closes": 10,
+    "wins": 7,
+    "plus": 50,
+    "minus": 25,
+    "from": 5
+   }
+  },
+  "order": [
+   "0x1",
+   "0x3",
+   "0x2",
+   "0x4"
+  ]
+ },
+ {
+  "name": "порча истории и профиля — без номера; строки и bool — не числа",
+  "rows": [
+   {
+    "wallet": "0xq",
+    "pnl": 9.0
+   },
+   {
+    "wallet": "0xr",
+    "pnl": 8.0
+   },
+   {
+    "wallet": "0xs",
+    "pnl": 7.0
+   },
+   {
+    "wallet": "0xt",
+    "pnl": 6.0
+   },
+   {
+    "wallet": "0xu",
+    "pnl": 5.0
+   },
+   {
+    "wallet": "0xv",
+    "pnl": 4.0
+   },
+   {
+    "wallet": "0xw",
+    "pnl": 3.0
+   },
+   {
+    "wallet": "0xx",
+    "pnl": 2.0
+   }
+  ],
+  "profiles": {
+   "0xw": {
+    "v": "3",
+    "portfolio": {
+     "perpAllTime": {
+      "pnl": 10,
+      "avg": 10
+     }
+    }
+   },
+   "0xx": {
+    "v": 3,
+    "portfolio": {
+     "perpAllTime": {
+      "pnl": "10",
+      "avg": 10
+     }
+    }
+   }
+  },
+  "hist": {
+   "0xq": {
+    "at": 1,
+    "closes": 10,
+    "wins": 11,
+    "plus": 1,
+    "minus": 1,
+    "from": 5
+   },
+   "0xr": {
+    "at": 1,
+    "closes": 0,
+    "wins": 0,
+    "plus": 1,
+    "minus": 1,
+    "from": 5
+   },
+   "0xs": {
+    "at": 0,
+    "closes": 10,
+    "wins": 5,
+    "plus": 1,
+    "minus": 1,
+    "from": 5
+   },
+   "0xt": {
+    "at": 1,
+    "closes": "10",
+    "wins": 5,
+    "plus": 1,
+    "minus": 1,
+    "from": 5
+   },
+   "0xu": {
+    "at": 1,
+    "closes": 10,
+    "wins": 5,
+    "plus": -1,
+    "minus": 1,
+    "from": 5
+   },
+   "0xv": {
+    "at": 1,
+    "closes": 10,
+    "wins": true,
+    "plus": 1,
+    "minus": 1,
+    "from": 5
+   },
+   "0xw": {
+    "at": 1,
+    "closes": 10,
+    "wins": 5,
+    "plus": 2,
+    "minus": 1,
+    "from": 5
+   },
+   "0xx": {
+    "at": 1,
+    "closes": 10,
+    "wins": 6,
+    "plus": 2,
+    "minus": 1,
+    "from": 5
+   }
+  },
+  "order": [
+   "0xx",
+   "0xw",
+   "0xq",
+   "0xr",
+   "0xs",
+   "0xt",
+   "0xu",
+   "0xv"
+  ]
+ },
+ {
+  "name": "без номера — по нашему итогу с ним; равные во всём — тоже по нему",
+  "rows": [
+   {
+    "wallet": "0xn1",
+    "pnl": 1.0
+   },
+   {
+    "wallet": "0xn2",
+    "pnl": 3.0
+   },
+   {
+    "wallet": "0xn3",
+    "pnl": 2.0
+   },
+   {
+    "wallet": "0xe1",
+    "pnl": -1.0
+   },
+   {
+    "wallet": "0xe2",
+    "pnl": 4.0
+   }
+  ],
+  "profiles": {
+   "0xe1": {
+    "v": 3,
+    "portfolio": {
+     "perpAllTime": {
+      "pnl": 10,
+      "avg": 100
+     }
+    }
+   },
+   "0xe2": {
+    "v": 3,
+    "portfolio": {
+     "perpAllTime": {
+      "pnl": 10,
+      "avg": 100
+     }
+    }
+   }
+  },
+  "hist": {
+   "0xe1": {
+    "at": 1,
+    "closes": 10,
+    "wins": 6,
+    "plus": 20,
+    "minus": 10,
+    "from": 5
+   },
+   "0xe2": {
+    "at": 1,
+    "closes": 10,
+    "wins": 6,
+    "plus": 20,
+    "minus": 10,
+    "from": 5
+   }
+  },
+  "order": [
+   "0xe2",
+   "0xe1",
+   "0xn2",
+   "0xn3",
+   "0xn1"
+  ]
+ },
+ {
+  "name": "убыточные между собой — так же по трём; ROI ниже 0 или PF ниже 1",
+  "rows": [
+   {
+    "wallet": "0xl1",
+    "pnl": 0.0
+   },
+   {
+    "wallet": "0xl2",
+    "pnl": 0.0
+   },
+   {
+    "wallet": "0xg",
+    "pnl": 0.0
+   }
+  ],
+  "profiles": {
+   "0xl1": {
+    "v": 3,
+    "portfolio": {
+     "perpAllTime": {
+      "pnl": -10,
+      "avg": 100
+     }
+    }
+   },
+   "0xl2": {
+    "v": 3,
+    "portfolio": {
+     "perpAllTime": {
+      "pnl": 10,
+      "avg": 100
+     }
+    }
+   },
+   "0xg": {
+    "v": 3,
+    "portfolio": {
+     "perpAllTime": {
+      "pnl": 0,
+      "avg": 100
+     }
+    }
+   }
+  },
+  "hist": {
+   "0xl1": {
+    "at": 1,
+    "closes": 20,
+    "wins": 15,
+    "plus": 30,
+    "minus": 10,
+    "from": 5
+   },
+   "0xl2": {
+    "at": 1,
+    "closes": 20,
+    "wins": 5,
+    "plus": 10,
+    "minus": 30,
+    "from": 5
+   },
+   "0xg": {
+    "at": 1,
+    "closes": 20,
+    "wins": 1,
+    "plus": 1,
+    "minus": 1,
+    "from": 5
+   }
+  },
+  "order": [
+   "0xg",
+   "0xl1",
+   "0xl2"
+  ]
+ }
+]

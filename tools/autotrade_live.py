@@ -39,12 +39,14 @@
   05.12; было два в минуту;
   основная площадка и xyz). База бота (только чтение) — лишь для отбора
   трейдеров;
-- WebSocket Hyperliquid (15.12: «переводи автоторговлю на WebSocket»): подписка
-  на сделки до 10 сохранённых (HL_WS_USERS; сначала с открытыми копиями) —
-  его сделка, и через 1,5 с (WS_SETTLE_SEC) его позиция берётся тем же
-  запросом, что в круге, не чаще раза в 10 с (WS_GAP_SEC); круг — страховка
-  (обрыв связи, кошельки сверх 10). Дверь — hl_ws_open: тот же адрес
-  Hyperliquid, тот же строгий TLS;
+- WebSocket Hyperliquid (15.12: «переводи автоторговлю на WebSocket»; «по
+  номеру 1 2 3 4: сокет работает — опрашиваем только 11-го, не работает —
+  всех по кругу»): подписка на сделки первых 10 сохранённых по номеру во
+  вкладке (kept_order, HL_WS_USERS) — его сделка, и через 1,5 с
+  (WS_SETTLE_SEC) его позиция берётся тем же запросом, что в круге, не чаще
+  раза в 10 с (WS_GAP_SEC); на связи круг — только по неподписанным, без
+  связи — по всем. Дверь — hl_ws_open: тот же адрес Hyperliquid, тот же
+  строгий TLS;
 - три «стойла» (MAX_OPEN) по трети капитала, одно стойло — на трейдера:
   его первый сигнал занимает свободное стойло, следующие его позиции,
   пока там есть его открытая, — в том же стойле (03.12), каждая — в той же
@@ -532,6 +534,12 @@ class HlWatch:
         with self._lock:
             self._want = tuple(dict.fromkeys(wallets))[:HL_WS_USERS]
 
+    def covered(self) -> frozenset[str]:
+        """На ком подписка сейчас: их сделки — звонком, круг их не опрашивает; нет связи —
+        никого (обрыв подписки сбрасывает — _drop): круг — по всем, как раньше."""
+        with self._lock:
+            return frozenset(self._subs)
+
     def events(self) -> dict[str, tuple[int, float]]:
         with self._lock:
             return dict(self._ev)
@@ -623,10 +631,12 @@ class HlWatch:
             self._ev = {w: v for w, v in self._ev.items() if w in want}
         for w in sorted(self._subs - want):
             self._send({"method": "unsubscribe", "subscription": {"type": "userFills", "user": w}})
-            self._subs.discard(w)
+            with self._lock:
+                self._subs.discard(w)
         for w in sorted(want - self._subs):
             self._send({"method": "subscribe", "subscription": {"type": "userFills", "user": w}})
-            self._subs.add(w)
+            with self._lock:
+                self._subs.add(w)
         with self._lock:
             self.state["users"] = len(self._subs)
 
@@ -688,10 +698,10 @@ class HlWatch:
             with contextlib.suppress(OSError):
                 self._sock.close()
         self._sock = None
-        self._subs.clear()
         self._buf.clear()
         self._msg.clear()
         with self._lock:
+            self._subs.clear()
             self.state.update(on=False, users=0)
             if err is not None:
                 self.state["err"] = str(err)[:200]
@@ -1597,6 +1607,61 @@ def trade_files(data_dir: str) -> list[str]:
         paths += sorted(e.path for e in os.scandir(os.path.join(data_dir, KEPT_HISTORY))
                         if e.is_file(follow_symlinks=False) and e.name.endswith(".jsonl"))
     return paths
+
+
+def _fin(v: object) -> float | None:
+    """Число из своего файла — как у вкладки (wt_autotrade._f): конечное int/float; строка, bool, NaN — None."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    x = float(v)
+    return x if math.isfinite(x) else None
+
+
+def _whole(v: object) -> int:
+    """Целое из своего файла — как у вкладки (wt_autotrade._i): мусор — 0."""
+    x = _fin(v)
+    return int(x) if x is not None and abs(x) < 1e15 else 0
+
+
+def perp_rate(p: object, h: object) -> tuple[float, float, float, bool] | None:
+    """Фьючерсы трейдера за всё время — для номера сохранённого, ровно как
+    вкладка (wt_autotrade._perp_stats; общие случаи — tests/fixtures/
+    kept_order_cases.json): (винрейт %, ROI % — нет: −∞, профит-фактор —
+    минусов нет: +∞, в чистом убытке ли — ROI ниже 0 или PF ниже 1).
+    Истории нет, закрытий нет, порча — None (без номера)."""
+    if not isinstance(h, dict) or _whole(h.get("at")) <= 0:
+        return None
+    closes, wins, plus, minus = (_fin(h.get(k)) for k in ("closes", "wins", "plus", "minus"))
+    if closes is None or wins is None or plus is None or minus is None or closes <= 0 or not 0 <= wins <= closes \
+            or plus < 0 or minus < 0:
+        return None
+    port = p.get("portfolio") if isinstance(p, dict) and _whole(p.get("v")) >= 3 else None
+    every = port.get("perpAllTime") if isinstance(port, dict) else None
+    every = every if isinstance(every, dict) else {}
+    pnl, avg = _fin(every.get("pnl")), _fin(every.get("avg"))
+    roi = round(100 * pnl / avg, 1) if pnl is not None and avg is not None and avg > 0 else None
+    pf = round(plus / minus, 2) if minus > 0 else None
+    return (round(100 * wins / closes, 1), -math.inf if roi is None else roi, math.inf if pf is None else pf,
+            (roi is not None and roi < 0) or (pf is not None and pf < 1))
+
+
+def kept_order(rows: dict[str, dict[str, Any]], profiles: dict[str, Any], hist: dict[str, Any]) -> list[str]:
+    """Сохранённые по номеру во вкладке (#1, #2…; wt_autotrade._rate; правило
+    владельца 15.12.2026: «по номеру 1 2 3 4»): место по каждому из трёх —
+    винрейт, ROI, профит-фактор (больше — выше, равные — одно место), итог —
+    по среднему из трёх мест (при равном — выше винрейт, потом ROI); в чистом
+    убытке — после прибыльных; без истории (номера нет) — после всех, по
+    нашему итогу с ним (порядок kept.json)."""
+    base = [r["wallet"] for r in sorted(rows.values(), key=lambda r: -num(r.get("pnl")))]
+    rate = {w: perp_rate(profiles.get(w), hist.get(w)) for w in base}
+
+    def rank(ws: list[str]) -> list[str]:
+        val = {w: r[:3] for w in ws if (r := rate[w]) is not None}
+        score = {w: sum(1 + sum(o[j] > v[j] for o in val.values()) for j in range(3)) / 3 for w, v in val.items()}
+        return sorted(ws, key=lambda w: (score[w], -val[w][0], -val[w][1]))
+    good = [w for w in base if (r := rate[w]) is not None and not r[3]]
+    bad = [w for w in base if (r := rate[w]) is not None and r[3]]
+    return [*rank(good), *rank(bad), *[w for w in base if rate[w] is None]]
 
 
 def kept_rows(data_dir: str) -> dict[str, dict[str, Any]]:
@@ -2750,17 +2815,20 @@ class Trader:
         if self.hl_more:   # ответы мимо опроса (вход, сопровождение) — снимка не дают: не копить
             self.hl_more = {k: v for k, v in self.hl_more.items() if k[0] in self.leaders}
         out = self._ws_scan(hot, now)
+        # На связи WebSocket — круг только по тем, на ком подписки нет (11-й и дальше по номеру; правило
+        # владельца 15.12.2026); нет связи — по всем, как раньше.
+        covered = self.ws.covered() if self.ws is not None else frozenset()
         for w in sorted(hot):
             if now - self.hot_at.get(w, -COPY_POLL_SEC * 1000) >= COPY_POLL_SEC * 1000:
                 self.hot_at[w] = now
                 out += self._scan_wallet(w, now) or []
-        wallets = sorted(set(self.leaders) - hot)
+        wallets = sorted(set(self.leaders) - hot - covered)
         m = now // (SCAN_SEC * 1000) if SCAN_SEC > 0 else self.scan_m + 1   # 0 — на каждом вызове (сценарии тестов)
         if m == self.scan_m:
             return out
         self.scan_m = m
         ws = {"ws": self.ws.status()} if self.ws is not None else {}
-        if not wallets:   # все сохранённые — с открытыми копиями: круга нет
+        if not wallets:   # все сохранённые — с открытыми копиями или на WebSocket: круга нет
             self.st["scan"] = {"at": now, "wallet": "", "wallets": 0, "hot": len(hot), "ok": True, **ws}
             return out
         w = wallets[m % len(wallets)]
@@ -2769,15 +2837,17 @@ class Trader:
         return out + (got or [])
 
     def _ws_scan(self, hot: frozenset[str], now: int) -> list[dict[str, Any]]:
-        """Звонок WebSocket (правило владельца 15.12.2026): слушать — сначала
-        трейдеров с копиями, потом остальных сохранённых (HlWatch.want, до
-        HL_WS_USERS); у кого с прошлого разбора была сделка — его позиция сразу
-        (не раньше WS_SETTLE_SEC после сделки и не чаще WS_GAP_SEC), тем же
-        разбором, что опрос, ответ — не старше сделки. Нет наблюдателя — ничего."""
+        """Звонок WebSocket (правило владельца 15.12.2026): слушать — сохранённых
+        по номеру во вкладке (#1, #2…: kept_order; первые HL_WS_USERS) — задаёт
+        свой счёт (у него история трейдеров), остальные счета слушают то же; у
+        кого с прошлого разбора была сделка — его позиция сразу (не раньше
+        WS_SETTLE_SEC после сделки и не чаще WS_GAP_SEC), тем же разбором, что
+        опрос, ответ — не старше сделки. Нет наблюдателя — ничего."""
         ws = self.ws
         if ws is None:
             return []
-        ws.want([*sorted(hot), *sorted(set(self.leaders) - hot)])
+        if self.snap:
+            ws.want(kept_order(self.kept.get() if self.kept is not None else {}, self._profiles or {}, self._hist or {}))
         t = ws.clock()
         self.ws_seen = {w: n for w, n in self.ws_seen.items() if w in hot or w in self.leaders}
         self.ws_at = {w: a for w, a in self.ws_at.items() if w in self.ws_seen}

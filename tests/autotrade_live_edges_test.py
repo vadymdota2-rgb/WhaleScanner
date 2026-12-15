@@ -2740,6 +2740,7 @@ class HlWatchTest(unittest.TestCase):
                                            ("pong", b"hs")], "кадры, пришедшие с ответом на рукопожатие, — сразу")
         self.assertEqual(w.events(), {}, "снимок при подписке — не сделка")
         self.assertEqual(w.status(), {"on": True, "users": 2, "since": 1_000_000, "event": 0, "err": ""})
+        self.assertEqual(w.covered(), {"0xa", "0xb"}, "на связи — круг их не опрашивает")
         self.assertEqual(self.logs, ["WebSocket Hyperliquid на связи — сделки сохранённых трейдеров видны сразу"])
         # Сделка 0xa (адрес — в любом регистре): счётчик и будильник через WS_SETTLE_SEC.
         sock.inbox.append(fills("0xA", n=3, snapshot=False))
@@ -2848,7 +2849,7 @@ class HlWatchTest(unittest.TestCase):
             self.assertTrue(w.status()["on"])
             w.pump()
             st = w.status()
-            self.assertEqual((st["on"], st["users"], sock.closed), (False, 0, 1), why)
+            self.assertEqual((st["on"], st["users"], sock.closed, w.covered()), (False, 0, 1, frozenset()), why)
             self.assertIn(why, st["err"])
             self.assertEqual(w._subs, set())
         # Молчание дольше HL_WS_SILENT_SEC (даже на ping) — соединение мёртвое.
@@ -2921,12 +2922,16 @@ class WsScanTest(base.Base):
             self.t = 100.0
             self.ev: dict[str, tuple[int, float]] = {}
             self.wanted: list[str] = []
+            self.subs: set[str] = set()
 
         def clock(self) -> float:
             return self.t
 
         def want(self, wallets: list[str]) -> None:
             self.wanted = list(wallets)
+
+        def covered(self) -> frozenset[str]:
+            return frozenset(self.subs)
 
         def events(self) -> dict[str, tuple[int, float]]:
             return dict(self.ev)
@@ -2957,7 +2962,7 @@ class WsScanTest(base.Base):
         tr.st["opens"] = [{"inst": "BTC-USDT-SWAP", "copy": {"wallet": "0xt"}}]
         tr.hot_at["0xt"] = self.now   # с копией — опрошен только что
         lv.Trader.scan(tr)
-        self.assertEqual(ws.wanted, ["0xt", "0xu"], "слушать — сначала с копиями, потом остальных")
+        self.assertEqual(ws.wanted, [], "кого слушать — задаёт свой счёт (у него история трейдеров), не этот")
         self.assertEqual(tr.st["scan"]["ws"], ws.status(), "состояние WebSocket — во вкладку")
         self.assertEqual(self.after, [])
         # 0xu открыл позицию; сделка — 1 с назад: серия исполнений ещё может идти — позже.
@@ -3003,14 +3008,50 @@ class WsScanTest(base.Base):
         lv.Trader.scan(tr)
         self.assertEqual(self.after, [])
         self.assertEqual((set(tr.ws_seen), set(tr.ws_at)), ({"0xt"}, {"0xt"}))
-        self.assertEqual(ws.wanted, ["0xt"])
 
-    def test_listen_copies_first(self) -> None:
+    def test_listen_by_number(self) -> None:
+        """Слушать — по номеру во вкладке (#1, #2…; правило владельца 15.12.2026), задаёт свой счёт."""
         tr, ws = self.tr, self.ws
-        tr.leaders = {"0xa": [10.0, 10.0, 0.0], "0xt": [10.0, 10.0, 0.0], "0xz": [10.0, 10.0, 0.0]}
-        tr.st["opens"] = [{"inst": "BTC-USDT-SWAP", "copy": {"wallet": "0xt"}}]
+        tr.snap = True
+        rows = {w: {"wallet": w, "pnl": p} for w, p in (("0xa", 1.0), ("0xb", 5.0), ("0xz", 0.0))}
+        tr.kept = mock.Mock(get=lambda: rows)
+        tr._profiles = {"0xa": {"v": 3, "portfolio": {"perpAllTime": {"pnl": 500, "avg": 1000}}}}
+        tr._hist = {w: {"at": 1, "closes": 10, "wins": n, "plus": 30, "minus": 10} for w, n in (("0xa", 9), ("0xb", 5))}
+        tr.st["opens"] = [{"inst": "BTC-USDT-SWAP", "copy": {"wallet": "0xz"}}]
         lv.Trader.scan(tr)
-        self.assertEqual(ws.wanted, ["0xt", "0xa", "0xz"], "сверх 10 кошельков отрезаются последние — копии не теряем")
+        self.assertEqual(ws.wanted, ["0xa", "0xb", "0xz"], "#1, #2, без номера — после; копия номер не меняет")
+        tr.kept, tr._profiles, tr._hist = None, None, None
+        lv.Trader.scan(tr)
+        self.assertEqual(ws.wanted, [], "сохранённых нет (или ещё не прочитаны) — слушать некого")
+
+    def test_circle_without_subscribed(self) -> None:
+        """На связи — круг только по тем, на ком подписки нет; нет связи — по всем, как раньше."""
+        tr, ws = self.tr, self.ws
+        tr.leaders = {w: [10.0, 10.0, 0.0] for w in ("0xt", "0xu", "0xv")}
+        tr.scan_pos = {"0xt": {}, "0xu": {}, "0xv": {}}
+        ws.subs = {"0xt", "0xu"}
+        lv.Trader.scan(tr)
+        self.assertEqual((tr.st["scan"]["wallet"], tr.st["scan"]["wallets"]), ("0xv", 1), "11-й — в круге один")
+        self.assertEqual([c["user"] for c in self.hl_calls], ["0xv", "0xv"])
+        ws.subs = {"0xt", "0xu", "0xv"}
+        tr.scan_m = -1
+        lv.Trader.scan(tr)
+        self.assertEqual((tr.st["scan"]["wallet"], tr.st["scan"]["wallets"]), ("", 0), "все на WebSocket — круга нет")
+        ws.subs = set()
+        tr.scan_m = -1
+        lv.Trader.scan(tr)
+        self.assertEqual(tr.st["scan"]["wallets"], 3, "нет связи — круг по всем")
+
+    def test_order_matches_tab(self) -> None:
+        """Номер — ровно как во вкладке: общие случаи с Wallet-Tracker (его tests/test_autotrade.py)."""
+        path = os.path.join(lv.os.path.dirname(os.path.dirname(os.path.abspath(lv.__file__))), "tests", "fixtures", "kept_order_cases.json")
+        with open(path, encoding="utf-8") as f:
+            cases = json.load(f)
+        self.assertGreaterEqual(len(cases), 4)
+        for c in cases:
+            rows = {r["wallet"]: r for r in c["rows"]}
+            self.assertEqual(lv.kept_order(rows, c["profiles"], c["hist"]), c["order"], c["name"])
+        self.assertIsNone(lv.perp_rate(None, "мусор"))
 
     def test_no_watch_no_change(self) -> None:
         tr = self.tr
