@@ -255,8 +255,8 @@ class SecretsTest(unittest.TestCase):
         self.assertEqual(where, {"owner_trader"})
         bitget = {n.value for n in ast.walk(t) if isinstance(n, ast.Constant) and isinstance(n.value, str)
                   and n.value.startswith(("BITGET_API_", "BITGET_ELITE_API_"))}
-        self.assertEqual(bitget, {"BITGET_API_KEY", "BITGET_API_SECRET", "BITGET_API_PASSPHRASE",
-                                  "BITGET_ELITE_API_KEY", "BITGET_ELITE_API_SECRET", "BITGET_ELITE_API_PASSPHRASE"})
+        self.assertEqual(bitget, {"BITGET_ELITE_API_KEY", "BITGET_ELITE_API_SECRET", "BITGET_ELITE_API_PASSPHRASE"},
+                         "Bitget — только портфель элитного трейдера (15.12.2026)")
         self.assertEqual({w for n, w in owned(t) if isinstance(n, ast.Constant) and n.value in bitget}, {"bitget_trader"},
                          "ключ Bitget — только из окружения службы, в одном месте")
         self.assertEqual({w for n, w in owned(t) if isinstance(n, ast.Name) and n.id == "VAULT_ENV"} - {""},
