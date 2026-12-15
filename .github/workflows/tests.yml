@@ -125,7 +125,6 @@ jobs:
           python tests/autotrade_live_security_test.py
           python tests/autotrade_live_props_test.py
           python tests/autotrade_core_test.py
-          python
           python tests/autotrade_live_edges_test.py
           python tests/autotrade_policy_test.py
           python tests/autotrade_fuzz_test.py
@@ -151,7 +150,6 @@ jobs:
           python3 tests/autotrade_live_security_test.py
           python3 tests/autotrade_live_props_test.py
           python3 tests/autotrade_core_test.py
-          python3
           python3 tests/autotrade_live_edges_test.py
           python3 tests/autotrade_policy_test.py
           python3 tests/autotrade_fuzz_test.py
