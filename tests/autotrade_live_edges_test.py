@@ -2371,12 +2371,18 @@ class BitgetTest(base.Base):
         bt.step.side_effect = [None, RuntimeError("bitget упал"), None, None, None, None, None]
         clock = iter(range(0, 10**9, 400))
         own = mock.Mock(st={})
-        with mock.patch.object(lv, "owner_trader", return_value=own), mock.patch.object(lv, "bitget_trader", side_effect=[None, bt]) as mk, \
+        asked: list[bool] = []
+
+        def make(*_a: object, elite: bool = False, **_k: object) -> object:
+            asked.append(elite)
+            return None if elite or asked.count(False) == 1 else bt
+        with mock.patch.object(lv, "owner_trader", return_value=own), mock.patch.object(lv, "bitget_trader", side_effect=make), \
                 mock.patch.object(lv, "Accounts", return_value=friends), mock.patch.object(lv, "Janitor", return_value=jan), \
                 mock.patch.object(lv, "write_beat"), mock.patch.object(lv, "code_updated", return_value=False), \
                 mock.patch.object(lv.time, "time", lambda: float(next(clock))), mock.patch("sys.stdout", io.StringIO()):
             self.assertEqual(lv.main(["--db", self.db, "--dir", self.dir]), 0)
-        self.assertEqual(mk.call_count, 2, "ключа не было — повтор")
+        self.assertEqual(asked.count(False), 2, "ключа не было — повтор")
+        self.assertGreaterEqual(asked.count(True), 2, "портфель элитного трейдера — тоже, своим ключом")
         self.assertGreaterEqual(bt.step.call_count, 2)
         self.assertIn("сбой: bitget упал", [c.args[0] for c in bt.event.call_args_list])
         self.assertTrue(any(c.args[0] is bt for c in jan.tidy.call_args_list), "журнал Bitget — тоже в очистку")
@@ -2391,7 +2397,9 @@ class BitgetTest(base.Base):
         jan.due.side_effect = [False] * 12 + [True]
         jan.run.return_value = True
         clock = iter(range(0, 10**9, 1))
-        with mock.patch.object(lv, "owner_trader", return_value=own), mock.patch.object(lv, "bitget_trader", return_value=bt), \
+        elite = mock.Mock(st={})
+        with mock.patch.object(lv, "owner_trader", return_value=own), \
+                mock.patch.object(lv, "bitget_trader", side_effect=lambda *_a, **k: elite if k.get("elite") else bt), \
                 mock.patch.object(lv, "Accounts", return_value=mock.Mock(**{"registry.return_value": []})), \
                 mock.patch.object(lv, "Janitor", return_value=jan), mock.patch.object(lv, "write_beat"), \
                 mock.patch.object(lv, "code_updated", return_value=False), \
@@ -2399,6 +2407,7 @@ class BitgetTest(base.Base):
             self.assertEqual(lv.main(["--db", self.db, "--dir", self.dir]), 0)
         self.assertEqual(own.step.call_count, 12, "свой OKX — каждый круг (последний — выход на очистке)")
         self.assertLess(bt.step.call_count, 6, "Bitget после сбоя — на паузе")
+        self.assertEqual(elite.step.call_count, 12, "портфель элитного трейдера — свой счёт: чужой сбой его не держит")
         core.okx_budget_path = None
 
 
@@ -2509,6 +2518,320 @@ class BitgetScenarioTest(base.Base):
         t = self.trades()
         self.assertEqual(len(t), 1)
         self.assertAlmostEqual(t[0]["pnl"], float(sim.closed[0]["netProfit"]), msg="итог — из истории позиций Bitget (с комиссиями)")
+
+
+class BitgetEliteTest(base.Base):
+    """Портфель элитного трейдера Bitget (правило владельца 15.12.2026): API
+    v3, только кросс, двусторонний режим, только элитные бумаги — вызовы и
+    ответы в форме OKX, как у Bitget."""
+
+    def el(self, replies: dict[str, Any]) -> tuple[lv.BitgetElite, FakeBitget]:
+        fake = FakeBitget(replies)
+        return lv.BitgetElite("KEY", "SECRET", "PASS", transport=fake, clock=lambda: 1_700_000_000.123), fake
+
+    def test_catalog_only_elite_pairs(self) -> None:
+        el, fake = self.el({
+            "/api/v3/copy/futures/trading-pairs": [{"symbol": "BTCUSDT", "leverage": "20"}, {"symbol": "ETHUSDT", "leverage": "x"},
+                                                   {"symbol": "XUSDT"}, {"symbol": "BADUSDT"}, {"symbol": "NOBUSDT"}, {"leverage": "5"}, "мусор"],
+            "/api/v3/market/instruments": [
+                {"symbol": "BTCUSDT", "baseCoin": "BTC", "type": "perpetual", "status": "online", "priceMultiplier": "0.1",
+                 "quantityMultiplier": "0.0001", "minOrderQty": "0.0002", "maxMarketOrderQty": "220"},
+                {"symbol": "ETHUSDT", "baseCoin": "ETH", "type": "perpetual", "status": "limit_open", "priceMultiplier": "0.01",
+                 "quantityMultiplier": "0.01", "minOrderQty": "0.001", "maxMarketOrderQty": "0"},
+                {"symbol": "SOLUSDT", "baseCoin": "SOL", "type": "perpetual", "status": "online", "priceMultiplier": "0.001",
+                 "quantityMultiplier": "0.1"},
+                {"symbol": "XUSDT", "baseCoin": "X", "type": "delivery", "status": "online", "priceMultiplier": "1", "quantityMultiplier": "1"},
+                {"symbol": "BADUSDT", "baseCoin": "BAD", "type": "perpetual", "status": "online", "priceMultiplier": "x",
+                 "quantityMultiplier": "1"},
+                {"symbol": "NOBUSDT", "baseCoin": "", "type": "perpetual", "status": "online", "priceMultiplier": "1",
+                 "quantityMultiplier": "1"}, "мусор"]})
+        self.assertEqual(el.instruments("FUTURES"), [])
+        self.assertEqual(fake.asked, [], "срочных нет — и не спрашиваем")
+        self.assertEqual(el.instruments(), [
+            {"instId": "BTC-USDT-SWAP", "state": "live", "ctVal": "1", "ctMult": "1", "lotSz": "0.0001", "minSz": "0.0002", "tickSz": "0.1",
+             "ctValCcy": "BTC", "maxMktSz": "220"},
+            {"instId": "ETH-USDT-SWAP", "state": "suspend", "ctVal": "1", "ctMult": "1", "lotSz": "0.01", "minSz": "0.01", "tickSz": "0.01",
+             "ctValCcy": "ETH"}], "только элитные бумаги; минимум — не меньше шага; не online — не live")
+        self.assertEqual((el.symbol("BTC-USDT-SWAP"), el._lever), ("BTCUSDT", {"BTCUSDT": 20, "ETHUSDT": 0}))
+        pairs, cat = fake.asked
+        self.assertEqual((pairs[1], "ACCESS-KEY" in pairs[2]), ("/api/v3/copy/futures/trading-pairs", True), "элитные бумаги — ключом")
+        self.assertEqual((cat[1], "ACCESS-KEY" in cat[2]), ("/api/v3/market/instruments?category=USDT-FUTURES", False))
+        self.assertEqual((el.simulated, el.product, el.cross_only, lv.Bitget.cross_only, lv.Okx.cross_only, el.name),
+                         (False, "USDT-FUTURES", True, False, False, "Bitget"))
+        with self.assertRaises(lv.OkxError):
+            self.el({"/api/v3/copy/futures/trading-pairs": {"code": "40014", "msg": "Incorrect permissions"}})[0].instruments()
+
+    def test_quotes_config_equity(self) -> None:
+        el, fake = self.el({"/api/v3/market/tickers": [{"lastPrice": "45658.7", "turnover24h": "2.6e9", "bid1Price": "45658.6",
+                                                         "ask1Price": "45658.8"}],
+                            "/api/v3/account/info": {"userId": "77", "ips": "1.2.3.4", "permissions": ["uta_trade", "copy_futures_order"],
+                                                     "traderType": "trader"},
+                            "/api/v3/account/assets": {"usdtEquity": "1234.5", "accountEquity": "999"}})
+        self.assertEqual((el.quote("BTC-USDT-SWAP"), el.ticker("BTC-USDT-SWAP"), el.book("BTC-USDT-SWAP")),
+                         ((45658.7, 2.6e9), 45658.7, (45658.6, 45658.8)), "цена, оборот в $, стакан")
+        self.assertEqual(fake.asked[0][1], "/api/v3/market/tickers?category=USDT-FUTURES&symbol=BTCUSDT")
+        self.assertEqual(el.config(), {"posMode": "long_short_mode", "acctLv": "2", "uid": "77", "ip": "1.2.3.4",
+                                       "perm": "uta_trade,copy_futures_order", "trader": True})
+        self.assertEqual((el.equity(), el.detect()), (1234.5, lv.BITGET_API), "капитал — usdtEquity")
+        fake.replies.update({"/api/v3/market/tickers": [], "/api/v3/account/info": "x", "/api/v3/account/assets": "x"})
+        self.assertEqual((el.quote("BTC-USDT-SWAP"), el.book("BTC-USDT-SWAP"), el.equity()), ((0.0, 0.0), (0.0, 0.0), 0.0))
+        self.assertEqual(el.config(), {"posMode": "long_short_mode", "acctLv": "2", "uid": "", "ip": "", "perm": "", "trader": False})
+        fake.replies.update({"/api/v3/account/assets": {"code": "40014", "msg": "Incorrect permissions"},
+                             "/api/v3/copy/futures/max-transferable": {"maxTransferable": "90", "available": "100"},
+                             "/api/v3/copy/futures/position-summary": [{"margin": "10", "unrealizedPnl": "-2.5"},
+                                                                       {"margin": "5", "unrealizedPnl": "1"}, "мусор"]})
+        self.assertEqual(el.equity(), 113.5, "права на счёт нет — свободное + маржа и итог позиций копи-трейдинга")
+        self.assertIn("/api/v3/copy/futures/max-transferable?coin=USDT", [a[1] for a in fake.asked])
+        fake.replies["/api/v3/copy/futures/max-transferable"] = "x"
+        fake.replies["/api/v3/copy/futures/position-summary"] = [{"margin": "-50", "unrealizedPnl": "0"}]
+        self.assertEqual(el.equity(), 0.0, "не меньше 0")
+        fake.replies["/api/v3/account/assets"] = {"code": "40037", "msg": "Apikey does not exist"}
+        with self.assertRaises(lv.OkxError) as ctx:
+            el.equity()
+        self.assertEqual(ctx.exception.code, "51001", "прочий отказ — наружу")
+
+    def test_positions_leverage_margin(self) -> None:
+        el, fake = self.el({"/api/v3/position/current-position": {"list": [
+            {"symbol": "BTCUSDT", "posSide": "long", "total": "0.5", "avgPrice": "100000", "positionBalance": "5000",
+             "unrealisedPnl": "12", "leverage": "10", "liquidationPrice": "1", "createdTime": "7", "updatedTime": "8"},
+            {"symbol": "ETHUSDT", "posSide": "short", "total": "2", "avgPrice": "3000", "positionBalance": "600"},
+            {"symbol": "SOLUSDT", "posSide": "net", "total": "1"}, {"symbol": "XRPUSDT", "posSide": "long", "total": "0"},
+            {"symbol": "", "posSide": "long", "total": "1"}, "мусор"]},
+            "/api/v3/account/set-leverage": "success"})
+        el._sym["BTC-USDT-SWAP"] = "BTCUSDT"
+        self.assertEqual(el.positions(), [
+            {"instId": "BTC-USDT-SWAP", "instType": "SWAP", "posSide": "long", "pos": "0.5", "avgPx": "100000", "mgnMode": "cross",
+             "margin": "", "imr": "5000", "upl": "12", "lever": "10", "liqPx": "1", "cTime": "7", "uTime": "8"},
+            {"instId": "ETH-USDT-SWAP", "instType": "SWAP", "posSide": "short", "pos": "2.0", "avgPx": "3000", "mgnMode": "cross",
+             "margin": "", "imr": "600", "upl": "", "lever": "", "liqPx": "", "cTime": "", "uTime": ""}],
+            "двусторонний — long/short, объём без знака; кросс — маржа в imr; без стороны и пустые — мимо")
+        self.assertEqual(fake.asked[0][1], "/api/v3/position/current-position?category=USDT-FUTURES")
+        fake.replies["/api/v3/position/current-position"] = []
+        self.assertEqual(el.positions(), [])
+        el._lever["BTCUSDT"] = 20
+        el.set_leverage("BTC-USDT-SWAP", 25, "long", "isolated")
+        el.set_leverage("ETH-USDT-SWAP", 7)
+        bodies = [a[3] for a in fake.asked if a[1] == "/api/v3/account/set-leverage"]
+        self.assertEqual(bodies, [{"category": "USDT-FUTURES", "symbol": "BTCUSDT", "leverage": "20", "marginMode": "crossed"},
+                                  {"category": "USDT-FUTURES", "symbol": "ETHUSDT", "leverage": "7", "marginMode": "crossed"}],
+                         "плечо — не выше предела копи-трейдинга, всегда кросс")
+        fake.replies["/api/v3/account/set-leverage"] = {"code": "40014", "msg": "Incorrect permissions"}
+        el.set_leverage("BTC-USDT-SWAP", 5)   # права на плечо нет — не ошибка
+        fake.replies["/api/v3/account/set-leverage"] = {"code": "40000", "msg": "symbol not found"}
+        with self.assertRaises(lv.OkxError):
+            el.set_leverage("BTC-USDT-SWAP", 5)
+        with self.assertRaises(lv.OkxError) as ctx:
+            el.add_margin("BTC-USDT-SWAP", "long", 10)
+        self.assertEqual(ctx.exception.code, "51000")
+
+    def test_orders_history_closed(self) -> None:
+        el, fake = self.el({"/api/v3/trade/place-order": {"orderId": "9", "clientOid": "c"}, "/api/v3/trade/cancel-order": {},
+                            "/api/v3/trade/order-info": {"orderId": "9", "clientOid": "c", "orderStatus": "new", "orderType": "limit",
+                                                         "timeInForce": "post_only", "cumExecQty": "0.1", "avgPrice": "100", "qty": "0.5",
+                                                         "price": "99", "side": "sell", "createdTime": "1", "updatedTime": "2",
+                                                         "feeDetail": [{"fee": "0.3"}, {"fee": "-0.2"}, "мусор"]}})
+        el._sym["BTC-USDT-SWAP"] = "BTCUSDT"
+        self.assertEqual(el.order({"instId": "BTC-USDT-SWAP", "tdMode": "isolated", "side": "sell", "posSide": "short", "ordType": "market",
+                                   "sz": "0.5", "clOrdId": "c"}), "9")
+        el.order({"instId": "BTC-USDT-SWAP", "side": "sell", "posSide": "long", "ordType": "post_only", "sz": "0.5", "px": "99"})
+        el.order({"instId": "BTC-USDT-SWAP", "side": "buy", "posSide": "net", "ordType": "limit", "sz": "1", "px": "98"})
+        bodies = [a[3] for a in fake.asked]
+        self.assertEqual(bodies[0], {"category": "USDT-FUTURES", "symbol": "BTCUSDT", "qty": "0.5", "side": "sell", "orderType": "market",
+                                     "marginMode": "crossed", "posSide": "short", "clientOid": "c"},
+                         "side и posSide — как у OKX; кросс при любом tdMode; рыночный — без цены")
+        self.assertEqual(bodies[1], {"category": "USDT-FUTURES", "symbol": "BTCUSDT", "qty": "0.5", "side": "sell", "orderType": "limit",
+                                     "marginMode": "crossed", "posSide": "long", "price": "99", "timeInForce": "post_only"},
+                         "выход мейкером — post_only")
+        self.assertEqual((bodies[2]["timeInForce"], "posSide" in bodies[2]), ("gtc", False), "лимит — gtc; net — без стороны позиции")
+        fake.replies["/api/v3/trade/place-order"] = "x"
+        self.assertEqual(el.order({"instId": "BTC-USDT-SWAP", "side": "buy", "sz": "1"}), "")
+        row = {"ordId": "9", "clOrdId": "c", "state": "live", "accFillSz": "0.1", "avgPx": "100", "fee": "-0.1", "sz": "0.5", "px": "99",
+               "side": "sell", "ordType": "post_only", "cTime": "1", "uTime": "2"}
+        got = el.get_order("BTC-USDT-SWAP", ord_id="9")
+        self.assertEqual({**got, "fee": f"{float(got['fee']):.1f}"}, row, "new — live; комиссия — сумма, расход со знаком минус")
+        self.assertEqual(fake.asked[-1][1], "/api/v3/trade/order-info?orderId=9")
+        fake.replies["/api/v3/trade/order-info"] = {"orderStatus": "cancelled", "orderType": "market"}
+        got = el.get_order("BTC-USDT-SWAP", cl_id="c")
+        self.assertEqual((got["state"], got["ordType"], got["accFillSz"], got["fee"], fake.asked[-1][1]),
+                         ("canceled", "market", "0", "0", "/api/v3/trade/order-info?clientOid=c"))
+        fake.replies["/api/v3/trade/order-info"] = {"orderStatus": "filled", "orderType": "limit", "timeInForce": "gtc"}
+        self.assertEqual((el.get_order("BTC-USDT-SWAP", "9")["state"], el.get_order("BTC-USDT-SWAP", "9")["ordType"]), ("filled", "limit"))
+        fake.replies["/api/v3/trade/order-info"] = "x"
+        self.assertEqual(el.get_order("BTC-USDT-SWAP", "9"), {})
+        el.cancel("BTC-USDT-SWAP", "9")
+        self.assertEqual(fake.asked[-1][1:4:2], ("/api/v3/trade/cancel-order", {"category": "USDT-FUTURES", "orderId": "9"}))
+        page = [{"orderId": str(i), "orderStatus": "filled"} for i in range(100)]
+        fake.replies["/api/v3/trade/history-orders"] = [{"_seq": {"list": page, "cursor": "c1"}}, {"_seq": {"list": page[:1], "cursor": "c2"}},
+                                                        {"_seq": {"list": page, "cursor": "c3"}}, {"_seq": {"list": page, "cursor": "c4"}},
+                                                        {"_seq": "x"}]
+        fake.asked.clear()
+        self.assertEqual(len(el.history("BTC-USDT-SWAP")), 101, "дальше первой сотни — по cursor; неполная страница — последняя")
+        self.assertEqual([a[1] for a in fake.asked], ["/api/v3/trade/history-orders?category=USDT-FUTURES&limit=100&symbol=BTCUSDT",
+                                                      "/api/v3/trade/history-orders?category=USDT-FUTURES&cursor=c1&limit=100&symbol=BTCUSDT"])
+        self.assertEqual(len(el.history("BTC-USDT-SWAP", pages=1)), 100, "не больше pages страниц")
+        self.assertEqual(len(el.history("BTC-USDT-SWAP", pages=1)), 100)
+        self.assertEqual(el.history("BTC-USDT-SWAP"), [])
+        fake.replies["/api/v3/position/history-position"] = {"list": [
+            {"posSide": "short", "netProfit": "-45.5", "cumRealisedPnl": "-0.1", "openFeeTotal": "-22.5", "closeFeeTotal": "-22.75",
+             "totalFunding": "-0.2", "openPriceAvg": "1960", "closePriceAvg": "1959", "createdTime": "1", "updatedTime": "2"}, {}, "мусор"]}
+        self.assertEqual(el.closed("BTC-USDT-SWAP"), [
+            {"instId": "BTC-USDT-SWAP", "type": "2", "posSide": "short", "realizedPnl": "-45.5", "pnl": "-0.1", "fee": "-45.25",
+             "fundingFee": "-0.2", "openAvgPx": "1960", "closeAvgPx": "1959", "cTime": "1", "uTime": "2"},
+            {"instId": "BTC-USDT-SWAP", "type": "2", "posSide": "", "realizedPnl": "", "pnl": "", "fee": "0.0", "fundingFee": "0",
+             "openAvgPx": "", "closeAvgPx": "", "cTime": "", "uTime": ""}], "итог — netProfit (с комиссиями и фандингом)")
+        self.assertEqual(fake.asked[-1][1], "/api/v3/position/history-position?category=USDT-FUTURES&limit=100&symbol=BTCUSDT")
+        fake.replies["/api/v3/position/history-position"] = "x"
+        self.assertEqual(el.closed("BTC-USDT-SWAP"), [])
+
+    def test_elite_trader_from_env(self) -> None:
+        sh = lv.Shared(hl=self.hl)
+        sig = lv.Signals(self.db)
+        self.assertIsNone(lv.bitget_trader(self.dir, sig, sh, env={"BITGET_API_KEY": "k"}, elite=True))
+        self.assertFalse(os.path.exists(os.path.join(self.dir, lv.BITGET_ELITE_DIR)), "ключа портфеля нет — не подключали")
+        self.assertIsNone(lv.bitget_trader(self.dir, sig, sh, env={"BITGET_ELITE_API_SECRET": "s"}, elite=True))
+        with open(os.path.join(self.dir, lv.BITGET_ELITE_DIR, "live", "state.json"), encoding="utf-8") as f:
+            self.assertIn("ключ Bitget (элитный трейдер) неполный (нужны BITGET_ELITE_API_KEY, BITGET_ELITE_API_SECRET, "
+                          "BITGET_ELITE_API_PASSPHRASE", json.load(f)["error"])
+        env = {"BITGET_ELITE_API_KEY": "k", "BITGET_ELITE_API_SECRET": "s", "BITGET_ELITE_API_PASSPHRASE": "p", "BITGET_DEMO": "1"}
+        fake = FakeBitget({"/api/v3/account/assets": {"usdtEquity": "500"},
+                           "/api/v3/copy/futures/trading-pairs": [{"symbol": "BTCUSDT", "leverage": "20"}],
+                           "/api/v3/market/instruments": [{"symbol": "BTCUSDT", "baseCoin": "BTC", "type": "perpetual", "status": "online",
+                                                           "priceMultiplier": "0.1", "quantityMultiplier": "0.0001"}],
+                           "/api/v3/account/info": {"ips": "", "traderType": "not_trader", "permissions": ["uta_trade"]}})
+        tr = lv.bitget_trader(self.dir, sig, sh, env=env, transport=fake, elite=True)
+        if tr is None:
+            self.fail("ключ принят — трейдер есть")
+        self.assertIsInstance(tr.okx, lv.BitgetElite)
+        self.assertEqual((tr.okx.simulated, tr.st["venue"], list(tr.instr), tr.switch),
+                         (False, "Bitget", ["BTC-USDT-SWAP"], os.path.join(self.dir, lv.BITGET_ELITE_DIR, "switch.json")),
+                         "портфель — только реальный счёт (BITGET_DEMO — не ему), свой каталог")
+        events = " ".join(str(e) for e in tr.st["events"])
+        for s in ("ключ Bitget (элитный трейдер) принят (РЕАЛЬНЫЙ счёт); позиции: long_short_mode; права ключа: uta_trade",
+                  "ключ Bitget (элитный трейдер) без привязки к IP", "Bitget не считает счёт элитным трейдером",
+                  "старт Bitget (элитный трейдер) (РЕАЛЬНЫЙ счёт)"):
+            self.assertIn(s, events)
+        fake.replies["/api/v3/account/info"] = {"ips": "1.2.3.4", "traderType": "trader"}
+        tr = lv.bitget_trader(self.dir, sig, sh, env=env, transport=fake, elite=True)
+        if tr is None:
+            self.fail("ключ принят — трейдер есть")
+        events = " ".join(str(e) for e in tr.st["events"][-3:])
+        self.assertNotIn("элитным трейдером —", events)
+        self.assertNotIn("без привязки к IP", events)
+        fake.replies["/api/v3/account/assets"] = {"code": "40037", "msg": "Apikey does not exist"}
+        self.assertIsNone(lv.bitget_trader(self.dir, sig, sh, env=env, transport=fake, elite=True))
+        with open(os.path.join(self.dir, lv.BITGET_ELITE_DIR, "live", "state.json"), encoding="utf-8") as f:
+            self.assertIn("ключ Bitget (элитный трейдер) не принят", " ".join(str(e) for e in json.load(f)["events"][-1:]))
+        self.assertIsNone(lv.bitget_trader(self.dir, sig, sh, env={k: v for k, v in env.items() if k != "BITGET_DEMO"}),
+                          "обычный Bitget — своим ключом, не ключом портфеля")
+        self.assertIn(os.path.join(self.dir, lv.BITGET_ELITE_DIR, "live", "trades.jsonl"), lv.trade_files(self.dir),
+                      "сделки портфеля — в статистику сохранённых")
+
+
+class SimElite:
+    """Простой портфель элитного трейдера Bitget (API v3): двусторонний режим,
+    только кросс; рыночный ордер исполняется сразу по цене. Для сценария
+    «трейдер вошёл — бот вошёл; вышел — вышел» через модуль портфеля."""
+
+    def __init__(self, px: float = 100_000.0) -> None:
+        self.px = px
+        self.pos: dict[tuple[str, str], dict[str, Any]] = {}
+        self.orders: list[dict[str, Any]] = []
+        self.closed: list[dict[str, Any]] = []
+        self.posts: list[tuple[str, dict[str, Any]]] = []
+
+    def __call__(self, method: str, url: str, headers: dict[str, str], body: bytes | None) -> Any:
+        path, _, query = url.removeprefix(lv.BITGET_API).partition("?")
+        q = dict(x.split("=", 1) for x in query.split("&") if x)
+        b = json.loads(body) if body else {}
+        if method == "POST":
+            self.posts.append((path, b))
+        data: Any = {}
+        if path == "/api/v3/copy/futures/trading-pairs":
+            data = [{"symbol": "BTCUSDT", "leverage": "20"}]
+        elif path == "/api/v3/market/instruments":
+            data = [{"symbol": "BTCUSDT", "baseCoin": "BTC", "type": "perpetual", "status": "online", "priceMultiplier": "0.1",
+                     "quantityMultiplier": "0.0001", "minOrderQty": "0.0001", "maxMarketOrderQty": "100"}]
+        elif path == "/api/v3/market/tickers":
+            data = [{"lastPrice": str(self.px), "bid1Price": str(self.px - 1), "ask1Price": str(self.px + 1), "turnover24h": "1e10"}]
+        elif path == "/api/v3/account/assets":
+            data = {"usdtEquity": "120000"}
+        elif path == "/api/v3/account/info":
+            data = {"traderType": "trader", "ips": "1.2.3.4"}
+        elif path == "/api/v3/position/current-position":
+            data = {"list": [{"symbol": s, "posSide": side, "total": str(p["size"]), "avgPrice": str(p["avg"]), "marginMode": "crossed",
+                              "positionBalance": "1000", "unrealisedPnl": "0", "leverage": "5"} for (s, side), p in self.pos.items()]}
+        elif path == "/api/v3/trade/place-order":
+            data = self.place(b)
+        elif path == "/api/v3/trade/order-info":
+            hit = [o for o in self.orders if o["orderId"] == q.get("orderId") or o["clientOid"] == q.get("clientOid")]
+            if not hit:
+                return {"code": "40109", "msg": "The data of the order cannot be found"}
+            data = hit[0]
+        elif path == "/api/v3/trade/history-orders":
+            data = {"list": list(self.orders), "cursor": ""}
+        elif path == "/api/v3/position/history-position":
+            data = {"list": list(self.closed), "cursor": ""}
+        return {"code": "00000", "msg": "success", "data": data}
+
+    def place(self, b: dict[str, Any]) -> dict[str, Any]:
+        oid = str(len(self.orders) + 1)
+        size, key = float(b["qty"]), (b["symbol"], b["posSide"])
+        o = {"orderId": oid, "clientOid": b.get("clientOid", ""), "symbol": b["symbol"], "qty": b["qty"], "side": b["side"],
+             "orderType": b["orderType"], "timeInForce": b.get("timeInForce", ""), "price": b.get("price", ""), "orderStatus": "live",
+             "cumExecQty": "0", "avgPrice": "", "feeDetail": [], "createdTime": "1", "updatedTime": "1"}
+        self.orders.append(o)
+        if b["orderType"] == "market":
+            opening = (b["side"] == "buy") == (b["posSide"] == "long")
+            cur = self.pos.get(key)
+            if opening:
+                if cur:
+                    cur["size"] += size
+                else:
+                    self.pos[key] = {"size": size, "avg": self.px}
+            elif cur:
+                cur["size"] -= size
+                if cur["size"] < 1e-12:
+                    sign = 1 if b["posSide"] == "long" else -1
+                    pnl = (self.px - cur["avg"]) * size * sign
+                    self.closed.append({"posSide": b["posSide"], "netProfit": str(round(pnl - 1, 6)), "cumRealisedPnl": str(pnl),
+                                        "openFeeTotal": "-0.5", "closeFeeTotal": "-0.5", "totalFunding": "0",
+                                        "openPriceAvg": str(cur["avg"]), "closePriceAvg": str(self.px), "createdTime": "1",
+                                        "updatedTime": str(10**15)})
+                    del self.pos[key]
+            o.update(orderStatus="filled", cumExecQty=b["qty"], avgPrice=str(self.px), feeDetail=[{"fee": str(0.0006 * size * self.px)}])
+        return {"orderId": oid, "clientOid": o["clientOid"]}
+
+
+class BitgetEliteScenarioTest(base.Base):
+    """Сценарий через портфель элитного трейдера: та же логика торговли, кросс."""
+
+    def test_enter_and_exit_with_the_trader_cross_only(self) -> None:
+        tr = self.go()
+        sim = SimElite()
+        tr.okx = lv.BitgetElite("K", "S", "P", transport=sim, clock=lambda: self.now / 1000)
+        tr.pos_mode = ""
+        self.opened(tr)
+        self.assertIn(("BTCUSDT", "long"), sim.pos, "трейдер открыл лонг — бот вошёл в портфель")
+        op = self.open()
+        if op is None:
+            self.fail("вошли — запись есть")
+        self.assertEqual((op["inst"], op["side"], op["td"]), ("BTC-USDT-SWAP", 1, "cross"),
+                         "изолированной у портфеля нет — копия в кроссе (у трейдера — изолированная)")
+        enter = [b for path, b in sim.posts if path == "/api/v3/trade/place-order"]
+        self.assertEqual((enter[0]["side"], enter[0]["posSide"], enter[0]["marginMode"]), ("buy", "long", "crossed"))
+        lev = [b for path, b in sim.posts if path == "/api/v3/account/set-leverage"]
+        self.assertEqual([x["marginMode"] for x in lev], ["crossed"], "плечо — кросса, до ордера")
+        sim.px = 101_000.0
+        self.his("0xt", "BTC", 0.5, 0.5, "A", 101_000.0)   # вышел
+        for _ in range(4):
+            self.step(tr)
+        self.assertEqual(sim.pos, {}, "вышел — и мы вышли")
+        exits = [b for path, b in sim.posts if path == "/api/v3/trade/place-order" and b["side"] == "sell"]
+        self.assertEqual(exits[0]["posSide"], "long", "выход из лонга — продажей по стороне long")
+        self.assertEqual(self.state()["opens"], [])
+        t = self.trades()
+        self.assertEqual(len(t), 1)
+        self.assertAlmostEqual(t[0]["pnl"], float(sim.closed[0]["netProfit"]), msg="итог — из истории позиций портфеля")
 
 
 if __name__ == "__main__":

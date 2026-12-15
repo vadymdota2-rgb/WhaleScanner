@@ -39,7 +39,7 @@ export PYTHONDONTWRITEBYTECODE=1        # никакого __pycache__ в кат
 ## 1. Версии — дошёл ли автодеплой
 
 ```bash
-git -C ~/WhaleScanner log --oneline -1     # ожидается «Автоторговля: Bitget — свой счёт владельца (классический, демо сначала)» или новее
+git -C ~/WhaleScanner log --oneline -1     # ожидается «Автоторговля: Bitget — портфель элитного трейдера (копи-трейдинг, API v3)» или новее
 git -C ~/WalletTracker log --oneline -1    # ожидается «Автоторговля: у сохранённых, прошедших сверку с Hyperliquid, — галочка и дата следующей» или новее
 systemctl show whale-autotrade -p ActiveEnterTimestamp   # служба перезапускается сама, когда меняется её код
 git -C ~/WhaleScanner log -1 --format=%ci -- tools/autotrade_live.py tools/autotrade_core.py
@@ -571,36 +571,40 @@ ROI — от капитала на каждую сделку, пополнени
 — единицы (Hyperliquid иногда молчит); много — доложить. Кошельки — только
 первые 10 знаков.
 
-## 4з. Свой счёт Bitget (только чтение; раздел 175 устройства)
+## 4з. Свой счёт Bitget и портфель элитного трейдера (только чтение; разделы 175–176 устройства)
 
-Подключён, только если владелец добавил ключ Bitget в окружение службы —
-`/etc/whale-autotrade.env` НЕ открывать: есть ли Bitget — по каталогу модуля.
+Подключены, только если владелец добавил ключ в окружение службы —
+`/etc/whale-autotrade.env` НЕ открывать: есть ли счёт — по каталогу модуля
+(`bitget` — обычный счёт, `bitget_elite` — портфель элитного трейдера).
 
 ```bash
 cd "$T" && python3 -B - <<'PY'
 import json, os, time
-d = os.path.join(os.environ.get("WT_AUTOTRADE_DIR") or os.path.expanduser("~/WalletTracker/autotrade_data"), "bitget")
-if not os.path.isdir(d):
-    print("Bitget не подключён (каталога нет) — так и должно быть, пока владелец не добавил ключ"); raise SystemExit
-print("каталог:", oct(os.stat(d).st_mode & 0o777))
-try:
-    sw = json.load(open(os.path.join(d, "switch.json"), encoding="utf-8"))
-except (OSError, ValueError):
-    sw = {}
-print("«Старт Bitget»:", sw.get("on") is True)
-try:
-    st = json.load(open(os.path.join(d, "live", "state.json"), encoding="utf-8"))
-except (OSError, ValueError) as e:
-    print("состояния нет:", e); raise SystemExit
-print("права state.json:", oct(os.stat(os.path.join(d, "live", "state.json")).st_mode & 0o777))
-beat = st.get("heartbeat") or 0
-print("площадка:", st.get("venue"), "| демо:", st.get("simulated"), "| сигнал жизни", round(time.time() - beat / 1000), "с назад",
-      "| капитал:", st.get("equity"), "| ошибка:", st.get("error") or "нет")
-for o in st.get("opens") or []:
-    print("позиция бота:", o.get("inst"), "сторона", o.get("side"), "объём", o.get("size"), "режим", o.get("td"),
-          "трейдер", str(o.get("wallet") or "")[:10] + "…")
-for e in (st.get("events") or [])[-15:]:
-    print("событие:", e if isinstance(e, str) else e)
+root = os.environ.get("WT_AUTOTRADE_DIR") or os.path.expanduser("~/WalletTracker/autotrade_data")
+for sub in ("bitget", "bitget_elite"):
+    d = os.path.join(root, sub)
+    print("===", sub)
+    if not os.path.isdir(d):
+        print("не подключён (каталога нет) — так и должно быть, пока владелец не добавил ключ"); continue
+    print("каталог:", oct(os.stat(d).st_mode & 0o777))
+    try:
+        sw = json.load(open(os.path.join(d, "switch.json"), encoding="utf-8"))
+    except (OSError, ValueError):
+        sw = {}
+    print("«Старт»:", sw.get("on") is True)
+    try:
+        st = json.load(open(os.path.join(d, "live", "state.json"), encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        print("состояния нет:", e); continue
+    print("права state.json:", oct(os.stat(os.path.join(d, "live", "state.json")).st_mode & 0o777))
+    beat = st.get("heartbeat") or 0
+    print("площадка:", st.get("venue"), "| демо:", st.get("simulated"), "| сигнал жизни", round(time.time() - beat / 1000), "с назад",
+          "| капитал:", st.get("equity"), "| ошибка:", st.get("error") or "нет")
+    for o in st.get("opens") or []:
+        print("позиция бота:", o.get("inst"), "сторона", o.get("side"), "объём", o.get("size"), "режим", o.get("td"),
+              "трейдер", str(o.get("wallet") or "")[:10] + "…")
+    for e in (st.get("events") or [])[-15:]:
+        print("событие:", e if isinstance(e, str) else e)
 PY
 journalctl -u whale-autotrade --since '-1 day' --no-pager | grep -iE 'bitget' | tail -20
 ```
@@ -612,6 +616,16 @@ journalctl -u whale-autotrade --since '-1 day' --no-pager | grep -iE 'bitget' | 
 документации Bitget не описаны — служба переводит их по тексту): код Bitget,
 текст и в какой код OKX переведён (в строке события: «Bitget 5xxxx: текст
 [код Bitget …]»).
+
+Портфель элитного трейдера (`bitget_elite`, если подключён): «ключ Bitget
+(элитный трейдер) принят (РЕАЛЬНЫЙ счёт); позиции: long_short_mode; права
+ключа: …» — доложить список прав дословно; бумаг в каталоге — только элитные
+(десятки–сотни); нет строки «Bitget не считает счёт элитным трейдером»; все
+позиции бота — режим `cross`. Капитал портфеля сверить с тем, что владелец
+видит в приложении Bitget (портфель элитного трейдера): совпадает ли
+(служба берёт `usdtEquity`, без права на счёт — свободное плюс маржа и итог
+позиций копи-трейдинга). Ответы API v3 элитного портфеля проверены только по
+документации — любой отказ Bitget доложить дословно.
 
 ## 5. Бэктеста нет — его файлы убраны
 
@@ -731,6 +745,6 @@ rm -rf "$T"
    сами ключи и содержимое хранилища не открывать и не выводить.
 9. Права на файлы модуля (шаг 8а): состояние и ключи — 600, входящий ключ
    не висит; учёт бюджетов открывается API.
-10. Свой счёт Bitget (шаг 4з): подключён ли, демо или реальный, жив ли,
+10. Свой счёт Bitget и портфель элитного трейдера (шаг 4з): подключены ли, демо или реальный, живы ли,
     капитал, позиции, ошибка; дословно — каждая строка отказа Bitget.
 11. Что не так — отдельным списком, с точной строкой из журнала.

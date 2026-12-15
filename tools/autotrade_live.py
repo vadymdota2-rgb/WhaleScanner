@@ -11,6 +11,8 @@
     BITGET_API_KEY, BITGET_API_SECRET, BITGET_API_PASSPHRASE — свой счёт Bitget (классический, фьючерсы
                                                        USDT-M; параллельно со своим OKX, 14.12.2026); нет — Bitget не подключён
     BITGET_DEMO=1                                      — демо-счёт Bitget (ключ демо-счёта)
+    BITGET_ELITE_API_KEY, BITGET_ELITE_API_SECRET, BITGET_ELITE_API_PASSPHRASE — портфель элитного трейдера
+                                                       Bitget (копи-трейдинг, ключ «Elite Trading API», 15.12.2026)
 
 Правила владельца (28.11.2026 — 12.12.2026):
 - отбор кандидатов — раз в сутки (UTC), по их сделкам в базе бота за 180
@@ -623,6 +625,8 @@ def dec(v: Any) -> Decimal | None:
 class Okx:
     """Подписанный REST OKX v5. Секреты — только в памяти этого объекта."""
 
+    cross_only = False   # изолированная маржа есть
+
     def __init__(self, key: str, secret: str, passphrase: str, simulated: bool,
                  transport: Transport | None = None, base: str = core.OKX_API, shared: Shared | None = None) -> None:
         self._key, self._secret, self._pass = key, secret, passphrase
@@ -844,6 +848,7 @@ class Bitget:
     свои монеты SUSDT)."""
 
     name = "Bitget"
+    cross_only = False   # изолированная маржа есть
 
     def __init__(self, key: str, secret: str, passphrase: str, demo: bool, transport: Transport | None = None,
                  base: str = BITGET_API, clock: Callable[[], float] = time.time) -> None:
@@ -1062,7 +1067,189 @@ class Bitget:
                 for h in rows]
 
 
-Exchange = Okx | Bitget   # биржа для трейдера: вызовы и ответы — в форме OKX
+# ── Bitget: портфель элитного трейдера (копи-трейдинг, API v3) ───────────────
+# Правило владельца 15.12.2026: «хочу создать аккаунт элитного трейдера на
+# Bitget и через API торговать нашим ботом там» — подписчики Bitget повторяют
+# сделки бота. Портфель элитного трейдера — отдельный счёт со своим ключом
+# («Elite Trading API Key»), вызовы — единого счёта (UTA, API v3), и у него
+# через API: только кросс-маржа, только двусторонний режим позиций, только
+# «элитные» бумаги (/api/v3/copy/futures/trading-pairs), без демо-счёта.
+# Стоп-лосса на бирже нет (решение владельца 15.12.2026: «без стопа» — как у
+# трейдера на Hyperliquid, держим до его выхода); стоп-кран кросс-копий
+# службы (_brake) — как на OKX.
+BITGET_ORDER_STATE = {"new": "live", "cancelled": "canceled"}   # состояние ордера v3 → OKX (прочие — те же)
+
+
+class BitgetElite(Bitget):
+    """Подписанный REST Bitget v3 для портфеля элитного трейдера — те же
+    вызовы и ответы в форме OKX, что у Bitget (подпись у v3 та же)."""
+
+    cross_only = True    # изолированной маржи у портфеля элитного трейдера нет
+
+    def __init__(self, key: str, secret: str, passphrase: str, transport: Transport | None = None,
+                 base: str = BITGET_API, clock: Callable[[], float] = time.time) -> None:
+        super().__init__(key, secret, passphrase, False, transport, base, clock)
+        self.product = BITGET_PRODUCT
+        self._lever: dict[str, int] = {}   # символ → наибольшее плечо копи-трейдинга по бумаге
+
+    def instruments(self, inst_type: str = "SWAP") -> list[dict[str, Any]]:
+        """Каталог в форме OKX — только бумаги копи-трейдинга (элитные): по
+        ним подписчики повторяют сделки, прочие портфелю закрыты. Контракт —
+        1 монета, шаг — quantityMultiplier, минимум — minOrderQty, шаг цены —
+        priceMultiplier, предел рыночного — maxMarketOrderQty; торгуется
+        (online) — live."""
+        if inst_type != "SWAP":
+            return []
+        lever = {}
+        for r in _bitget_rows(self.call("GET", "/api/v3/copy/futures/trading-pairs")):
+            if r.get("symbol"):
+                lever[str(r["symbol"])] = int(num(r.get("leverage")))
+        out = []
+        for r in _bitget_rows(self.call("GET", "/api/v3/market/instruments", {"category": self.product}, private=False)):
+            sym, base = str(r.get("symbol") or ""), str(r.get("baseCoin") or "")
+            if r.get("type") != "perpetual" or sym not in lever or not base:
+                continue
+            step, lot = dec(r.get("priceMultiplier")), dec(r.get("quantityMultiplier"))
+            if step is None or lot is None:
+                continue
+            least = dec(r.get("minOrderQty")) or lot
+            inst = f"{base}-USDT-SWAP"
+            self._sym[inst], self._lever[sym] = sym, lever[sym]
+            out.append({"instId": inst, "state": "live" if r.get("status") == "online" else "suspend", "ctVal": "1", "ctMult": "1",
+                        "lotSz": fmt_dec(lot), "minSz": fmt_dec(max(least, lot)), "tickSz": fmt_dec(step), "ctValCcy": base,
+                        **({"maxMktSz": str(r["maxMarketOrderQty"])} if dec(r.get("maxMarketOrderQty")) else {})})
+        return out
+
+    def _ticker(self, inst: str) -> dict[str, Any]:
+        rows = _bitget_rows(self.call("GET", "/api/v3/market/tickers", {"category": self.product, "symbol": self.symbol(inst)},
+                                      private=False))
+        return rows[0] if rows else {}
+
+    def book(self, inst: str) -> tuple[float, float]:
+        r = self._ticker(inst)
+        return max(0.0, num(r.get("bid1Price"))), max(0.0, num(r.get("ask1Price")))
+
+    def quote(self, inst: str) -> tuple[float, float]:
+        """Цена и оборот за 24 часа в $ (turnover24h)."""
+        r = self._ticker(inst)
+        return max(0.0, num(r.get("lastPrice"))), max(0.0, num(r.get("turnover24h")))
+
+    def config(self) -> dict[str, Any]:
+        """Настройки в форме OKX: режим — всегда двусторонний (другого у
+        портфеля нет), uid, IP и права ключа, trader — элитный ли трейдер."""
+        info = self.call("GET", "/api/v3/account/info")
+        info = info if isinstance(info, dict) else {}
+        perm = info.get("permissions")
+        return {"posMode": "long_short_mode", "acctLv": "2", "uid": str(info.get("userId") or ""), "ip": str(info.get("ips") or ""),
+                "perm": ",".join(str(x) for x in perm) if isinstance(perm, list) else "", "trader": info.get("traderType") == "trader"}
+
+    def equity(self) -> float:
+        """Капитал портфеля в USDT (usdtEquity). Ключу без права на счёт —
+        свободное (max-transferable) плюс маржа и итог позиций копи-трейдинга."""
+        try:
+            d = self.call("GET", "/api/v3/account/assets")
+        except OkxError as e:
+            if e.code != "50120":
+                raise
+            free = self.call("GET", "/api/v3/copy/futures/max-transferable", {"coin": self.coin})
+            pos = _bitget_rows(self.call("GET", "/api/v3/copy/futures/position-summary"))
+            return max(0.0, num(free.get("available") if isinstance(free, dict) else 0)
+                       + sum(num(p.get("margin")) + num(p.get("unrealizedPnl")) for p in pos))
+        return max(0.0, num(d.get("usdtEquity"))) if isinstance(d, dict) else 0.0
+
+    def positions(self) -> list[dict[str, Any]]:
+        """Позиции портфеля в форме OKX: двусторонний режим — long/short,
+        кросс — маржа в imr."""
+        out = []
+        inst_of = {v: k for k, v in self._sym.items()}
+        d = self.call("GET", "/api/v3/position/current-position", {"category": self.product})
+        for p in _bitget_rows(d.get("list")) if isinstance(d, dict) else []:
+            sym, side, size = str(p.get("symbol") or ""), p.get("posSide"), num(p.get("total"))
+            if not sym or side not in ("long", "short") or size <= 0:
+                continue
+            out.append({"instId": inst_of.get(sym) or (sym.removesuffix(self.coin) + "-USDT-SWAP"), "instType": "SWAP",
+                        "posSide": str(side), "pos": str(size), "avgPx": str(p.get("avgPrice") or ""), "mgnMode": "cross",
+                        "margin": "", "imr": str(p.get("positionBalance") or ""), "upl": str(p.get("unrealisedPnl") or ""),
+                        "lever": str(p.get("leverage") or ""), "liqPx": str(p.get("liquidationPrice") or ""),
+                        "cTime": str(p.get("createdTime") or ""), "uTime": str(p.get("updatedTime") or "")})
+        return out
+
+    def set_leverage(self, inst: str, lever: int, pos_side: str = "", mode: str = "isolated") -> None:
+        """Плечо кросса по бумаге — не выше предела копи-трейдинга. Ключу без
+        права менять плечо — не ошибка: у кросса плечо задаёт лишь начальную
+        маржу, размер позиции — в ордере."""
+        sym = self.symbol(inst)
+        cap = self._lever.get(sym, 0)
+        try:
+            self.call("POST", "/api/v3/account/set-leverage",
+                      body={"category": self.product, "symbol": sym, "leverage": str(min(lever, cap) if cap > 0 else lever),
+                            "marginMode": "crossed"})
+        except OkxError as e:
+            if e.code != "50120":
+                raise
+
+    def add_margin(self, inst: str, pos_side: str, amt: float) -> None:
+        raise OkxError("51000", "кросс-маржа: доложить маржу в позицию нельзя", "Bitget")
+
+    def order(self, body: dict[str, Any]) -> str:
+        """Ордер OKX → Bitget v3: side и posSide — те же, что у OKX
+        (двусторонний режим), sz — qty (контракт = монета), ordType market /
+        post_only / limit — orderType и timeInForce, кросс."""
+        kind = str(body.get("ordType") or "market")
+        b = {"category": self.product, "symbol": self.symbol(str(body.get("instId") or "")), "qty": str(body.get("sz") or ""),
+             "side": str(body.get("side") or ""), "orderType": "market" if kind == "market" else "limit", "marginMode": "crossed",
+             **({"posSide": str(body["posSide"])} if body.get("posSide") in ("long", "short") else {}),
+             **({"price": str(body.get("px") or ""), "timeInForce": "post_only" if kind == "post_only" else "gtc"} if kind != "market" else {}),
+             **({"clientOid": str(body["clOrdId"])} if body.get("clOrdId") else {})}
+        d = self.call("POST", "/api/v3/trade/place-order", body=b)
+        return str(d.get("orderId") or "") if isinstance(d, dict) else ""
+
+    def _order_row(self, o: dict[str, Any], state: object) -> dict[str, Any]:
+        """Ордер v3 в форме OKX: комиссия — сумма feeDetail, расход со знаком минус."""
+        kind = "market" if o.get("orderType") == "market" else "post_only" if o.get("timeInForce") == "post_only" else "limit"
+        fee = sum(num(f.get("fee")) for f in _bitget_rows(o.get("feeDetail")))
+        st = str(state or "")
+        return {"ordId": str(o.get("orderId") or ""), "clOrdId": str(o.get("clientOid") or ""), "state": BITGET_ORDER_STATE.get(st, st),
+                "accFillSz": str(o.get("cumExecQty") or "0"), "avgPx": str(o.get("avgPrice") or ""), "fee": str(-abs(fee)),
+                "sz": str(o.get("qty") or ""), "px": str(o.get("price") or ""), "side": str(o.get("side") or ""), "ordType": kind,
+                "cTime": str(o.get("createdTime") or ""), "uTime": str(o.get("updatedTime") or "")}
+
+    def get_order(self, inst: str, ord_id: str = "", cl_id: str = "") -> dict[str, Any]:
+        d = self.call("GET", "/api/v3/trade/order-info", {"orderId": ord_id} if ord_id else {"clientOid": cl_id})
+        return self._order_row(d, d.get("orderStatus")) if isinstance(d, dict) else {}
+
+    def cancel(self, inst: str, ord_id: str) -> None:
+        self.call("POST", "/api/v3/trade/cancel-order", body={"category": self.product, "orderId": ord_id})
+
+    def history(self, inst: str, pages: int = 4) -> list[dict[str, Any]]:
+        """Последние ордера по бумаге: до pages страниц по 100 (дальше — по cursor)."""
+        out: list[dict[str, Any]] = []
+        after = ""
+        while True:
+            d = self.call("GET", "/api/v3/trade/history-orders",
+                          {"category": self.product, "symbol": self.symbol(inst), "limit": "100", **({"cursor": after} if after else {})})
+            d = d if isinstance(d, dict) else {}
+            got = _bitget_rows(d.get("list"))
+            out += [self._order_row(o, o.get("orderStatus")) for o in got]
+            pages -= 1
+            after = str(d.get("cursor") or "") if len(got) == 100 else ""
+            if not after or pages <= 0:
+                return out
+
+    def closed(self, inst: str) -> list[dict[str, Any]]:
+        """Закрытые позиции по бумаге в форме OKX: итог с комиссиями и
+        фандингом — netProfit; комиссии v3 — уже расход со знаком минус."""
+        d = self.call("GET", "/api/v3/position/history-position", {"category": self.product, "symbol": self.symbol(inst), "limit": "100"})
+        rows = _bitget_rows(d.get("list")) if isinstance(d, dict) else []
+        return [{"instId": inst, "type": "2", "posSide": str(h.get("posSide") or ""), "realizedPnl": str(h.get("netProfit") or ""),
+                 "pnl": str(h.get("cumRealisedPnl") or ""), "fee": str(num(h.get("openFeeTotal")) + num(h.get("closeFeeTotal"))),
+                 "fundingFee": str(h.get("totalFunding") or "0"), "openAvgPx": str(h.get("openPriceAvg") or ""),
+                 "closeAvgPx": str(h.get("closePriceAvg") or ""), "cTime": str(h.get("createdTime") or ""),
+                 "uTime": str(h.get("updatedTime") or "")}
+                for h in rows]
+
+
+Exchange = Okx | Bitget   # биржа для трейдера: вызовы и ответы — в форме OKX (BitgetElite — тоже Bitget)
 
 
 def inst_type(inst: str) -> str:
@@ -1301,7 +1488,8 @@ def archive_trades(data_dir: str, home: str, acc: str, now: float) -> None:
 
 def trade_files(data_dir: str) -> list[str]:
     """Файлы сделок всех счетов: свой, друзей и удалённых друзей."""
-    paths = [os.path.join(data_dir, "live", "trades.jsonl"), os.path.join(data_dir, BITGET_DIR, "live", "trades.jsonl")]
+    paths = [os.path.join(data_dir, "live", "trades.jsonl"), *(os.path.join(data_dir, d, "live", "trades.jsonl")
+                                                              for d in (BITGET_DIR, BITGET_ELITE_DIR))]
     with contextlib.suppress(OSError):
         paths += sorted(os.path.join(e.path, "live", "trades.jsonl") for e in os.scandir(os.path.join(data_dir, "accounts"))
                         if e.is_dir(follow_symlinks=False) and ACCOUNT_ID.fullmatch(e.name))
@@ -3238,6 +3426,10 @@ class Trader:
         if margin <= 0:
             margin, lev, cross = cap * MARGIN_FRAC, core.ISO_MAX_LEV, False
         td = "cross" if cross else "isolated"   # как у трейдера: кросс — его капитал — половина стойла
+        if self.okx.cross_only:
+            # Изолированной нет (портфель элитного трейдера Bitget): размер — как у
+            # изолированной, маржа — кросс; убыток держит стоп-кран (_brake) — до половины стойла.
+            td = "cross"
         if his is not None:
             # Его стойло: все его позиции вместе — не больше самого стойла.
             room = cap - self.slot_used(slot)
@@ -4407,27 +4599,35 @@ def owner_trader(data_dir: str, sig: Signals, shared: Shared, friends: Accounts 
 
 
 BITGET_DIR = "bitget"   # каталог своего счёта Bitget в каталоге модуля (свои live/ и switch.json)
+BITGET_ELITE_DIR = "bitget_elite"   # портфель элитного трейдера Bitget — свой каталог
 
 
 def bitget_trader(data_dir: str, sig: Signals, shared: Shared, kept: Kept | None = None,
-                  env: dict[str, str] | None = None, transport: Transport | None = None) -> Trader | None:
+                  env: dict[str, str] | None = None, transport: Transport | None = None, elite: bool = False) -> Trader | None:
     """Свой счёт Bitget (правило владельца 14.12.2026: параллельно со своим
     OKX): ключ — только из окружения службы (BITGET_API_KEY, BITGET_API_SECRET,
     BITGET_API_PASSPHRASE в /etc/whale-autotrade.env), BITGET_DEMO=1 — демо-счёт
-    Bitget. Ключа нет — None, без записи (Bitget не подключали). Не принят — ошибка
-    во вкладку, None (служба пробует снова). Каталог — BITGET_DIR: свои позиции,
+    Bitget. elite — портфель элитного трейдера (правило владельца 15.12.2026):
+    свой ключ BITGET_ELITE_API_KEY, BITGET_ELITE_API_SECRET,
+    BITGET_ELITE_API_PASSPHRASE, только реальный счёт. Ключа нет — None, без
+    записи (не подключали). Не принят — ошибка во вкладку, None (служба
+    пробует снова). Каталог — BITGET_DIR (BITGET_ELITE_DIR): свои позиции,
     сделки, «Старт»/«Стоп»; та же логика торговли и те же сохранённые."""
     e = env if env is not None else os.environ
-    key, secret, pw = (e.get(k, "") for k in ("BITGET_API_KEY", "BITGET_API_SECRET", "BITGET_API_PASSPHRASE"))
+    names = ("BITGET_ELITE_API_KEY", "BITGET_ELITE_API_SECRET", "BITGET_ELITE_API_PASSPHRASE") if elite \
+        else ("BITGET_API_KEY", "BITGET_API_SECRET", "BITGET_API_PASSPHRASE")
+    key, secret, pw = (e.get(k, "") for k in names)
     if not (key or secret or pw):
         return None
-    home = os.path.join(data_dir, BITGET_DIR)
+    what = "Bitget (элитный трейдер)" if elite else "Bitget"
+    home = os.path.join(data_dir, BITGET_ELITE_DIR if elite else BITGET_DIR)
     os.makedirs(os.path.join(home, "live"), mode=0o700, exist_ok=True)
     if not (key and secret and pw):
-        note_error(os.path.join(home, "live"), "ключ Bitget неполный (нужны BITGET_API_KEY, BITGET_API_SECRET, "
-                                               "BITGET_API_PASSPHRASE в /etc/whale-autotrade.env)", now_ms())
+        note_error(os.path.join(home, "live"), f"ключ {what} неполный (нужны {', '.join(names)} в /etc/whale-autotrade.env)",
+                   now_ms())
         return None
-    bg = Bitget(key, secret, pw, e.get("BITGET_DEMO") == "1", transport=transport)
+    bg = BitgetElite(key, secret, pw, transport=transport) if elite \
+        else Bitget(key, secret, pw, e.get("BITGET_DEMO") == "1", transport=transport)
     del key, secret, pw
     tr = Trader(bg, sig, home, hl=shared.hl)
     tr.hot, tr.hl_fresh, tr.last_trade, tr.kept = shared.hot, shared.hl_fresh, shared.last, kept
@@ -4436,18 +4636,28 @@ def bitget_trader(data_dir: str, sig: Signals, shared: Shared, kept: Kept | None
         bg.detect()
         tr.instruments()
         cfg = bg.config()
-        tr.event(f"ключ Bitget принят ({'ДЕМО-счёт' if bg.simulated else 'РЕАЛЬНЫЙ счёт'}); позиции: {cfg.get('posMode')}; "
+        tr.event(f"ключ {what} принят ({'ДЕМО-счёт' if bg.simulated else 'РЕАЛЬНЫЙ счёт'}); позиции: {cfg.get('posMode')}; "
                  f"права ключа: {cfg.get('perm') or '?'}; бумаг в каталоге: {len(tr.instr)}")
         if not cfg.get("ip"):
-            tr.event("внимание: ключ Bitget без привязки к IP — привяжите его к IP сервера")
+            tr.event(f"внимание: ключ {what} без привязки к IP — привяжите его к IP сервера")
+        if elite and not cfg.get("trader"):
+            tr.event("внимание: Bitget не считает счёт элитным трейдером — подписчики сделки бота не увидят")
     except (OkxError, OSError) as err:
         tr.st["error"] = str(err)[:300]
-        tr.event(f"ключ Bitget не принят: {err}")
+        tr.event(f"ключ {what} не принят: {err}")
         tr.save()
         return None
     tr.st["error"] = ""
-    tr.event(f"старт Bitget ({'демо-счёт' if bg.simulated else 'РЕАЛЬНЫЙ счёт'})")
+    tr.event(f"старт {what} ({'демо-счёт' if bg.simulated else 'РЕАЛЬНЫЙ счёт'})")
     return tr
+
+
+class BitgetSlot:
+    """Свой счёт Bitget в цикле службы: трейдер (None — ключа нет или не
+    принят), время попытки ключа, сбои подряд и пауза после сбоя."""
+
+    def __init__(self, elite: bool, tr: Trader | None, at: float) -> None:
+        self.elite, self.tr, self.at, self.fails, self.pause = elite, tr, at, 0, 0.0
 
 
 def write_beat(data_dir: str, friends: Accounts) -> None:
@@ -4495,9 +4705,9 @@ def main(argv: list[str] | None = None) -> int:
     tr = owner_trader(a.dir, sig, shared, friends)
     if tr is not None:
         tr.kept = kept
-    bt = bitget_trader(a.dir, sig, shared, kept)   # свой счёт Bitget — параллельно (ключа нет — нет)
-    bt_at, bt_fails, bt_pause = time.time(), 0, 0.0
-    if tr is None and bt is None and not friends.registry():
+    # Свои счета Bitget — обычный и портфель элитного трейдера, параллельно (ключа нет — нет).
+    bts = [BitgetSlot(el, bitget_trader(a.dir, sig, shared, kept, elite=el), time.time()) for el in (False, True)]
+    if tr is None and all(b.tr is None for b in bts) and not friends.registry():
         time.sleep(300)  # служба перезапустится и попробует снова
         return 1
     # Свой ключ не принят, а друзья есть — служба ведёт их (их позиции не
@@ -4530,9 +4740,10 @@ def main(argv: list[str] | None = None) -> int:
                 tr = owner_trader(a.dir, sig, shared, friends)
                 if tr is not None:
                     tr.kept = kept
-            if bt is None and now - bt_at >= ACCOUNT_NET_RETRY_SEC:
-                bt_at = now
-                bt = bitget_trader(a.dir, sig, shared, kept)
+            for b in bts:
+                if b.tr is None and now - b.at >= ACCOUNT_NET_RETRY_SEC:
+                    b.at = now
+                    b.tr = bitget_trader(a.dir, sig, shared, kept, elite=b.elite)
             tidy = jan.due(now)
             if tidy:
                 try:
@@ -4556,20 +4767,23 @@ def main(argv: list[str] | None = None) -> int:
                         tr.save()
                     # Пауза — только своему счёту: счета друзей идут дальше.
                     pause_until = now + min(300, 5 * 2 ** min(fails, 6))
-            if bt is not None and now >= bt_pause:
+            for b in bts:
+                bt = b.tr
+                if bt is None or now < b.pause:
+                    continue
                 try:
                     bt.step()
                     bt.st["error"] = ""
-                    bt_fails = 0
+                    b.fails = 0
                     if tidy:
                         jan.tidy(bt, now)
                 except Exception as e:  # noqa: BLE001 — Bitget не должен ронять службу: сбой — в журнал и пауза
-                    bt_fails += 1
+                    b.fails += 1
                     bt.st["error"] = str(e)[:300]
                     bt.event(f"сбой: {e}")
                     with contextlib.suppress(OSError):
                         bt.save()
-                    bt_pause = now + min(300, 5 * 2 ** min(bt_fails, 6))
+                    b.pause = now + min(300, 5 * 2 ** min(b.fails, 6))
             try:
                 # Счета друзей — в пуле, цикл их не ждёт (свой счёт — каждые POLL_SEC при любом их числе).
                 friends.refresh(time.time())
