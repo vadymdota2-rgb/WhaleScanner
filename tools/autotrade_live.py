@@ -220,6 +220,7 @@ HL_WS_HEAD_MAX = 16 << 10   # ответ на рукопожатие больш�
 HL_WS_MAX = 8 << 20     # сообщение больше — обрыв (снимок сделок при подписке — до 2000 сделок)
 HL_WS_RETRY_MAX = 60    # переподключение — 2, 4, 8… с, не реже раза в минуту
 WS_SETTLE_SEC = 1.5     # после его сделки — позиция через 1,5 с: ордер, исполненный частями, — один сигнал
+WS_SETTLE_MAX = 5.0     # серия исполнений без пауз — позиция всё равно не позже 5 с после первого из них
 WS_GAP_SEC = 10         # позиция по звонку — не чаще раза в 10 с на кошелёк (бюджет Hyperliquid)
 OPENS_KEEP = 12  # записей своих позиций при загрузке — не больше (порча файла — не больше)
 SHORT_CONFIRM_MS = 60_000  # позиция на бирже меньше записи бота дольше — объём бота = позиции (_shrink)
@@ -502,10 +503,11 @@ def ws_take(buf: bytearray, limit: int) -> tuple[int, bool, bytes] | None:
 class HlWatch:
     """Звонок «трейдер торговал» по WebSocket Hyperliquid (правило владельца
     15.12.2026): одно соединение на службу, подписка на сделки (userFills) до
-    HL_WS_USERS кошельков — сначала с открытыми копиями, потом остальные
-    сохранённые (want). Новая сделка кошелька — его счётчик +1 (events):
-    счета видят его и берут позицию тем же запросом, что опрос (Trader.scan).
-    Снимок при подписке (isSnapshot) — не сделка. ping — раз в
+    HL_WS_USERS кошельков — первых по номеру во вкладке (want, задаёт свой
+    счёт). Подписка в силе (covered — круг её не опрашивает) только после
+    ответа Hyperliquid. Сделка кошелька и снимок при подписке (исходная точка,
+    сделки без связи) — событие со сквозным номером (events): счета берут
+    позицию тем же запросом, что опрос (Trader.scan). ping — раз в
     HL_WS_PING_SEC; от Hyperliquid ничего дольше HL_WS_SILENT_SEC, обрыв, кадр
     не по правилам — соединение заново (2, 4… до HL_WS_RETRY_MAX с); пока
     связи нет — сделки видит опрос по кругу. Свой поток (run), общее — под
@@ -522,7 +524,9 @@ class HlWatch:
         self._ev: dict[str, tuple[int, float]] = {}   # кошелёк: (сделок с начала, когда последняя — clock)
         self._sock: Any = None
         self._buf, self._msg = bytearray(), bytearray()
-        self._subs: set[str] = set()
+        self._subs: set[str] = set()      # подписка отправлена
+        self._acked: set[str] = set()     # подписку Hyperliquid подтвердил — только их круг не опрашивает
+        self._seq = 0                     # сквозной номер сделки: не сбрасывается (вышел из 10 и вернулся — не путаем)
         self._ping = self._heard = self._retry_at = 0.0
         self._fails = 0
         self._ring: float | None = None   # когда разбудить главный цикл
@@ -535,10 +539,11 @@ class HlWatch:
             self._want = tuple(dict.fromkeys(wallets))[:HL_WS_USERS]
 
     def covered(self) -> frozenset[str]:
-        """На ком подписка сейчас: их сделки — звонком, круг их не опрашивает; нет связи —
-        никого (обрыв подписки сбрасывает — _drop): круг — по всем, как раньше."""
+        """На ком подписка, подтверждённая Hyperliquid (ответ на подписку или её снимок):
+        их сделки — звонком, круг их не опрашивает. Отказ, ответа ещё нет, нет связи
+        (обрыв подписки сбрасывает — _drop) — круг опрашивает их, как раньше."""
         with self._lock:
-            return frozenset(self._subs)
+            return frozenset(self._acked)
 
     def events(self) -> dict[str, tuple[int, float]]:
         with self._lock:
@@ -617,7 +622,8 @@ class HlWatch:
         self._ping = self._heard = now
         self.log("WebSocket Hyperliquid на связи — сделки сохранённых трейдеров видны сразу"
                  + (f" (после {self._fails} неудачных попыток)" if self._fails else ""))
-        self._fails = 0
+        # Счётчик сбоев — не здесь, а с первым сообщением Hyperliquid (_read): связь, которую
+        # рвут сразу после рукопожатия, переподключается всё реже, а не раз в 2 с.
         with self._lock:
             self.state.update(on=True, since=self.wall(), err="")
 
@@ -633,12 +639,13 @@ class HlWatch:
             self._send({"method": "unsubscribe", "subscription": {"type": "userFills", "user": w}})
             with self._lock:
                 self._subs.discard(w)
+                self._acked.discard(w)
         for w in sorted(want - self._subs):
             self._send({"method": "subscribe", "subscription": {"type": "userFills", "user": w}})
             with self._lock:
                 self._subs.add(w)
         with self._lock:
-            self.state["users"] = len(self._subs)
+            self.state["users"] = len(self._acked)
 
     def _read(self) -> None:
         try:
@@ -662,6 +669,7 @@ class HlWatch:
                     raise ValueError("WebSocket: сообщение больше предела")
                 if fin:
                     msg, self._msg = bytes(self._msg), bytearray()
+                    self._fails = 0   # Hyperliquid прислал сообщение — связь живая
                     self._on(msg)
 
     def _on(self, raw: bytes) -> None:
@@ -679,15 +687,38 @@ class HlWatch:
                 self._said.add(text)
                 self.log(f"WebSocket Hyperliquid: отказ — {text}")
             return
-        if msg.get("channel") != "userFills" or not isinstance(d, dict) or d.get("isSnapshot") is True:
+        if not isinstance(d, dict):
+            return
+        if msg.get("channel") == "subscriptionResponse":   # подписка подтверждена
+            sub = d.get("subscription")
+            user = sub.get("user") if isinstance(sub, dict) and sub.get("type") == "userFills" else None
+            if d.get("method") == "subscribe" and isinstance(user, str):
+                self._ack(user.lower())
+            return
+        if msg.get("channel") != "userFills":
             return
         user, fills = d.get("user"), d.get("fills")
         w = user.lower() if isinstance(user, str) else ""
-        if w not in self._subs or not (isinstance(fills, list) and fills):
+        if w not in self._subs:
             return
+        # Сделка — звонок. Снимок при подписке — не сделка, но тоже звонок: счёт берёт позицию
+        # сразу — исходную точку новой подписки и всё, что трейдер сделал, пока связи не было.
+        if d.get("isSnapshot") is True or (isinstance(fills, list) and fills):
+            self._ack(w)
+            self._ring_for(w)
+
+    def _ack(self, w: str) -> None:
+        with self._lock:
+            if w in self._subs:
+                self._acked.add(w)
+            self.state["users"] = len(self._acked)
+
+    def _ring_for(self, w: str) -> None:
+        """Событие кошелька: сквозной номер +1, время; будильник — через WS_SETTLE_SEC."""
         now = self.clock()
         with self._lock:
-            self._ev[w] = (self._ev.get(w, (0, 0.0))[0] + 1, now)
+            self._seq += 1
+            self._ev[w] = (self._seq, now)
             self.state["event"] = self.wall()
         ring = now + WS_SETTLE_SEC
         self._ring = ring if self._ring is None else min(self._ring, ring)
@@ -702,6 +733,7 @@ class HlWatch:
         self._msg.clear()
         with self._lock:
             self._subs.clear()
+            self._acked.clear()
             self.state.update(on=False, users=0)
             if err is not None:
                 self.state["err"] = str(err)[:200]
@@ -835,11 +867,12 @@ class Shared:
                 bad = self._bad.get(key)
                 if bad is not None and self.clock() - bad[0] < min(ttl, SHARED_ERR_SEC) and bad[0] >= after:
                     raise bad[1].with_traceback(None)
+            t0 = self.clock()   # время ответа — начало запроса: ответ на запрос до сделки — не «после неё» (hl_after)
             try:
                 got = fetch()
             except Exception as e:
                 with self._lock:
-                    self._bad[key] = (self.clock(), e)
+                    self._bad[key] = (t0, e)
                 raise
             with self._lock:
                 if len(self._got) > SHARED_MAX:   # старое — вон (память не растёт)
@@ -847,7 +880,7 @@ class Shared:
                     self._got = {k: v for k, v in self._got.items() if now - v[0] < self._ttl(k)}
                     self._bad = {k: v for k, v in self._bad.items() if now - v[0] < SHARED_ERR_SEC}
                     self._keys = {k: v for k, v in self._keys.items() if k in self._got or v.locked()}
-                self._got[key] = (self.clock(), got)
+                self._got[key] = (t0, got)
                 self._bad.pop(key, None)
             return got
 
@@ -863,9 +896,10 @@ class Shared:
         """Мимо памяти — повторный запрос для подтверждения («трейдер закрыл»,
         «позиция пропала»): из памяти пришёл бы тот же ответ, который и
         проверяем. Свежий ответ — в память (другим счетам)."""
+        t0 = self.clock()
         got = self._hl(payload)
         with self._lock:
-            self._got["hl " + json.dumps(payload, sort_keys=True)] = (self.clock(), got)
+            self._got["hl " + json.dumps(payload, sort_keys=True)] = (t0, got)
         return got
 
     def pace(self) -> None:
@@ -2018,6 +2052,7 @@ class Trader:
         self.ws: HlWatch | None = None       # звонок «трейдер торговал» (Shared.ws)
         self.ws_seen: dict[str, int] = {}    # кошелёк → последняя разобранная его сделка (счётчик HlWatch)
         self.ws_at: dict[str, float] = {}    # кошелёк → когда его позиция взята по звонку (clock HlWatch)
+        self.ws_wait: dict[str, float] = {}  # кошелёк → когда увидена его неразобранная сделка (серия — не дольше WS_SETTLE_MAX)
         # Трейдеры с открытыми копиями — по всем счетам (Shared.hot); свой счёт без общих — свой список.
         self.hot = Hot()
         self.last_trade = LastTrade()   # последняя сделка трейдера (опрос); общий — Shared.last
@@ -2850,17 +2885,24 @@ class Trader:
             ws.want(kept_order(self.kept.get() if self.kept is not None else {}, self._profiles or {}, self._hist or {}))
         t = ws.clock()
         self.ws_seen = {w: n for w, n in self.ws_seen.items() if w in hot or w in self.leaders}
-        self.ws_at = {w: a for w, a in self.ws_at.items() if w in self.ws_seen}
+        self.ws_at = {w: a for w, a in self.ws_at.items() if w in hot or w in self.leaders}
+        self.ws_wait = {w: a for w, a in self.ws_wait.items() if w in hot or w in self.leaders}
         out: list[dict[str, Any]] = []
         for w, (n, at) in sorted(ws.events().items()):
             if n <= self.ws_seen.get(w, 0) or (w not in hot and w not in self.leaders):
                 continue
-            if t - at < WS_SETTLE_SEC or t - self.ws_at.get(w, -math.inf) < WS_GAP_SEC:
-                continue   # серия исполнений ещё идёт или позицию по звонку брали только что — на следующем шаге
-            self.ws_seen[w], self.ws_at[w] = n, t
+            first = self.ws_wait.setdefault(w, t)   # когда этот счёт увидел неразобранную сделку
+            if (t - at < WS_SETTLE_SEC and t - first < WS_SETTLE_MAX) or t - self.ws_at.get(w, -math.inf) < WS_GAP_SEC:
+                continue   # серия исполнений ещё идёт (не дольше WS_SETTLE_MAX) или позицию брали только что
+            self.ws_at[w] = t
             if w in hot:
                 self.hot_at[w] = now   # копии ведём по этому ответу — опрос «раз в 30 с» отсчитывает от него
-            out += self._scan_wallet(w, now, after=at) or []
+            got = self._scan_wallet(w, now, after=at)
+            if got is None:
+                continue   # Hyperliquid не ответил — звонок не разобран: снова через WS_GAP_SEC
+            self.ws_seen[w] = n
+            self.ws_wait.pop(w, None)
+            out += got
         return out
 
     def cl_id(self, kind: str, now: int) -> str:

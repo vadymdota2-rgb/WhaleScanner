@@ -2726,7 +2726,7 @@ class HlWatchTest(unittest.TestCase):
         return out
 
     def test_subscribe_events_and_wake(self) -> None:
-        sock = WsSock(WS_HEAD + fills("0xa", snapshot=True) + srv(9, b"hs"))   # хвост рукопожатия — разобрать сразу
+        sock = WsSock(WS_HEAD + fills("0xa", n=0, snapshot=True) + srv(9, b"hs"))   # хвост рукопожатия — разобрать сразу
         w = self.watch(sock)
         w.want(["0xb", "0xa", "0xb"])
         self.assertEqual(w.status(), {"on": False, "users": 0, "since": 0, "event": 0, "err": ""})
@@ -2738,15 +2738,32 @@ class HlWatchTest(unittest.TestCase):
         self.assertEqual(self.sent(sock), [{"method": "subscribe", "subscription": {"type": "userFills", "user": "0xa"}},
                                            {"method": "subscribe", "subscription": {"type": "userFills", "user": "0xb"}},
                                            ("pong", b"hs")], "кадры, пришедшие с ответом на рукопожатие, — сразу")
-        self.assertEqual(w.events(), {}, "снимок при подписке — не сделка")
-        self.assertEqual(w.status(), {"on": True, "users": 2, "since": 1_000_000, "event": 0, "err": ""})
-        self.assertEqual(w.covered(), {"0xa", "0xb"}, "на связи — круг их не опрашивает")
+        # Снимок 0xa (даже без сделок) — подписка подтверждена и звонок (исходная точка); 0xb ещё не подтверждён —
+        # круг его опрашивает.
+        self.assertEqual(w.events(), {"0xa": (1, 1000.0)})
+        self.assertEqual(w.covered(), {"0xa"})
+        self.assertEqual(w.status(), {"on": True, "users": 1, "since": 1_000_000, "event": 1_000_000, "err": ""})
         self.assertEqual(self.logs, ["WebSocket Hyperliquid на связи — сделки сохранённых трейдеров видны сразу"])
-        # Сделка 0xa (адрес — в любом регистре): счётчик и будильник через WS_SETTLE_SEC.
+        # Ответ на подписку 0xb — подтверждена (без звонка); ответ на отписку или о чужом — ничего.
+        sock.inbox.append(srv_json({"channel": "subscriptionResponse", "data": {"method": "subscribe",
+                                                                                 "subscription": {"type": "userFills", "user": "0xB"}}})
+                          + srv_json({"channel": "subscriptionResponse", "data": {"method": "subscribe",
+                                                                                   "subscription": {"type": "userFills", "user": "0xc"}}})
+                          + srv_json({"channel": "subscriptionResponse", "data": {"method": "subscribe",
+                                                                                   "subscription": {"type": "l2Book", "coin": "BTC"}}})
+                          + srv_json({"channel": "subscriptionResponse", "data": {"method": "unsubscribe",
+                                                                                   "subscription": {"type": "userFills", "user": "0xa"}}})
+                          + srv_json({"channel": "subscriptionResponse", "data": {"method": "subscribe", "subscription": "x"}}))
+        w.pump()
+        self.assertEqual((w.covered(), w.status()["users"], set(w.events())), ({"0xa", "0xb"}, 2, {"0xa"}))
+        self.t += 10
+        w.pump()
+        self.assertTrue(w.wake.is_set(), "снимок — тоже звонок: будим")
+        w.wake.clear()
+        # Сделка 0xa (адрес — в любом регистре): сквозной номер и будильник через WS_SETTLE_SEC.
         sock.inbox.append(fills("0xA", n=3, snapshot=False))
         w.pump()
-        self.assertEqual(w.events(), {"0xa": (1, 1000.0)})
-        self.assertEqual(w.status()["event"], 1_000_000)
+        self.assertEqual(w.events(), {"0xa": (2, 1010.0)})
         self.t += lv.WS_SETTLE_SEC - 0.5
         w.pump()
         self.assertFalse(w.wake.is_set(), "серия исполнений ещё идёт — не будим")
@@ -2759,7 +2776,7 @@ class HlWatchTest(unittest.TestCase):
         w.pump()
         self.t += 0.5
         w.pump()
-        self.assertEqual(w.events(), {"0xa": (2, 1002.0), "0xb": (1, 1001.5)})
+        self.assertEqual(w.events(), {"0xa": (4, 1012.0), "0xb": (3, 1011.5)})
         self.assertEqual(self.sent(sock), [("pong", b"hb")])
         self.t += lv.WS_SETTLE_SEC - 0.5
         w.pump()
@@ -2768,13 +2785,14 @@ class HlWatchTest(unittest.TestCase):
         msg = json.dumps({"channel": "userFills", "data": {"user": "0xb", "fills": [{}]}}).encode()
         sock.inbox.append(srv(1, msg[:10], fin=False) + srv(0, msg[10:]))
         w.pump()
-        self.assertEqual(w.events()["0xb"][0], 2)
+        self.assertEqual(w.events()["0xb"][0], 5)
         # Не сделки: не JSON, не объект, чужой канал, не подписан, пусто, мусор; двоичный кадр.
-        junk = [srv(1, b"{not json"), srv_json([1, 2]), srv_json({"channel": "pong"}), fills("0xc"),
+        junk = [srv(1, b"{not json"), srv_json([1, 2]), srv_json({"channel": "pong"}), fills("0xc"), fills("0xc", snapshot=True),
+                srv_json({"channel": "notification", "data": {"notification": "x", "user": "0xa", "fills": [{}]}}),
                 srv_json({"channel": "userFills", "data": {"user": "0xa", "fills": []}}),
                 srv_json({"channel": "userFills", "data": {"user": 5, "fills": [{}]}}),
                 srv_json({"channel": "userFills", "data": {"user": "0xa", "fills": {"x": 1}}}),
-                srv_json({"channel": "userFills", "data": [1]}), srv(2, b"\x00")]
+                srv_json({"channel": "userFills", "data": [1]}), srv_json({"channel": "subscriptionResponse", "data": 1}), srv(2, b"\x00")]
         sock.inbox.append(b"".join(junk))
         before = w.events()
         w.pump()
@@ -2792,16 +2810,22 @@ class HlWatchTest(unittest.TestCase):
         self.t += 1
         w.pump()
         self.assertEqual(self.sent(sock), [{"method": "ping"}])
-        # Кого слушать — поменялся: лишних — отписать, их сделки — забыть; больше 10 — первые 10.
+        # Кого слушать — поменялся: лишних — отписать (и не в силе), их сделки — забыть; новый — не в силе до ответа.
         w.want(["0xb", "0xd"])
         w.pump()
         self.assertEqual(self.sent(sock), [{"method": "unsubscribe", "subscription": {"type": "userFills", "user": "0xa"}},
                                            {"method": "subscribe", "subscription": {"type": "userFills", "user": "0xd"}}])
-        self.assertEqual(set(w.events()), {"0xb"})
+        self.assertEqual((set(w.events()), w.covered(), w.status()["users"]), ({"0xb"}, {"0xb"}, 1))
+        # Вернулся в подписку — номер сделки продолжается, а не с единицы (счета её не пропустят).
+        w.want(["0xa", "0xb"])
+        sock.inbox.append(fills("0xa", snapshot=True))
+        w.pump()
+        self.assertEqual(w.events()["0xa"][0], 6)
         w.want([f"0x{i:02d}" for i in range(15)])
         w.pump()
-        self.assertEqual(w.status()["users"], lv.HL_WS_USERS, "Hyperliquid: не больше 10 кошельков на адрес")
-        self.assertNotIn("0x10", {m["subscription"]["user"] for m in self.sent(sock) if isinstance(m, dict)})
+        self.assertNotIn("0x10", {m["subscription"]["user"] for m in self.sent(sock) if isinstance(m, dict)},
+                         "Hyperliquid: не больше 10 кошельков на адрес")
+        self.assertEqual(len(w._subs), lv.HL_WS_USERS)
 
     def test_refusals_and_retry(self) -> None:
         bad_status = WsSock(b"HTTP/1.1 403 Forbidden\r\n\r\n")
@@ -2835,18 +2859,35 @@ class HlWatchTest(unittest.TestCase):
         self.assertTrue(w.status()["on"], "ответ частями — рукопожатие собрано")
         self.assertEqual(self.logs[-1], "WebSocket Hyperliquid на связи — сделки сохранённых трейдеров видны сразу"
                                         " (после 6 неудачных попыток)")
-        self.assertEqual(w._fails, 0)
+        self.assertEqual(w._fails, 6, "рукопожатие — ещё не связь: сбои не обнулены")
+        good.inbox.append(srv_json({"channel": "pong"}))
+        w.pump()
+        self.assertEqual(w._fails, 0, "первое сообщение Hyperliquid — связь живая")
+
+    def test_flapping_backs_off(self) -> None:
+        # Hyperliquid принимает рукопожатие и сразу рвёт — переподключение всё реже, а не раз в 2 с.
+        socks = [WsSock(WS_HEAD, TimeoutError("timed out"), b"") for _ in range(4)]
+        w = self.watch(*socks)
+        waits = []
+        for _ in socks:
+            self.t = w._retry_at
+            w.pump()
+            self.assertTrue(w.status()["on"])
+            w.pump()
+            waits.append(w._retry_at - self.t)
+        self.assertEqual(waits, [2, 4, 8, 16])
+        self.assertEqual(sum("нет связи" in x for x in self.logs), 1, "в журнал — один раз")
 
     def test_drops(self) -> None:
         # Каждый обрыв: соединение закрыто, подписки забыты, переподключение — по сроку.
         cases = [(b"", "закрыл соединение"), (srv(8, b"\x03\xe8"), "кадр close"), (b"\x81\x85mask!", "не по правилам"),
                  (OSError("reset"), "reset")]
         for got, why in cases:
-            sock = WsSock(WS_HEAD, TimeoutError("timed out"), got)
+            sock = WsSock(WS_HEAD, fills("0xa", snapshot=True), got)
             w = self.watch(sock)
             w.want(["0xa"])
             w.pump()
-            self.assertTrue(w.status()["on"])
+            self.assertEqual((w.status()["on"], w.covered()), (True, {"0xa"}))
             w.pump()
             st = w.status()
             self.assertEqual((st["on"], st["users"], sock.closed, w.covered()), (False, 0, 1, frozenset()), why)
@@ -3052,6 +3093,65 @@ class WsScanTest(base.Base):
             rows = {r["wallet"]: r for r in c["rows"]}
             self.assertEqual(lv.kept_order(rows, c["profiles"], c["hist"]), c["order"], c["name"])
         self.assertIsNone(lv.perp_rate(None, "мусор"))
+
+    def test_failed_answer_keeps_the_call(self) -> None:
+        """Hyperliquid не ответил на позицию по звонку — звонок не разобран: снова через WS_GAP_SEC."""
+        tr, ws = self.tr, self.ws
+        lv.Trader.scan(tr)
+        self.book = {"0xu": {"ETH": [1.0, 3000.0, 10]}}
+        self.book_acct = {"0xu": 20_000.0}
+        ws.ev = {"0xu": (7, ws.t - lv.WS_SETTLE_SEC)}
+        self.hl_orders = lv.OkxError("net", "сеть")
+        self.assertEqual(lv.Trader.scan(tr), [])
+        self.assertEqual((tr.ws_seen, len(self.after)), ({}, 1), "не ответил — не разобран")
+        self.hl_orders = base.BOOK
+        lv.Trader.scan(tr)
+        self.assertEqual(len(self.after), 1, "повтор — не раньше WS_GAP_SEC (бюджет)")
+        ws.t += lv.WS_GAP_SEC
+        got = lv.Trader.scan(tr)
+        self.assertEqual([(g["wallet"], g["coin"]) for g in got], [("0xu", "ETH")], "повтор — сигнал не потерян")
+        self.assertEqual(tr.ws_seen, {"0xu": 7})
+
+    def test_series_waits_no_longer_than_max(self) -> None:
+        """Исполнения без пауз дольше WS_SETTLE_SEC — позиция всё равно не позже WS_SETTLE_MAX после первой."""
+        tr, ws = self.tr, self.ws
+        lv.Trader.scan(tr)
+        self.book = {"0xu": {"ETH": [1.0, 3000.0, 10]}}
+        self.book_acct = {"0xu": 20_000.0}
+        for i in range(20):
+            ws.ev = {"0xu": (i + 1, ws.t - 0.5)}   # новая сделка каждые полсекунды
+            got = lv.Trader.scan(tr)
+            if got:
+                break
+            ws.t += 0.5
+        self.assertEqual(i, int(lv.WS_SETTLE_MAX / 0.5), "серия — не дольше WS_SETTLE_MAX")
+        self.assertEqual([g["wallet"] for g in got], ["0xu"])
+        self.assertEqual(tr.ws_wait, {}, "разобран — ожидание серии сброшено")
+
+    def test_answer_time_is_request_start(self) -> None:
+        """Ответ на запрос, начатый до сделки, — не «после неё», даже если пришёл позже."""
+        t = [0.0]
+
+        def slow(_p: dict) -> dict:
+            t[0] += 3.0   # ответ идёт 3 с
+            return {"at": t[0]}
+        sh = lv.Shared(hl=slow, clock=lambda: t[0])
+        p = {"type": "clearinghouseState", "user": "0xt"}
+        sh.hl(p)                                   # запрос в 0, ответ в 3; сделка — в 0,5
+        self.assertEqual(sh.hl_after(p, 0.5), {"at": 6.0}, "запрос до сделки — заново")
+        self.assertEqual(sh.hl_after(p, 0.5), {"at": 6.0}, "запрос начат в 3 — после сделки: из памяти")
+        sh.hl_fresh(p)                             # подтверждение: начат в 6
+        self.assertEqual(sh.hl_after(p, 7.0), {"at": 12.0}, "и у подтверждения — время начала")
+
+        def bad(_p: dict) -> dict:
+            t[0] += 3.0
+            raise lv.OkxError("net", "сеть")
+        sh = lv.Shared(hl=bad, clock=lambda: t[0])
+        with self.assertRaises(lv.OkxError):
+            sh.hl(p)                               # начат в 12, отказ в 15
+        with self.assertRaises(lv.OkxError):
+            sh.hl_after(p, 12.5)                   # отказ запроса до сделки — не помним: спросили снова (и снова отказ)
+        self.assertEqual(t[0], 18.0)
 
     def test_no_watch_no_change(self) -> None:
         tr = self.tr
