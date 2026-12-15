@@ -2519,7 +2519,12 @@ class BitgetScenarioTest(base.Base):
         enter = [b for path, b in sim.posts if path == "/api/v3/trade/place-order"]
         self.assertEqual((enter[0]["side"], enter[0]["posSide"], enter[0]["marginMode"]), ("buy", "long", "crossed"))
         lev = [b for path, b in sim.posts if path == "/api/v3/account/set-leverage"]
-        self.assertEqual([x["marginMode"] for x in lev], ["crossed"], "плечо — кросса, до ордера")
+        self.assertEqual([(x["marginMode"], x["leverage"]) for x in lev], [("crossed", "10")],
+                         "плечо на бирже — его 10× (правило владельца 15.12.2026), кросса, до ордера")
+        self.assertEqual((op["lev"], float(op["size"])), (5, 0.5),
+                         "размер и запись — по правилам, как было (плечо правил — 5×): его плечо меняет только залог на бирже")
+        self.assertTrue(any("плечо 5×, на бирже — его 10×" in str(e) for e in self.state()["events"]))
+        self.assertEqual(tr.op_margin(op), op["notional"] / 5, "маржа стойла — объём / плечо правил, не залог биржи")
         sim.px = 101_000.0
         self.his("0xt", "BTC", 0.5, 0.5, "A", 101_000.0)   # вышел
         for _ in range(4):
@@ -2531,6 +2536,19 @@ class BitgetScenarioTest(base.Base):
         t = self.trades()
         self.assertEqual(len(t), 1)
         self.assertAlmostEqual(t[0]["pnl"], float(sim.closed[0]["netProfit"]), msg="итог — из истории позиций портфеля")
+
+
+    def test_leverage_unknown_keeps_rule(self) -> None:
+        """Плеча трейдера нет (ни на Hyperliquid, ни в опросе) — на бирже плечо по правилам."""
+        tr = self.go()
+        sim = SimElite()
+        tr.okx = lv.Bitget("K", "S", "P", transport=sim, clock=lambda: self.now / 1000)
+        tr.pos_mode = ""
+        self.his("0xt", "BTC", 0, 0.5, "B", 100_000.0, ago=MIN, lev=0)   # в опросе плеча нет
+        self.book["0xt"]["BTC"][2] = float("inf")   # и Hyperliquid — без плеча (мусор)
+        tr.step()
+        lev = [b["leverage"] for path, b in sim.posts if path == "/api/v3/account/set-leverage"]
+        self.assertEqual(lev, [str(lv.core.ISO_MAX_LEV)], "его плеча нет — плечо правил")
 
 
 if __name__ == "__main__":

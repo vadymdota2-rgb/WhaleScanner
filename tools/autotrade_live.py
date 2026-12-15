@@ -64,6 +64,9 @@
   весь счёт; его маржа, плечо, режим и капитал — с Hyperliquid в момент
   входа (не ответил — из опроса по кругу); его данных нет совсем — 5 %
   стойла × 5×, изолированная; не больше доступной маржи счёта;
+- Bitget (15.12.2026: «только плечи зеркалим»): плечо на бирже — его (не выше
+  предела бумаги на Bitget), всё прочее — как выше: размер, доля стойла,
+  доливы и стоп-кран считаются по плечу правил;
 - держим, сколько держит он: своего выхода по времени нет (правило
   владельца 29.11.2026: «полностью следуем за трейдером»);
 - стоп-кран (05.12): убыток всех наших кросс-копий трейдера больше его
@@ -624,6 +627,7 @@ class Okx:
     """Подписанный REST OKX v5. Секреты — только в памяти этого объекта."""
 
     cross_only = False   # изолированная маржа есть
+    lever_mirror = False  # плечо на бирже — по правилам (core.copy_size)
 
     def __init__(self, key: str, secret: str, passphrase: str, simulated: bool,
                  transport: Transport | None = None, base: str = core.OKX_API, shared: Shared | None = None) -> None:
@@ -852,6 +856,7 @@ class Bitget:
     name = "Bitget"
     simulated = False    # демо-счёта у портфеля элитного трейдера нет
     cross_only = True    # изолированной маржи у портфеля нет
+    lever_mirror = True  # плечо на бирже — его (правило владельца 15.12.2026); размер — по правилам
 
     def __init__(self, key: str, secret: str, passphrase: str, transport: Transport | None = None,
                  base: str = BITGET_API, clock: Callable[[], float] = time.time) -> None:
@@ -1914,7 +1919,11 @@ class Trader:
 
     def op_margin(self, op: dict[str, Any]) -> float:
         """Маржа нашей позиции сейчас: с биржи (изолированная — margin, кросс —
-        imr); позиции на бирже ещё нет — объём / плечо."""
+        imr); позиции на бирже ещё нет — объём / плечо. Плечо на бирже — его
+        (Bitget, lever_mirror): маржа стойла — объём / плечо по правилам, как
+        было: его плечо не меняет ни размер, ни место в стойле."""
+        if self.okx.lever_mirror:
+            return num(op.get("notional")) / max(1.0, num(op.get("lev"), LEVERAGE))
         live = [p for p in self.positions if p.get("instId") == op["inst"] and self._side_of(p) == op["side"]]
         # Владелец мог доложить руками в ту же позицию — его маржа не занимает стойло бота.
         return max(0.0, num(live[0].get("margin")) or num(live[0].get("imr"))) * self.share(op, live[0]) if live \
@@ -3221,13 +3230,16 @@ class Trader:
         slot, cap = (int(his["slot"]), num(his.get("slot_cap")) or self.equity / MAX_OPEN) if his is not None \
             else (self.free_slot(), self.equity / MAX_OPEN)
         if hl is not None and hl[1] > 0 and hl[2] > 0 and hl[3] > 0:   # с Hyperliquid — всё сразу
-            cross = hl[4]
+            cross, his_lev = hl[4], hl[1]
             margin, lev = core.copy_size(cap, his_n, hl[1], hl[3], hl[2], cross=cross)
         else:
-            cross = cp.get("cross") is True
-            margin, lev = core.copy_size(cap, his_n, num(cp.get("lev")), num(cp.get("acct")) / NANOS, cross=cross)
+            cross, his_lev = cp.get("cross") is True, num(cp.get("lev"))
+            margin, lev = core.copy_size(cap, his_n, his_lev, num(cp.get("acct")) / NANOS, cross=cross)
         if margin <= 0:
             margin, lev, cross = cap * MARGIN_FRAC, core.ISO_MAX_LEV, False
+        # Плечо на бирже: Bitget — его (правило владельца 15.12.2026: «только плечи зеркалим»;
+        # выше предела бумаги — предел, set_leverage), размер — по правилам (маржа × lev).
+        lev_x = int(his_lev) if self.okx.lever_mirror and his_lev >= 1 else lev   # his_lev — из num: конечное
         td = "cross" if cross else "isolated"   # как у трейдера: кросс — его капитал — половина стойла
         if self.okx.cross_only:
             # Изолированной нет (портфель элитного трейдера Bitget): размер — как у
@@ -3257,9 +3269,9 @@ class Trader:
         cl = self.cl_id("in", now)
         try:
             ps = str(self._ps(s["side"]).get("posSide", ""))
-            if self.lever_set.get(f"{inst}:{ps}:{td}") != lev:
-                self.okx.set_leverage(inst, lev, ps, td)
-                self.lever_set[f"{inst}:{ps}:{td}"] = lev
+            if self.lever_set.get(f"{inst}:{ps}:{td}") != lev_x:
+                self.okx.set_leverage(inst, lev_x, ps, td)
+                self.lever_set[f"{inst}:{ps}:{td}"] = lev_x
             # Сначала — запись «входим» (если служба упадёт посреди, при старте
             # ордер найдётся по clOrdId, а не будет повторён).
             self.st["entering"] = {"inst": inst, "cl": cl, "at": now, "coin": s["coin"], "side": s["side"],
@@ -3304,7 +3316,7 @@ class Trader:
         self.event(f"вход {inst} {'лонг' if s['side'] > 0 else 'шорт'} по рынку {fmt_dec(sz)}, цена {last:.6g} "
                    f"(не хуже {COPY_CHASE * 100:g} % от входа трейдера; стойло {slot + 1}: "
                    f"{'кросс (его капитал — половина стойла), начальная маржа' if cross else 'изолированная маржа'} {margin:.2f} $ — "
-                   f"{frac * 100:.3g} % капитала, плечо {lev}×"
+                   f"{frac * 100:.3g} % капитала, плечо {lev}×" + (f", на бирже — его {lev_x}×" if lev_x != lev else "")
                    + (f"; урезано до {core.MAX_VOLUME_SHARE * 100:g} % суточного оборота монеты {vol / 1e6:.1f} млн $"
                       if thin else "") + ")")
         self.save()
