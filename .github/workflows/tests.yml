@@ -159,6 +159,11 @@ jobs:
   autotrade-mutation:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # Мутантов больше 750: подряд — дольше часа. Три задачи по каждой третьей.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
@@ -167,4 +172,6 @@ jobs:
         with:
           python-version: "3.11"
       - name: Мутационная проверка торговли (все порчи кода убиты)
+        env:
+          MUTATE_SHARD: "${{ matrix.shard }}/3"
         run: python tools/mutate-autotrade.py

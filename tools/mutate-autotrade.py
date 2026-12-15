@@ -1030,7 +1030,10 @@ CORE_MUTS = [
 def main() -> int:
     # MUTATE_ONLY="часть имени|другая" — только эти (перепроверить выживших).
     only = [x for x in os.environ.get("MUTATE_ONLY", "").split("|") if x]
-    pick = lambda ms: [m for m in ms if not only or any(o in m[2] for o in only)]  # noqa: E731
+    # MUTATE_SHARD="k/n" — только каждая n-я мутация, начиная с k-й (CI делит
+    # проверку на n параллельных задач: подряд все не укладываются в час).
+    k, n = (int(x) for x in os.environ.get("MUTATE_SHARD", "0/1").split("/"))
+    pick = lambda ms: [m for i, m in enumerate(ms) if i % n == k and (not only or any(o in m[2] for o in only))]  # noqa: E731
     # Контроль: на чистом коде тесты обязаны проходить — иначе каждая мутация
     # «убита» падением, которое было и без неё.
     for t in TESTS:
