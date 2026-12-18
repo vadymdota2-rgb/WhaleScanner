@@ -2197,7 +2197,7 @@ void partnerCommand(const std::string& owner, const std::string& arg) {
 // аккаунта, без всякой метки. Метки — только у фондов ETF. Строка, где
 // рядом с адресом стоит тикер фонда (выгрузка CSV), размечается сама.
 // Адреса 0x (BSC, Hyperliquid) — сразу в базу китов.
-const std::vector<std::string> IMPORT_FUNDS = {"IBIT", "FBTC", "GBTC", "BTC", "ARKB", "BITB",
+const std::vector<std::string> IMPORT_FUNDS = {"IBIT", "FBTC", "GBTC", "BTC", "TBIT", "BITB",
                                                "HODL", "BRRR", "EZBC", "BTCO", "BTCW"};
 // В строке выгрузки «BTC» — чаще монета или колонка суммы, а не мини-фонд
 // Grayscale: его тикер сам не узнаём, только кнопкой.
@@ -2244,6 +2244,7 @@ ImportParse parseImport(const std::string& txt) {
         std::string tok;
         auto flush = [&] {
             if (tok.empty()) return;
+            if (tok == "ARKB") tok = "TBIT";   // выгрузка до смены тикера (ARKB → TBIT, ноябрь 2026) — тот же фонд
             if (isBtcAddress(tok)) addrs.push_back(normBtcAddress(tok));
             else if (importAutoTicker(tok) &&
                      std::find(IMPORT_FUNDS.begin(), IMPORT_FUNDS.end(), tok) != IMPORT_FUNDS.end())

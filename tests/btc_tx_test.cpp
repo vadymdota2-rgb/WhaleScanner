@@ -89,6 +89,9 @@ int main() {
     // 6. Адрес, которого больше нет в списке фонда, снимается; выученная
     //    метка биржи с кошелька фонда — тоже; проверенная вручную — нет.
     exec1("INSERT INTO btc_etf_addr(address, fund, how) VALUES('bc1qstale', 'BITB', 'seed')");
+    // 6а. Фонд сменил тикер (ARKB → TBIT): разметка и очередь — под нынешним.
+    exec1("INSERT INTO btc_etf_addr(address, fund, how) VALUES('bc1qarkb', 'ARKB', 'import')");
+    exec1("INSERT INTO btc_etf_import(address, fund) VALUES('bc1qarkq', 'ARKB')");
     {
         const std::string sql = "INSERT INTO btc_labels(address, ex, how) VALUES('" + book0 + "', 'Coinbase', 'cospend'),"
                                 "('" + book1 + "', 'Coinbase', 'seed')";
@@ -100,6 +103,11 @@ int main() {
         CHECK(sqlite3_get_autocommit(g_btcDb));
     }
     CHECK(etfFund("bc1qstale").empty());
+    CHECK(etfFund("bc1qarkb") == "TBIT");
+    CHECK(count("SELECT COUNT(*) FROM btc_etf_addr WHERE fund='ARKB'") == 0);
+    CHECK(count("SELECT COUNT(*) FROM btc_etf_import WHERE address='bc1qarkq' AND fund='TBIT'") == 1);
+    exec1("DELETE FROM btc_etf_import");
+    exec1("DELETE FROM btc_etf_addr WHERE address='bc1qarkb'");
     CHECK(count("SELECT COUNT(*) FROM btc_etf_addr WHERE address='bc1qstale'") == 0);
     CHECK(count(("SELECT COUNT(*) FROM btc_labels WHERE address='" + book0 + "'").c_str()) == 0);
     CHECK(count(("SELECT COUNT(*) FROM btc_labels WHERE address='" + book1 + "'").c_str()) == 1);
@@ -165,7 +173,7 @@ int main() {
     CHECK(count("SELECT COUNT(*) FROM btc_etf_import WHERE address='bc1qrb'") == 1);
     exec1("DELETE FROM btc_etf_import");
     // 11б. Сбой записи разметки — -1, карта в памяти не меняется.
-    exec1("INSERT INTO btc_etf_import(address, fund) VALUES('bc1qlate', 'ARKB')");
+    exec1("INSERT INTO btc_etf_import(address, fund) VALUES('bc1qlate', 'TBIT')");
     exec1("CREATE TRIGGER boom2 BEFORE INSERT ON btc_etf_addr BEGIN SELECT RAISE(ABORT, 'boom'); END");
     {
         std::lock_guard<std::mutex> l(g_btcDbMutex);

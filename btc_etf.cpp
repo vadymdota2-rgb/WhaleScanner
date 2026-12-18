@@ -104,6 +104,11 @@ bool refreshLabels(sqlite3* db) {
         }
     }
     ok = exec(db, "UPDATE btc_etf_addr SET how='import' WHERE how='list'") && ok;
+    // Фонд сменил тикер (тот же фонд, тот же CIK в SEC): Ark 21Shares Bitcoin ETF
+    // (ARKB) с ноября 2026 — 21Shares Bitcoin ETF (TBIT). Разметка владельца и
+    // очередь — под нынешним тикером; после первого запуска ничего не делает.
+    ok = exec(db, "UPDATE btc_etf_addr SET fund='TBIT' WHERE fund='ARKB';"
+                  "UPDATE btc_etf_import SET fund='TBIT' WHERE fund='ARKB'") && ok;
     // Список фонда — как он есть сейчас. Запись меняется, только если в ней
     // что-то другое: раньше каждый запуск переписывал все строки впустую.
     {
