@@ -257,6 +257,22 @@ int main() {
         CHECK(!parseEsTxs(json::object(), v));
         CHECK(!parseEsTxs(json::array({5}), v));
     }
+    // 14. Обозреватели — по кругу (лимит blockstream: 700 запросов в час, а
+    //     блок — ~140 страниц): поровну, отдыхающий — последним.
+    {
+        const long long now = nowSec();
+        g_esRest[0] = 0; g_esRest[1] = 0;
+        CHECK((esOrder(0, now) == std::vector<size_t>{0, 1}));
+        CHECK((esOrder(1, now) == std::vector<size_t>{1, 0}));
+        CHECK((esOrder(7, now) == std::vector<size_t>{1, 0}));
+        g_esRest[0] = now + 60;
+        CHECK((esOrder(0, now) == std::vector<size_t>{1, 0}));
+        CHECK((esOrder(1, now) == std::vector<size_t>{1, 0}));
+        g_esRest[1] = now + 60;
+        CHECK((esOrder(1, now) == std::vector<size_t>{1, 0}));
+        CHECK((esOrder(0, now) == std::vector<size_t>{0, 1}));
+        g_esRest[0] = 0; g_esRest[1] = 0;
+    }
     stopBtc();
     for (const char* suf : {"", "-wal", "-shm"}) std::remove((db + suf).c_str());
     rmdir(dir);

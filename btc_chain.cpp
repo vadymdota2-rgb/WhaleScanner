@@ -401,18 +401,37 @@ bool btcRpc(const std::string& method, const json& params, long timeout, const s
 
 // ── обозреватель Esplora (blockstream.info, mempool.space) ──────────────
 
-// Тот же API у обоих. Первым — blockstream: mempool.space уже спрашивают
-// про адреса (fetchAddrStats), так нагрузка делится. Не ответил или ответ не
+// Тот же API у обоих; запросы — по кругу (esOrder). Не ответил или ответ не
 // годится — десять минут его не спрашиваем (последним, а не никогда).
 const char* const ES_HOSTS[] = {"https://blockstream.info/api", "https://mempool.space/api"};
 constexpr size_t ES_N = sizeof ES_HOSTS / sizeof ES_HOSTS[0];
 constexpr long long ES_REST_SEC = 600;
 std::atomic<long long> g_esRest[ES_N] = {0, 0};
 
-bool esGet(const std::string& path, long timeout, const std::function<bool(const std::string&)>& take) {
+// Кого спрашивать и в каком порядке: неотдыхающие — по кругу, начиная с
+// start (запросы делятся между сервисами поровну), отдыхающие — последними.
+//
+// По кругу, а не всё первому: blockstream без ключа даёт 700 запросов в час
+// и 500 000 в месяц с адреса, а блок — около 140 страниц, 144 блока в сутки
+// (~840 запросов в час). Всё одному — 429 каждые десять минут (проверка
+// сервера 19.12.2026); поровну — около 420 в час каждому.
+std::vector<size_t> esOrder(size_t start, long long now) {
     std::vector<size_t> order;
-    for (size_t i = 0; i < ES_N; ++i) if (g_esRest[i].load() <= nowSec()) order.push_back(i);
-    for (size_t i = 0; i < ES_N; ++i) if (g_esRest[i].load() > nowSec()) order.push_back(i);
+    for (size_t k = 0; k < ES_N; ++k) {
+        const size_t i = (start + k) % ES_N;
+        if (g_esRest[i].load() <= now) order.push_back(i);
+    }
+    for (size_t k = 0; k < ES_N; ++k) {
+        const size_t i = (start + k) % ES_N;
+        if (g_esRest[i].load() > now) order.push_back(i);
+    }
+    return order;
+}
+
+std::atomic<size_t> g_esNext{0};
+
+bool esGet(const std::string& path, long timeout, const std::function<bool(const std::string&)>& take) {
+    const std::vector<size_t> order = esOrder(g_esNext.fetch_add(1), nowSec());
     for (size_t i : order) {
         if (!running.load(std::memory_order_relaxed) || !g_btcRunning.load()) return false;
         long code = 0;
@@ -735,8 +754,9 @@ bool loadFromEsplora(Block& b) {
             }))
             return false;
         bump(g_bs.esPages);
-        // Сотня миллисекунд между страницами: обозреватель общий, не забиваем его.
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        // Четверть секунды между страницами: обозреватель общий, не забиваем
+        // его (блок — около минуты, а блоки идут раз в десять).
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
     }
     // Первая транзакция блока — всегда coinbase; иначе страницы перепутаны.
     if (txs.empty() || !txs.front().coinbase) return false;
