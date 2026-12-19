@@ -197,6 +197,66 @@ int main() {
         CHECK(st.find("&lt;i&gt;") != std::string::npos && st.find("<i>") == std::string::npos);
         CHECK(st.find("В очереди на разметку: 1") != std::string::npos);
     }
+    // 13. Блок с обозревателя (Esplora): с 08.12.2026 открытые узлы полный
+    //     блок не отдают, и сканер стоял. Суммы — целые сатоши в пределах.
+    CHECK(esSats(json(0)) == 0);
+    CHECK(esSats(json(21000000LL * SAT)) == 21000000LL * SAT);
+    CHECK(esSats(json(21000000LL * SAT + 1)) == -1);
+    CHECK(esSats(json(-1)) == -1);
+    CHECK(esSats(json(1.5)) == -1);
+    CHECK(esSats(json("5")) == -1);
+    CHECK(esSats(json(18446744073709551615ULL)) == -1);
+    {
+        const std::string H(64, 'a'), P(64, 'b'), T1(64, 'c'), T2(64, 'd');
+        auto hdr = [&](long long height, long long txs, long long ts, const std::string& prev) {
+            return json{{"id", H}, {"height", height}, {"tx_count", txs}, {"timestamp", ts}, {"previousblockhash", prev}};
+        };
+        const long long now = nowSec();
+        Block b; b.hash = H; b.height = 10; long long n = 0;
+        CHECK(parseEsHeader(hdr(10, 2, now - 60, P), b, n) && n == 2 && b.ts == now - 60 && b.prev == P);
+        CHECK(!parseEsHeader(hdr(11, 2, now, P), b, n));                 // не та высота
+        CHECK(!parseEsHeader(hdr(10, 0, now, P), b, n));                 // пустой блок
+        CHECK(!parseEsHeader(hdr(10, ES_TX_MAX + 1, now, P), b, n));     // столько не бывает
+        CHECK(!parseEsHeader(hdr(10, 2, now + 7201, P), b, n));          // из будущего
+        CHECK(!parseEsHeader(hdr(10, 2, now, "x"), b, n));               // нет предыдущего
+        json other = hdr(10, 2, now, P); other["id"] = P;
+        CHECK(!parseEsHeader(other, b, n));                              // чужой блок
+        CHECK(!parseEsHeader(json::array(), b, n));
+        // Страница: coinbase (prevout null) и обычная транзакция; выход без
+        // адреса (OP_RETURN) — пустой адрес, а не отказ.
+        const json cb = {{"txid", T1}, {"vin", json::array({{{"is_coinbase", true}, {"prevout", nullptr}}})},
+                         {"vout", json::array({{{"scriptpubkey_address", "bc1qminer"}, {"value", 312500000}}})}};
+        const json tx = {{"txid", T2},
+                         {"vin", json::array({{{"is_coinbase", false},
+                                               {"prevout", {{"scriptpubkey_address", "bc1qfrom"}, {"value", 1713518754}}}}})},
+                         {"vout", json::array({{{"scriptpubkey_address", "bc1qto"}, {"value", 1713385359}},
+                                               {{"scriptpubkey_type", "op_return"}, {"value", 0}}})}};
+        std::vector<BTx> got;
+        CHECK(parseEsTxs(json::array({cb, tx}), got) && got.size() == 2);
+        if (got.size() == 2) {
+            CHECK(got[0].coinbase && got[0].in.empty() && got[0].out.size() == 1 && got[0].out[0].sats == 312500000);
+            CHECK(!got[1].coinbase && got[1].txid == T2 && got[1].in.size() == 1 && got[1].in[0].addr == "bc1qfrom" &&
+                  got[1].in[0].sats == 1713518754);
+            CHECK(got[1].out.size() == 2 && got[1].out[0].addr == "bc1qto" && got[1].out[1].addr.empty());
+        }
+        auto bad = [&](const std::function<void(json&)>& spoil) {
+            json t = tx;
+            spoil(t);
+            std::vector<BTx> v;
+            return !parseEsTxs(json::array({t}), v);
+        };
+        CHECK(bad([](json& t) { t["txid"] = "zz"; }));
+        CHECK(bad([](json& t) { t["vin"][0].erase("prevout"); }));                        // вход без prevout
+        CHECK(bad([](json& t) { t["vin"][0]["is_coinbase"] = "true"; t["vin"][0]["prevout"] = nullptr; }));
+        CHECK(bad([](json& t) { t["vin"][0]["prevout"]["value"] = 17.13; }));            // биткоины, а не сатоши
+        CHECK(bad([](json& t) { t["vout"][0]["value"] = -1; }));
+        CHECK(bad([](json& t) { t["vout"][0] = 5; }));
+        CHECK(bad([](json& t) { t.erase("vout"); }));
+        CHECK(bad([](json& t) { t["vin"] = json::object(); }));
+        std::vector<BTx> v;
+        CHECK(!parseEsTxs(json::object(), v));
+        CHECK(!parseEsTxs(json::array({5}), v));
+    }
     stopBtc();
     for (const char* suf : {"", "-wal", "-shm"}) std::remove((db + suf).c_str());
     rmdir(dir);

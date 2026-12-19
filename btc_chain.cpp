@@ -80,6 +80,8 @@ struct BtcStats {
     std::atomic<long long> loadMs{0}, loadMsSum{0};
     std::atomic<long long> bytes{0};
     std::atomic<long long> addrAsked{0}, addrFailed{0};
+    // Блоки с обозревателя (Esplora), когда узлы не отдали: блоков, страниц, сбоев.
+    std::atomic<long long> esBlocks{0}, esPages{0}, esFails{0};
     // Алерты старых блоков (догонка простоя), которые не ушли.
     std::atomic<long long> alertsOld{0};
     // Разбор транзакций: куда отнесена каждая.
@@ -304,8 +306,13 @@ bool isHash(const std::string& h) {
 // ── узлы Bitcoin ─────────────────────────────────────────────────────────
 
 // Свой узел — первым: WHALE_BTC_RPC, адреса через запятую (логин и пароль
-// можно прямо в адресе). За ним открытые публичные узлы без ключа. Узлу
+// можно прямо в адресе). За ним открытый публичный узел без ключа. Узлу
 // нужен Bitcoin Core 25+ — с ним getblock отдаёт prevout у входов.
+//
+// С 08.12.2026 полный блок (getblock 3) открытые узлы не отдают: publicnode
+// просит личный токен, drpc снял биткоин с бесплатного тарифа (его здесь
+// больше нет). publicnode остался для высоты и хэша блока; сам блок без
+// своего узла берётся с обозревателя (loadFromEsplora).
 const std::vector<std::string>& rpcPool() {
     static const std::vector<std::string> pool = [] {
         std::vector<std::string> r;
@@ -325,7 +332,6 @@ const std::vector<std::string>& rpcPool() {
             }
         }
         add("https://bitcoin-rpc.publicnode.com");
-        add("https://bitcoin.drpc.org");
         return r;
     }();
     return pool;
@@ -393,6 +399,39 @@ bool btcRpc(const std::string& method, const json& params, long timeout, const s
     return false;
 }
 
+// ── обозреватель Esplora (blockstream.info, mempool.space) ──────────────
+
+// Тот же API у обоих. Первым — blockstream: mempool.space уже спрашивают
+// про адреса (fetchAddrStats), так нагрузка делится. Не ответил или ответ не
+// годится — десять минут его не спрашиваем (последним, а не никогда).
+const char* const ES_HOSTS[] = {"https://blockstream.info/api", "https://mempool.space/api"};
+constexpr size_t ES_N = sizeof ES_HOSTS / sizeof ES_HOSTS[0];
+constexpr long long ES_REST_SEC = 600;
+std::atomic<long long> g_esRest[ES_N] = {0, 0};
+
+bool esGet(const std::string& path, long timeout, const std::function<bool(const std::string&)>& take) {
+    std::vector<size_t> order;
+    for (size_t i = 0; i < ES_N; ++i) if (g_esRest[i].load() <= nowSec()) order.push_back(i);
+    for (size_t i = 0; i < ES_N; ++i) if (g_esRest[i].load() > nowSec()) order.push_back(i);
+    for (size_t i : order) {
+        if (!running.load(std::memory_order_relaxed) || !g_btcRunning.load()) return false;
+        long code = 0;
+        const std::string body = fetch(ES_HOSTS[i] + path, timeout, &code);
+        if (!body.empty() && take(body)) return true;
+        g_esRest[i] = nowSec() + ES_REST_SEC;
+        bump(g_bs.esFails);
+        std::cerr << "[BTC] " << ES_HOSTS[i] << " не ответил (код " << code << ") — "
+                  << ES_REST_SEC / 60 << " мин без него" << std::endl;
+    }
+    return false;
+}
+
+std::string trimmed(std::string s) {
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(0, 1);
+    return s;
+}
+
 long long tipHeight() {
     long long h = 0;
     btcRpc("getblockcount", json::array(), 10, [&h](json& r) {
@@ -400,7 +439,13 @@ long long tipHeight() {
         h = r.get<long long>();
         return true;
     });
-    return h;
+    // Узлы не ответили — высота с обозревателя.
+    if (h <= 0)
+        esGet("/blocks/tip/height", 10, [&h](const std::string& s) {
+            h = parseLL(trimmed(s));
+            return h > 0;
+        });
+    return h > 0 ? h : 0;
 }
 
 std::string hashAt(long long height) {
@@ -410,6 +455,13 @@ std::string hashAt(long long height) {
         h = r.get<std::string>();
         return true;
     });
+    if (h.empty())
+        esGet("/block-height/" + std::to_string(height), 10, [&h](const std::string& s) {
+            const std::string v = trimmed(s);
+            if (!isHash(v)) return false;
+            h = v;
+            return true;
+        });
     return h;
 }
 
@@ -593,10 +645,113 @@ bool parseRpcBlock(const json& j, Block& b) {
     return true;
 }
 
-// Блок целиком с первого узла, который отдаст его правильным. 90 секунд:
-// 3 МБ сжатого JSON на медленном узле.
+// ── блок с обозревателя ──────────────────────────────────────────────────
+//
+// Esplora отдаёт блок страницами по 25 транзакций, у входов — prevout (адрес
+// и сумма в сатоши): то же, что getblock 3 у узла. Блок в 3 500 транзакций —
+// 140 страниц, около минуты. Проверка та же, что у узла: тот хэш и высота,
+// в главной цепочке, все транзакции на месте, у каждого входа есть prevout.
+constexpr long long ES_PAGE = 25;
+// Транзакций в блоке больше не бывает: 4 млн единиц веса на самую маленькую
+// транзакцию (~240) — около 16 700. Больше — сломанный ответ.
+constexpr long long ES_TX_MAX = 25000;
+
+// Сумма Esplora — целое число сатоши, 0…21 млн BTC; иначе -1.
+long long esSats(const json& v) {
+    if (v.is_number_unsigned()) {
+        const unsigned long long u = v.get<unsigned long long>();
+        return u <= static_cast<unsigned long long>(21000000LL * SAT) ? static_cast<long long>(u) : -1;
+    }
+    if (!v.is_number_integer()) return -1;
+    const long long s = v.get<long long>();
+    return s >= 0 && s <= 21000000LL * SAT ? s : -1;
+}
+
+// Заголовок: /block/<hash> — id, height, timestamp, previousblockhash, tx_count.
+bool parseEsHeader(const json& j, Block& b, long long& txCount) {
+    if (!j.is_object() || jstr(j, "id") != b.hash || jll(j, "height") != b.height) return false;
+    txCount = jll(j, "tx_count");
+    if (txCount < 1 || txCount > ES_TX_MAX) return false;
+    b.ts = jll(j, "timestamp");
+    b.prev = jstr(j, "previousblockhash");
+    return b.ts > 0 && b.ts <= nowSec() + 7200 && (b.height == 0 || isHash(b.prev));
+}
+
+// Страница транзакций: /block/<hash>/txs/<с какой>.
+bool parseEsTxs(const json& page, std::vector<BTx>& out) {
+    if (!page.is_array()) return false;
+    for (const auto& t : page) {
+        if (!t.is_object() || !t.contains("vin") || !t["vin"].is_array() || !t.contains("vout") || !t["vout"].is_array())
+            return false;
+        BTx x;
+        x.txid = jstr(t, "txid");
+        if (!isHash(x.txid)) return false;
+        for (const auto& i : t["vin"]) {
+            if (!i.is_object()) return false;
+            if (i.contains("is_coinbase") && i["is_coinbase"].is_boolean() && i["is_coinbase"].get<bool>()) {
+                x.coinbase = true;
+                continue;
+            }
+            if (!i.contains("prevout") || !i["prevout"].is_object()) return false;
+            const long long sats = esSats(i["prevout"].value("value", json()));
+            if (sats < 0) return false;
+            x.in.push_back({jstr(i["prevout"], "scriptpubkey_address"), sats});
+        }
+        if (x.in.empty()) x.coinbase = true;
+        for (const auto& o : t["vout"]) {
+            const long long sats = o.is_object() ? esSats(o.value("value", json())) : -1;
+            if (sats < 0) return false;
+            x.out.push_back({jstr(o, "scriptpubkey_address"), sats});
+        }
+        out.push_back(std::move(x));
+    }
+    return true;
+}
+
+bool loadFromEsplora(Block& b) {
+    Block h;
+    h.height = b.height;
+    h.hash = b.hash;
+    long long n = 0;
+    if (!esGet("/block/" + b.hash, 15, [&h, &n](const std::string& s) {
+            return parseEsHeader(json::parse(s, nullptr, false), h, n);
+        }))
+        return false;
+    if (!esGet("/block/" + b.hash + "/status", 15, [](const std::string& s) {
+            const json j = json::parse(s, nullptr, false);
+            return j.is_object() && j.contains("in_best_chain") && j["in_best_chain"].is_boolean() &&
+                   j["in_best_chain"].get<bool>();
+        }))
+        return false;
+    std::vector<BTx> txs;
+    txs.reserve(static_cast<size_t>(n));
+    for (long long from = 0; from < n; from += ES_PAGE) {
+        const size_t want = static_cast<size_t>(std::min(ES_PAGE, n - from));
+        if (!esGet("/block/" + b.hash + "/txs/" + std::to_string(from), 20, [&txs, want](const std::string& s) {
+                std::vector<BTx> page;
+                if (!parseEsTxs(json::parse(s, nullptr, false), page) || page.size() != want) return false;
+                for (auto& x : page) txs.push_back(std::move(x));
+                return true;
+            }))
+            return false;
+        bump(g_bs.esPages);
+        // Сотня миллисекунд между страницами: обозреватель общий, не забиваем его.
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    // Первая транзакция блока — всегда coinbase; иначе страницы перепутаны.
+    if (txs.empty() || !txs.front().coinbase) return false;
+    b.ts = h.ts;
+    b.prev = h.prev;
+    b.txs = std::move(txs);
+    bump(g_bs.esBlocks);
+    return true;
+}
+
+// Блок целиком с первого узла, который отдаст его правильным (90 секунд:
+// 3 МБ сжатого JSON на медленном узле); ни один не отдал — с обозревателя.
 bool loadFromRpc(Block& b) {
-    return btcRpc("getblock", json::array({b.hash, 3}), 90, [&b](json& r) { return parseRpcBlock(r, b); });
+    return btcRpc("getblock", json::array({b.hash, 3}), 90, [&b](json& r) { return parseRpcBlock(r, b); }) ||
+           loadFromEsplora(b);
 }
 
 // ── метки ────────────────────────────────────────────────────────────────
@@ -2023,7 +2178,7 @@ void btcLoop() {
                 }
                 if (!loaded) {
                     bump(g_bs.loadFails);
-                    std::cerr << "[BTC] ни один узел не отдал блок " << b.height << ", повторю через полминуты" << std::endl;
+                    std::cerr << "[BTC] ни узлы, ни обозреватель не отдали блок " << b.height << ", повторю через полминуты" << std::endl;
                     break;
                 }
                 const auto res = sc.process(b);
@@ -2423,6 +2578,15 @@ std::string btcStatsLine() {
                    " ок " + num(st.ok) + " · сбоев " + num(st.fail);
             if (st.ok) out += " · " + secs(st.ms / st.ok);
         }
+    }
+    out += "\n📚 С обозревателя: блоков " + num(g_bs.esBlocks.load()) + " · страниц " + num(g_bs.esPages.load()) +
+           " · сбоев " + num(g_bs.esFails.load());
+    for (size_t i = 0; i < ES_N; ++i) {
+        std::string host = ES_HOSTS[i];
+        host = host.substr(host.find("://") + 3);
+        host = host.substr(0, host.find('/'));
+        const long long rest = g_esRest[i].load() - now;
+        out += "\n· " + host + " — " + (rest > 0 ? "💤 отдыхает ещё " + ago(rest) : std::string("✅"));
     }
     out += "\n📇 Адреса: запросов " + num(g_bs.addrAsked.load()) + " · сбоев " + num(g_bs.addrFailed.load());
     // Кто из сервисов адресов сейчас отдыхает (не ответил — 10 минут без него).

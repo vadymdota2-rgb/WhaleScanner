@@ -37,4 +37,5 @@ Telegram-бот Wallet Tracker на C++ (алерты по кошелькам, �
 | `trader-review` | владелец спрашивает про трейдеров Hyperliquid для копирования |
 
 Документы: `docs/premium.md` (оплата), `docs/autotrade-how-it-works.md`
-(устройство автоторговли), `docs/check-autotrade-server.md` (проверка на сервере).
+(устройство автоторговли), `docs/check-autotrade-server.md` (проверка на сервере),
+`docs/check-btc-server.md` (сканер биткоина на сервере).
