@@ -923,7 +923,11 @@ class Copier:
         if not self.settle():
             return
         for d in self.s.q("SELECT * FROM deals WHERE state='SELLING' AND next_try<=? ORDER BY next_try, id", now):
-            self.sell(d)
+            try:
+                self.sell(d)
+            except (RpcError, RpcRevert) as e:       # беда с одной монетой не держит остальные
+                self.s.deal(d["id"], next_try=now + 2)
+                log(f"{d['token']}: {e}")
             if self.s.one("SELECT 1 FROM txs WHERE state='pending'"):
                 return
         for d in self.s.q("SELECT * FROM deals WHERE state='BUYING' ORDER BY id"):

@@ -46,6 +46,7 @@ MUTANTS: list[tuple[str, str, str, str]] = [
     ("одна неудача — продажа брошена", LIVE, 'self.later(d, "продажа сейчас не проходит")', 'self.close(d["id"], "")'),
     ("частями не пробуем", LIVE, "else (1, 2, 4):", "else (1,):"),
     ("чужая доля продаётся", LIVE, '(have if total <= int(d["qty"]) else have * int(d["qty"]) // total)', "have"),
+    ("одна монета держит остальные", LIVE, "except (RpcError, RpcRevert) as e:       # беда", "except ZeroDivisionError as e:       # беда"),
     ("отставший узел годится", LIVE, "if num(head) < block:", "if False:"),
     ("s в верхней половине", CORE, "if s > N // 2 else (r, s, odd)", "if False else (r, s, odd)"),
     ("ключ с правами для всех", LIVE, "    os.replace(tmp, path)\n", "    os.chmod(tmp, 0o644)\n    os.replace(tmp, path)\n"),

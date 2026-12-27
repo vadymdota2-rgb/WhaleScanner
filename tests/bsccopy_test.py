@@ -704,6 +704,22 @@ class Safety(Case):
         self.go()
         self.assertEqual(self.deals(), ["CLOSED"])
 
+    def test_one_broken_coin_does_not_hold_the_others(self) -> None:
+        for c in (COIN, COIN2):
+            self.n.he_buys(c)
+            self.go()
+        real = self.c.quote_sell
+
+        def broken(d: Any, amount: int) -> Any:
+            if d["token"] == COIN:
+                raise core.RpcError("узлы не отвечают по этой монете")
+            return real(d, amount)
+        with mock.patch.object(self.c, "quote_sell", broken):
+            self.n.he_sells()
+            self.n.he_sells(COIN2)
+            self.go()
+        self.assertEqual((self.deals(), self.deals(COIN2)), (["SELLING"], ["CLOSED"]))
+
     def test_sells_in_parts_when_all_is_refused(self) -> None:
         self.n.he_buys()
         self.go()
