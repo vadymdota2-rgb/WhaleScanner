@@ -468,21 +468,81 @@ class Rules(Case):
     def test_off_by_default(self) -> None:
         self.assertFalse(live.SETTINGS["enabled"][0])
 
-    def test_transfer_is_not_a_sale(self) -> None:
+    def test_moved_coin_waits_for_no_loss(self) -> None:
         self.n.he_buys()
         self.go()
+        self.n.rate[COIN] *= 1.5                                    # мы в минусе
+        self.n.he_moves()
+        self.n.t0 += 86400
+        self.go(20)
+        self.assertEqual((self.deals(), len(self.n.mined)), (["OPEN"], 2))
+        self.n.rate[COIN] = 1e6                                     # цена входа: комиссии ещё не отбиты
+        self.go()
+        self.assertEqual(self.deals(), ["OPEN"])
+        self.n.rate[COIN] = 0.98e6
+        self.go()
+        self.assertEqual((self.deals(), self.n.bal(COIN, ME)), (["CLOSED"], 0))
+        self.assertGreaterEqual(self.s.one("SELECT got_usd-cost_usd FROM deals"), 0)
+
+    def test_moved_coin_in_profit_is_sold(self) -> None:
+        self.n.he_buys()
+        self.go()
+        self.n.rate[COIN] /= 2
+        self.go()
+        self.assertEqual(self.deals(), ["OPEN"])                    # сам по себе плюс — не выход (правило 6)
         self.n.he_moves()
         self.go()
-        self.n.t0 += 300
+        self.assertEqual(self.deals(), ["CLOSED"])
+        self.assertIn("перевёл", self.why())
+
+    def test_moved_coin_price_falls_before_sale_is_mined(self) -> None:
+        """Предел в самой транзакции: в убыток не продаст, даже если цена ушла по дороге."""
+        self.n.he_buys()
+        self.go()
+        self.n.rate[COIN] *= 0.97
+        self.n.he_moves()
+        self.n.auto = False
+        for _ in range(8):                                          # пока продажа не окажется в очереди сети
+            if not self.n.pool:
+                self.go(1)
+        self.assertEqual((self.deals(), len(self.n.pool)), (["SELLING"], 1))
+        self.n.rate[COIN] = 1.02e6                                  # минус, но в пределах проскальзывания
+        self.n.auto = True
         self.go(20)
-        self.assertEqual(self.deals(), ["OPEN"])
-        self.assertIn("это не продажа", self.out.getvalue())
-        self.put("on_transfer", "sell")
-        self.n.he_buys(COIN2)
+        self.assertEqual((self.n.mined[-1]["ok"], self.deals()), (False, ["OPEN"]))
+        self.n.rate[COIN] = 0.9e6
+        self.go(20)
+        self.assertEqual(self.deals(), ["CLOSED"])
+
+    def test_moved_then_sold_sells_at_any_price(self) -> None:
+        self.n.he_buys()
         self.go()
-        self.n.he_moves(COIN2)
+        left = self.n.bal(COIN, HE)
+        self.n.rate[COIN] *= 1.5
+        self.n.he_moves()
         self.go()
-        self.assertEqual(self.deals(COIN2), ["CLOSED"])
+        self.n.add(self.n.st, COIN, HE, left)
+        self.n.he_sells()
+        self.go()
+        self.assertEqual(self.deals(), ["CLOSED"])
+
+    def test_sold_while_we_exit_without_loss(self) -> None:
+        self.n.he_buys()
+        self.go()
+        left = self.n.bal(COIN, HE)
+        self.n.rate[COIN] *= 0.97
+        self.n.he_moves()
+        self.n.auto = False
+        for _ in range(8):
+            if not self.n.pool:
+                self.go(1)
+        self.n.rate[COIN] = 1.5e6
+        self.n.add(self.n.st, COIN, HE, left)
+        self.n.he_sells()
+        self.go(2)
+        self.n.auto = True
+        self.go(20)
+        self.assertEqual((self.deals(), self.n.bal(COIN, ME)), (["CLOSED"], 0))
 
     def test_coin_he_had_before_is_not_new(self) -> None:
         self.n.add(self.n.st, COIN, HE, 10**30)
@@ -893,7 +953,7 @@ class Owner(unittest.TestCase):
         s = live.Store(os.path.join(self.d, "x.db"))
         self.addCleanup(s.db.close)
         self.assertEqual(s.get("amount_usd"), 5.0)
-        for k, v in (("amount_usd", "500"), ("amount_usd", "nan"), ("enabled", "да"), ("on_transfer", "x"), ("нет", "1"), ("max_age_sec", "x")):
+        for k, v in (("amount_usd", "500"), ("amount_usd", "nan"), ("enabled", "да"), ("нет", "1"), ("max_age_sec", "x")):
             with self.assertRaises(ValueError):
                 live.command(s, ["set", k, v])
         self.assertEqual(live.command(s, ["set", "amount_usd", "7"]), "amount_usd = 7.0")

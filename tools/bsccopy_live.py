@@ -86,7 +86,6 @@ SETTINGS: dict[str, tuple[Any, Any, Any, str]] = {
     "enabled": (False, None, None, "покупать новые монеты (start/stop); продажи идут всегда"),
     "amount_usd": (5.0, 1.0, 50.0, "сколько долларов на монету — правило 2"),
     "max_above_pct": (30.0, 0.0, 1000.0, "не входить, если цена выше его цены на столько %; 0 — не проверять"),
-    "on_transfer": ("hold", ("hold", "sell"), None, "он перевёл монету на другой адрес: hold — держим, sell — продаём"),
     # Техника.
     "max_age_sec": (600, 5, 3600, "сигнал старше — не покупаем"),
     "buy_slippage_pct": (10.0, 0.5, 50.0, "проскальзывание покупки"),
@@ -97,7 +96,7 @@ SETTINGS: dict[str, tuple[Any, Any, Any, str]] = {
 BUYING, OPEN, SELLING, CLOSED, SKIPPED = "BUYING", "OPEN", "SELLING", "CLOSED", "SKIPPED"
 LIVE = (BUYING, OPEN, SELLING)
 
-POLL_SEC, WATCH_SEC, MARK_SEC = 5.0, 20.0, 20.0
+POLL_SEC, WATCH_SEC, MARK_SEC, MOVED_SEC = 5.0, 20.0, 20.0, 5.0
 RESEND_SEC, REPLACE_SEC, LOST_CHECKS = 3.0, 15.0, 8
 GAS_MAX_GWEI = 5.0
 OVERLAP = 20               # блоков назад при каждом опросе: узел мог отдать блок без журнала
@@ -117,7 +116,7 @@ CREATE TABLE IF NOT EXISTS deals(id INTEGER PRIMARY KEY, leader TEXT NOT NULL, t
   rate REAL, qty TEXT NOT NULL DEFAULT '0', full TEXT NOT NULL DEFAULT '0', route TEXT, reason TEXT NOT NULL DEFAULT '',
   cost_usd REAL NOT NULL DEFAULT 0, got_usd REAL NOT NULL DEFAULT 0, mark_usd REAL NOT NULL DEFAULT 0,
   bought INTEGER, closed INTEGER, tries INTEGER NOT NULL DEFAULT 0, next_try REAL NOT NULL DEFAULT 0,
-  his_bal TEXT, his_block INTEGER, drops INTEGER NOT NULL DEFAULT 0, approved INTEGER NOT NULL DEFAULT 0,
+  his_bal TEXT, his_block INTEGER, drops INTEGER NOT NULL DEFAULT 0, approved INTEGER NOT NULL DEFAULT 0, moved INTEGER NOT NULL DEFAULT 0,
   UNIQUE(leader, token, sig_tx));
 CREATE TABLE IF NOT EXISTS txs(id INTEGER PRIMARY KEY, wallet TEXT NOT NULL, deal INTEGER NOT NULL, kind TEXT NOT NULL,
   nonce INTEGER NOT NULL, dst TEXT NOT NULL, data TEXT NOT NULL, value TEXT NOT NULL, gas INTEGER NOT NULL,
@@ -461,7 +460,7 @@ class Copier:
         self.s, self.c, self.key, self.clock = store, chain, key, clock
         self.me = key.address
         self.bell: queue.Queue[tuple[str, str, int, int]] = queue.Queue()
-        self._poll = self._watch = self._mark = self._resent = 0.0
+        self._poll = self._moved = self._watch = self._mark = self._resent = 0.0
 
     def adopt(self) -> None:
         """Кошелёк сменили — сделки старого кошелька этой службе уже не продать."""
@@ -548,15 +547,19 @@ class Copier:
         d = self.last(leader, token)
         if kind == "transfer":
             if d and d["state"] in LIVE:
-                log(f"{short(leader)} перевёл {token} на другой адрес — это не продажа, on_transfer={self.s.get('on_transfer')}")
-                if self.s.get("on_transfer") == "sell":
-                    self.exit(d, "он перевёл монету")
+                # правило владельца 27.12.2026: «если он перевел монету и мы в плюсе то продаем
+                # если нет то ждем хотя-бы без убыток» — цену сторожит even()
+                log(f"{short(leader)} перевёл {token} на другой адрес: продаём, как только без убытка")
+                if d["state"] != SELLING:
+                    self.s.deal(d["id"], moved=1)
             return
         if kind == "sell":
             # правило владельца 27.12.2026: «продал любую часть — продаём всё своё»;
             # «дальнейшие продажи остатка этой старой сделки игнорируем» (CLOSED — ничего).
             if d and d["state"] in (BUYING, OPEN, SKIPPED):
                 self.exit(d, "он продал")
+            elif d and d["state"] == SELLING and d["moved"]:
+                self.s.deal(d["id"], moved=0, reason="он продал")     # теперь продаём по любой цене
             return
         # Покупка. Правило владельца 27.12.2026: «купил новую монету — покупаем её на 5 $»;
         # открытая монета второй раз не покупается; пропущенная — не догоняется, пока он не продаст.
@@ -576,13 +579,13 @@ class Copier:
                           (leader, token, SKIPPED if why else BUYING, r["tx"], r["block"], ts, e["rate"], why, his, r["block"]))
         log(f"{short(leader)} купил {token}: " + (f"пропуск — {why}" if why else "покупаем"))
 
-    def exit(self, d: sqlite3.Row, why: str) -> None:
+    def exit(self, d: sqlite3.Row, why: str, moved: int = 0) -> None:
         """Сделка на выход; покупка, которой ещё нет ни в сети, ни в кошельке, просто отменяется."""
         flying = self.s.one("SELECT 1 FROM txs WHERE deal=? AND kind='buy' AND state='pending'", d["id"])
         if d["state"] == SKIPPED or (d["state"] == BUYING and not flying):
             self.close(d["id"], d["reason"] or why + " раньше, чем мы купили")
         else:
-            self.s.deal(d["id"], state=SELLING, reason="; ".join(x for x in (why, d["reason"]) if x), tries=0, next_try=0)
+            self.s.deal(d["id"], state=SELLING, moved=moved, reason="; ".join(x for x in (why, d["reason"]) if x), tries=0, next_try=0)
             log(f"продаём {d['token']}: {why}")
 
     def close(self, i: int, why: str) -> None:
@@ -832,6 +835,10 @@ class Copier:
             self.later(d, "продажа сейчас не проходит")
             return
         r, out, gas = found
+        floor = self.even(d, gas) * part // amount if d["moved"] else 0
+        if out < floor:                    # цена ушла, пока собирались: снова ждём без убытка
+            self.s.deal(d["id"], state=OPEN, tries=0, next_try=0)
+            return
         allowed = num(self.c.rpc.call("eth_call", [{"to": d["token"], "data": call_data(
             "allowance(address,address)", self.me, spender(r))}, "latest"]))
         if allowed < part:
@@ -839,12 +846,27 @@ class Copier:
             return
         slip = min(50.0, self.s.get("sell_slippage_pct") + 5 * d["tries"])
         self.s.deal(d["id"], route=json.dumps(r), qty=str(amount), tries=d["tries"] + 1, next_try=self.clock() + 2)
-        self.submit(d["id"], "sell", sell_call(r, d["token"], self.me, part, int(out * (1 - slip / 100))), gas * 3 // 2 + 50000, have)
+        self.submit(d["id"], "sell", sell_call(r, d["token"], self.me, part, max(floor, int(out * (1 - slip / 100)))), gas * 3 // 2 + 50000, have)
 
     def later(self, d: sqlite3.Row, why: str) -> None:
         """Повторяем, пока не продадим: 2, 4, 8 … до 600 секунд."""
         self.s.deal(d["id"], mark_usd=0, tries=d["tries"] + 1, next_try=self.clock() + min(600, 2 ** min(d["tries"] + 1, 10)))
         log(f"{d['token']}: {why}, повторим")
+
+    def even(self, d: sqlite3.Row, gas: int) -> int:
+        """Сколько BNB должна дать продажа, чтобы сделка вышла без убытка — с комиссиями."""
+        return int((d["cost_usd"] - d["got_usd"]) / self.c.bnb_usd() * WEI) + gas * self.gas_price()
+
+    def moved(self) -> None:
+        """Монеты, которые он перевёл на другой адрес: без убытка — продаём, иначе держим."""
+        for d in self.s.q("SELECT * FROM deals WHERE state='OPEN' AND moved=1"):
+            try:
+                amount, _ = self.amount(d)
+                found = self.quote_sell(d, amount) if amount else None
+                if found and found[1] >= self.even(d, found[2]):
+                    self.exit(d, "он перевёл монету, продаём без убытка", moved=1)
+            except (RpcError, RpcRevert) as e:
+                log(f"{d['token']}: {e}")
 
     # — страховка —
     def watch(self) -> None:
@@ -917,6 +939,9 @@ class Copier:
         for d in self.s.q("SELECT * FROM deals WHERE state='OPEN' AND approved=0 LIMIT 1"):
             self.approve(d, json.loads(d["route"]), self.amount(d)[0])      # заранее: продажа — одной транзакцией
             return
+        if now >= self._moved:
+            self._moved = now + MOVED_SEC
+            self.moved()
         if now >= self._watch:
             self._watch = now + WATCH_SEC
             self.watch()
