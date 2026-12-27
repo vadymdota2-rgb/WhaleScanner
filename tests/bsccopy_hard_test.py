@@ -6,7 +6,9 @@
 from __future__ import annotations
 
 import ast
+import base64
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -500,7 +502,7 @@ class Money(unittest.TestCase):
     SEEDS = int(os.environ.get("BSCCOPY_SEEDS", "25"))
 
     def life(self, seed: int) -> None:
-        rnd = random.Random(seed)
+        rnd = random.Random(seed)  # noqa: S311
         w = Case()
         w.setUp()
         try:
@@ -587,7 +589,7 @@ class HostileNodes(unittest.TestCase):
 
     def test_junk_instead_of_answers(self) -> None:
         """Любой ответ узла — либо данные, либо RpcError/RpcRevert, и никогда другое падение."""
-        rnd = random.Random(7)
+        rnd = random.Random(7)  # noqa: S311
         node = Node()
         ch = live.Chain(FakeRpc(node, [URL], node.now), {URL: 500}, {URL: 5000}, [URL], clock=node.now)
         ch.logs, ch.far, ch.sender = (FakeRpc(node, [URL], node.now) for _ in range(3))
@@ -611,7 +613,7 @@ class HostileNodes(unittest.TestCase):
                     ch.details("0x1", 1)
 
     def test_junk_transactions_never_break_classify(self) -> None:
-        rnd = random.Random(9)
+        rnd = random.Random(9)  # noqa: S311
         words: tuple[Any, ...] = (live.T_TRANSFER, "0x" + core.word(HE), "0x" + core.word(POOL), "", None, 5, "0x")
         seen = 0
         for _ in range(3000):
@@ -750,8 +752,6 @@ class Wire(unittest.TestCase):
         self.addCleanup(b.close)
 
         def serve() -> None:
-            import base64
-            import hashlib
             k = re.search(rb"Key: (\S+)", b.recv(4096))
             ok = base64.b64encode(hashlib.sha1((k[1] if k else b"") + core._WS_GUID.encode(), usedforsecurity=False).digest())
             b.sendall(b"HTTP/1.1 " + status + b" X\r\nSec-WebSocket-Accept: " + ok + b"\r\n\r\n")
@@ -858,7 +858,7 @@ class Crypto(unittest.TestCase):
         self.assertNotEqual(r, 1)
 
     def test_signature_verifies_for_random_keys(self) -> None:
-        rnd = random.Random(1)
+        rnd = random.Random(1)  # noqa: S311
         for _ in range(12):
             k = core.Key(rnd.randbytes(32))
             z = rnd.getrandbits(256)
