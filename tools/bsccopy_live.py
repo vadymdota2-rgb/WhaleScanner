@@ -565,10 +565,6 @@ class Copier:
         why = ""
         if self.s.one("SELECT 1 FROM leaders WHERE addr=? AND active=1", leader) is None:
             why = "кошелёк снят с копирования"
-        elif not self.s.get("enabled"):
-            why = "покупки выключены"
-        elif not self.fresh(ts):
-            why = "сигнал устарел"
         elif self.s.one("SELECT 1 FROM events WHERE leader=? AND token=? AND kind='sell' AND (block>? OR (block=? AND idx>?))",
                         leader, token, r["block"], r["block"], r["idx"]):
             why = "он уже продаёт"

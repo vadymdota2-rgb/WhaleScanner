@@ -762,6 +762,12 @@ class RealTransactions(unittest.TestCase):
         fx["buy_v2"]["receipt"]["status"] = "0x0"
         self.assertEqual(live.classify(fx["buy_v2"]["tx"], fx["buy_v2"]["receipt"], self.WHO, lambda: 470.0), [])
 
+    def test_airdrop_paid_by_stranger_is_not_a_buy(self) -> None:
+        r = {"status": "0x1", "logs": [Node().lg(COIN, POOL, HE, 841 * WEI)]}
+        tx = {"from": HE2, "to": POOL, "value": hex(WEI // 100)}        # такие рассылки ему и приходят
+        self.assertEqual(live.classify(tx, r, HE, lambda: 500.0), [])
+        self.assertEqual(len(live.classify({**tx, "from": HE}, r, HE, lambda: 500.0)), 1)
+
     def test_paid_with_stable(self) -> None:
         n = Node()
         tx = {"from": HE, "to": live.SMART_ROUTER, "value": "0x0"}
