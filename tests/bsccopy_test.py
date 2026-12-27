@@ -11,6 +11,7 @@ import hashlib
 import io
 import json
 import os
+import pwd
 import queue
 import re
 import socket
@@ -75,6 +76,7 @@ class Node:
         self.mined: list[dict[str, Any]] = []
         self.rate = {COIN: 1e6, COIN2: 1e6, COIN3: 1e6}      # монет за 1 BNB
         self.tax: dict[str, float] = {}
+        self.names: dict[str, str] = {}                       # ответы symbol()
         self.stuck: set[str] = set()                          # не продаётся
         self.max_sell: dict[str, int] = {}
         self.portal = {COIN, COIN2, COIN3}
@@ -114,6 +116,8 @@ class Node:
             return True, "0x" + core.word(st["bnb"].get(ad(args[0]), 0)), []
         if sel == s("balanceOf(address)"):
             return True, "0x" + core.word(st["tok"].get((to, ad(args[0])), 0)), []
+        if sel == s("symbol()") and to in self.names:
+            return True, self.names[to], []
         if sel == s("allowance(address,address)"):
             return True, "0x" + core.word(st["ok"].get((to, ad(args[0]), ad(args[1])), 0)), []
         if sel == s("approve(address,uint256)"):
@@ -941,6 +945,113 @@ class Core(unittest.TestCase):
         with self.assertRaises(OSError):
             bell.take({"error": "x"}, [HE])
         b.close()
+
+
+class Tab(Case):
+    """Закрытая вкладка владельца 27.12.2026: «чтобы я добавлял кошельки и все что нужно видел»."""
+
+    def test_snapshot_shows_everything(self) -> None:
+        text = "<b>ПЕПЕ\u202e</b>".encode()
+        self.n.names[COIN] = "0x" + core.word(32) + core.word(len(text)) + text.hex().ljust(64, "0")
+        self.n.names[COIN2] = "0x" + b"MKR".hex().ljust(64, "0")
+        self.n.he_buys()
+        self.go()
+        self.n.he_buys(COIN2)
+        self.go()
+        self.n.rate[COIN2] /= 2                                     # подорожала вдвое
+        self.n.he_sells(COIN2)
+        self.go()
+        self.put("max_above_pct", "1")
+        self.n.he_buys(COIN3)
+        self.n.rate[COIN3] /= 2
+        self.late += 100
+        self.go(30)
+        self.late += 100
+        self.go(30)
+        x = live.snapshot(self.s)
+        self.assertEqual([(d["token"], d["sym"], d["state"]) for d in x["open"]], [(COIN, "bПЕПЕb", "OPEN")])
+        self.assertEqual([(d["token"], d["sym"]) for d in x["closed"]], [(COIN2, "MKR")])
+        self.assertEqual([(d["token"], d["sym"]) for d in x["skipped"]], [(COIN3, "")])
+        self.assertIn("выше его цены", x["skipped"][0]["why"])
+        o, c, tot = x["open"][0], x["closed"][0], x["total"]
+        self.assertAlmostEqual(o["cost"], 5, delta=0.1)
+        self.assertAlmostEqual(c["got"] - c["cost"], 5, delta=0.1)
+        self.assertEqual((tot["live"], tot["closed"], tot["wins"], tot["skipped"]), (1, 1, 1, 1))
+        self.assertAlmostEqual(tot["closed_net"], c["got"] - c["cost"])
+        self.assertAlmostEqual(tot["cost"], o["cost"] + c["cost"])
+        self.assertAlmostEqual(tot["mark"], o["mark"])
+        self.assertEqual((x["on"], x["me"], [(w["addr"], w["active"], w["cost"]) for w in x["leaders"]]), (True, ME, [(HE, True, tot["cost"])]))
+        self.assertEqual(x["set"]["amount_usd"], {"v": 5.0, "lo": 1.0, "hi": 50.0})
+
+        # Договор с вкладкой: тот же файл лежит в Wallet-Tracker, по нему её тесты.
+        with open(os.path.join(ROOT, "tests", "fixtures", "bsccopy_tab.json"), encoding="utf-8") as f:
+            sample = json.load(f)
+        shape = lambda v: {k: shape(w) for k, w in v.items()} if isinstance(v, dict) else [shape(v[0])] if isinstance(v, list) else type(v)  # noqa: E731
+        x.update(bnb=0.1, bnb_usd=500.0, reserve=0.005, beat=1)        # их пишет serve()
+        self.assertEqual(shape(json.loads(json.dumps(x))), shape(sample))
+
+    def test_wallets_and_their_own_totals(self) -> None:
+        self.n.he_buys()
+        self.go()
+        self.assertEqual(live.panel(self.s, {"cmd": ["add", HE2]})["leaders"][1]["cost"], 0)     # чужой итог не приписан
+        x = live.panel(self.s, {"cmd": ["remove", HE]})
+        self.assertEqual([(w["addr"], w["active"], w["live"]) for w in x["leaders"]], [(HE, False, 1), (HE2, True, 0)])
+        x = live.panel(self.s, {"cmd": ["remove", HE2]})
+        self.assertEqual([w["addr"] for w in x["leaders"]], [HE])                                 # снятый без монет — не показываем
+
+    def test_commands_and_limits(self) -> None:
+        self.assertIs(live.panel(self.s, {"cmd": ["stop"]})["on"], False)
+        self.assertIs(live.panel(self.s, {"cmd": ["start"]})["on"], True)
+        self.assertEqual(live.panel(self.s, {"cmd": ["set", "amount_usd", "7"]})["set"]["amount_usd"]["v"], 7)
+        for bad in (None, [], {}, {"cmd": []}, {"cmd": "start"}, {"cmd": ["set", "amount_usd", "51"]}, {"cmd": ["set", "amount_usd"]},
+                    {"cmd": ["set", "enabled", "0"]}, {"cmd": ["set", "reserve_bnb", "1"]}, {"cmd": ["setkey", "/x"]}, {"cmd": ["serve"]},
+                    {"cmd": ["add", "0x12"]}, {"cmd": ["add", ME]}, {"cmd": ["add", live.Z]}, {"cmd": ["add", 5]}, {"cmd": ["remove", HE2]}):
+            self.assertEqual(live.panel(self.s, bad), {"ok": False, "error": "bad"}, bad)
+        x = live.snapshot(self.s)
+        self.assertEqual((x["on"], x["set"]["amount_usd"]["v"], [w["addr"] for w in x["leaders"]]), (True, 7, [HE]))
+
+    def ask(self, path: str, data: bytes) -> bytes:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+            c.settimeout(5)
+            c.connect(path)
+            out = b""
+            with contextlib.suppress(OSError):
+                c.sendall(data)
+                while x := c.recv(65536):
+                    out += x
+            return out
+
+    def test_socket(self) -> None:
+        d = os.path.dirname(self.path)
+        me = pwd.getpwuid(os.getuid()).pw_name
+        path = os.path.join(d, "panel.sock")
+        for _ in range(2):                                          # перезапуск: старый файл сокета не мешает
+            live.open_panel(self.path, {"RUNTIME_DIRECTORY": d, "BSCCOPY_PANEL_USER": me})
+        for junk in (b"{\n", b"x" * 9000 + b"\n", b"\xff\n"):
+            self.assertEqual(self.ask(path, junk), b"")
+        got = json.loads(self.ask(path, b'{"cmd":["status"]}\n'))
+        self.assertEqual((got["ok"], got["leaders"][0]["addr"]), (True, HE))
+        live.Panel(self.path, path + "2", os.getuid() + 1).start()    # не пользователь API — ни ответа, ни команды
+        self.assertEqual(self.ask(path + "2", b'{"cmd":["stop"]}\n'), b"")
+        self.assertTrue(self.s.get("enabled"))
+        live.open_panel(self.path, {"RUNTIME_DIRECTORY": d, "BSCCOPY_PANEL_USER": "нет-такого"})      # без вкладки служба живёт
+        self.assertIn("без вкладки", self.out.getvalue())
+
+    def test_name_failure_does_not_hold_the_price(self) -> None:
+        self.n.he_buys()
+        self.go()
+        self.n.rate[COIN] /= 2
+        self.late += 100
+        with mock.patch.object(self.c, "name", side_effect=core.RpcError("узел лежит")):
+            self.go()
+            self.late += 100
+            self.go()
+        self.assertAlmostEqual(live.snapshot(self.s)["open"][0]["mark"], 10, delta=0.1)
+
+    def test_junk_names(self) -> None:
+        for raw in (None, "0x", "0xzz", "0x" + core.word(32) + core.word(2**255), "0x" + "ff" * 32):
+            self.assertEqual(live.clean_name(raw), "")
+        self.assertEqual(live.clean_name("0x" + core.word(32) + core.word(50) + b"A".hex() * 50), "A" * 16)
 
 
 class Owner(unittest.TestCase):

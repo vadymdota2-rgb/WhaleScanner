@@ -1,0 +1,111 @@
+{
+ "ok": true,
+ "now": 1800001008,
+ "beat": 1800001003,
+ "on": true,
+ "me": "0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a",
+ "bnb": 0.05321,
+ "bnb_usd": 500.0,
+ "reserve": 0.005,
+ "set": {
+  "amount_usd": {
+   "v": 5.0,
+   "lo": 1.0,
+   "hi": 50.0
+  },
+  "max_above_pct": {
+   "v": 30.0,
+   "lo": 0.0,
+   "hi": 1000.0
+  }
+ },
+ "leaders": [
+  {
+   "addr": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "active": true,
+   "added": 1800000000,
+   "cost": 10.03125,
+   "got": 4.166666666666667,
+   "mark": 6.5,
+   "live": 1,
+   "closed": 1,
+   "wins": 0,
+   "closed_net": -0.8520833333333329,
+   "skipped": 1
+  },
+  {
+   "addr": "0xa2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+   "active": true,
+   "added": 1800000000,
+   "cost": 0.0,
+   "got": 0.0,
+   "mark": 0.0,
+   "live": 0,
+   "closed": 0,
+   "wins": 0,
+   "closed_net": 0.0,
+   "skipped": 0
+  }
+ ],
+ "total": {
+  "cost": 10.03125,
+  "got": 4.166666666666667,
+  "mark": 6.5,
+  "live": 1,
+  "closed": 1,
+  "wins": 0,
+  "closed_net": -0.8520833333333329,
+  "skipped": 1
+ },
+ "open": [
+  {
+   "id": 1,
+   "leader": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "token": "0xc1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+   "sym": "PEPE",
+   "state": "OPEN",
+   "sig": 1800000502,
+   "bought": 1800000506,
+   "closed": 0,
+   "cost": 5.0125,
+   "got": 0.0,
+   "mark": 6.5,
+   "moved": false,
+   "why": ""
+  }
+ ],
+ "closed": [
+  {
+   "id": 2,
+   "leader": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "token": "0xc2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
+   "sym": "CAKECAT",
+   "state": "CLOSED",
+   "sig": 1800000527,
+   "bought": 1800000531,
+   "closed": 1800000555,
+   "cost": 5.01875,
+   "got": 4.166666666666667,
+   "mark": 0.0,
+   "moved": false,
+   "why": "он продал"
+  }
+ ],
+ "skipped": [
+  {
+   "id": 3,
+   "leader": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "token": "0xc3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+   "sym": "",
+   "state": "SKIPPED",
+   "sig": 1800000576,
+   "bought": 0,
+   "closed": 0,
+   "cost": 0.0,
+   "got": 0.0,
+   "mark": 0.0,
+   "moved": false,
+   "why": "цена уже на 100 % выше его цены"
+  }
+ ]
+}

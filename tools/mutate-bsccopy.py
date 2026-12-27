@@ -52,6 +52,14 @@ MUTANTS: list[tuple[str, str, str, str]] = [
     ("одна монета держит остальные", LIVE, "except (RpcError, RpcRevert) as e:       # беда", "except ZeroDivisionError as e:       # беда"),
     ("отставший узел годится", LIVE, "if num(head) < block:", "if False:"),
     ("s в верхней половине", CORE, "if s > N // 2 else (r, s, odd)", "if False else (r, s, odd)"),
+    ("вкладка: пускает любого", LIVE, "if uid != self.uid:", "if False:"),
+    ("вкладка: меняет любую настройку", LIVE, "a[1] not in PANEL_SETS", "False"),
+    ("вкладка: битый запрос роняет", LIVE, "except Exception as e:  # noqa: BLE001 — битый", "except ZeroDivisionError as e:  # noqa: BLE001 — битый"),
+    ("вкладка: свой кошелёк можно копировать", LIVE, ' and x.lower() not in (Z, s.meta("me"))', ""),
+    ("вкладка: чужой итог кошельку", LIVE, "WHERE ? IN (leader, '')", "WHERE ?=?1"),
+    ("вкладка: имя монеты с разметкой", LIVE, 'if c.isalnum() or c in "$_-.")', "if c)"),
+    ("вкладка: имя держит оценку", LIVE, "with contextlib.suppress(RpcError):      # имя", "with contextlib.suppress(ZeroDivisionError):      # имя"),
+    ("вкладка: пропущенные среди закрытых", LIVE, """deals("state='CLOSED' AND cost_usd>0 ORDER""", """deals("state IN ('CLOSED','SKIPPED') ORDER"""),
     ("ключ с правами для всех", LIVE, "    os.replace(tmp, path)\n", "    os.chmod(tmp, 0o644)\n    os.replace(tmp, path)\n"),
 ]
 

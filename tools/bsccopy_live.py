@@ -21,9 +21,12 @@ import contextlib
 import getpass
 import json
 import os
+import pwd
 import queue
 import re
+import socket
 import sqlite3
+import struct
 import sys
 import tempfile
 import threading
@@ -101,6 +104,7 @@ RESEND_SEC, REPLACE_SEC, LOST_CHECKS = 3.0, 15.0, 8
 GAS_MAX_GWEI = 5.0
 OVERLAP = 20               # блоков назад при каждом опросе: узел мог отдать блок без журнала
 TAX_NOTE = 10.0             # налог с комиссией на сторону, %, о котором пишем в журнал
+PANEL_SETS = ("amount_usd", "max_above_pct")   # что меняет закрытая вкладка; остальное — только на сервере
 DUST = 100                 # остаток меньше 1/100 — пыль
 
 SCHEMA = """
@@ -900,6 +904,13 @@ class Copier:
                         self.enqueue(hits)
                         a = b + 1
 
+    def name(self) -> None:
+        """Имя монеты (symbol) — только для вкладки; чужой текст, поэтому буквы и цифры, не длиннее 16."""
+        t = self.s.one("SELECT token FROM deals WHERE 'sym:' || token NOT IN (SELECT k FROM meta) ORDER BY id DESC LIMIT 1")
+        if t:
+            raw = self.c.rpc.many([("eth_call", [{"to": t, "data": "0x" + core.selector("symbol()")}, "latest"])])[0]
+            self.s.put("sym:" + t, "" if isinstance(raw, RpcRevert) else clean_name(raw))
+
     def mark(self) -> None:
         """Сколько дадут за одну из открытых монет — по кругу, для итога в status."""
         rows = self.s.q("SELECT * FROM deals WHERE state='OPEN' ORDER BY id")
@@ -947,7 +958,19 @@ class Copier:
             self.watch()
         elif now >= self._mark:
             self._mark = now + MARK_SEC
+            with contextlib.suppress(RpcError):      # имя — только для вкладки, оценку не держит
+                self.name()
             self.mark()
+
+
+def clean_name(raw: Any) -> str:
+    """Ответ symbol(): строка ABI или bytes32. Мусор — пустая строка."""
+    try:
+        b = bytes.fromhex(raw[2:])
+    except (TypeError, ValueError):
+        return ""
+    b = b[64:64 + int.from_bytes(b[32:64], "big")] if len(b) > 32 else b
+    return "".join(c for c in b[:200].decode("utf-8", "ignore") if c.isalnum() or c in "$_-.")[:16]
 
 
 class Bell(threading.Thread):
@@ -1066,7 +1089,7 @@ def command(s: Store, a: Sequence[str]) -> str:
             return "покупки остановлены; купленное продаётся вслед за ним, как раньше"
         case ["set", k, v]:
             return f"{k} = {s.set(k, v)}"
-        case ["add", x] if is_addr(x.lower()):      # правило 1: кошельки — только вручную
+        case ["add", x] if is_addr(x.lower()) and x.lower() not in (Z, s.meta("me")):      # правило 1: кошельки — только вручную
             s.db.execute("INSERT INTO leaders VALUES(?,1,?) ON CONFLICT(addr) DO UPDATE SET active=1", (x.lower(), int(time.time())))
             return "копируем " + x.lower()
         case ["remove", x] if s.db.execute("UPDATE leaders SET active=0 WHERE addr=?", (x.lower(),)).rowcount:
@@ -1074,8 +1097,106 @@ def command(s: Store, a: Sequence[str]) -> str:
     raise ValueError("команды: status | start | stop | add АДРЕС | remove АДРЕС | set ИМЯ ЗНАЧЕНИЕ")
 
 
+# ── закрытая вкладка владельца ───────────────────────────────────────────────
+def snapshot(s: Store) -> dict[str, Any]:
+    """Всё, что показывает вкладка (Wallet-Tracker, wt_bsccopy.py). Ключа здесь нет и взять его неоткуда."""
+    def deals(where: str, limit: int) -> list[dict[str, Any]]:
+        return [{"id": d["id"], "leader": d["leader"], "token": d["token"], "sym": d["sym"] or "", "state": d["state"],
+                 "sig": d["sig_ts"], "bought": d["bought"] or 0, "closed": d["closed"] or 0, "cost": d["cost_usd"], "got": d["got_usd"],
+                 "mark": d["mark_usd"], "moved": bool(d["moved"]), "why": d["reason"]}
+                for d in s.q("SELECT d.*, m.v AS sym FROM deals d LEFT JOIN meta m ON m.k='sym:' || d.token WHERE "  # noqa: S608 — условия из кода
+                             + where + " LIMIT ?", limit)]
+
+    def total(who: str | None = None) -> dict[str, Any]:
+        r = s.q("""SELECT TOTAL(cost_usd) cost, TOTAL(got_usd) got, TOTAL(CASE WHEN state IN ('OPEN','SELLING') THEN mark_usd END) mark,
+                   COUNT(CASE WHEN state IN ('BUYING','OPEN','SELLING') THEN 1 END) live,
+                   COUNT(CASE WHEN state='CLOSED' AND cost_usd>0 THEN 1 END) closed,
+                   COUNT(CASE WHEN state='CLOSED' AND cost_usd>0 AND got_usd>cost_usd THEN 1 END) wins,
+                   TOTAL(CASE WHEN state='CLOSED' THEN got_usd-cost_usd END) closed_net,
+                   COUNT(CASE WHEN state='SKIPPED' OR (state='CLOSED' AND cost_usd=0) THEN 1 END) skipped
+                   FROM deals WHERE ? IN (leader, '')""", who or "")[0]
+        return dict(r)
+
+    def real(k: str) -> float | None:
+        v = s.meta(k)
+        return None if v is None else float(v)
+    return {"ok": True, "now": int(time.time()), "beat": int(real("beat") or 0), "on": s.get("enabled"), "me": s.meta("me") or "",
+            "bnb": real("bnb"), "bnb_usd": real("bnb_usd"), "reserve": real("reserve"),
+            "set": {k: {"v": s.get(k), "lo": SETTINGS[k][1], "hi": SETTINGS[k][2]} for k in PANEL_SETS},
+            "leaders": [{"addr": r["addr"], "active": bool(r["active"]), "added": r["added"], **total(r["addr"])}
+                        for r in s.q("SELECT * FROM leaders WHERE active=1 OR addr IN (SELECT leader FROM deals "
+                                     "WHERE state IN ('BUYING','OPEN','SELLING')) ORDER BY added, addr")],
+            "total": total(),
+            "open": deals("state IN ('BUYING','OPEN','SELLING') ORDER BY id DESC", 200),
+            "closed": deals("state='CLOSED' AND cost_usd>0 ORDER BY closed DESC, id DESC", 50),
+            "skipped": deals("state='SKIPPED' OR (state='CLOSED' AND cost_usd=0) ORDER BY id DESC", 30)}
+
+
+def panel(s: Store, req: Any) -> dict[str, Any]:
+    """Команда вкладки: те же команды и пределы, что у `sudo bsccopy`, и ни одной больше."""
+    a = req.get("cmd") if isinstance(req, dict) else None
+    if not isinstance(a, list) or not a or not all(isinstance(x, str) for x in a) or a[0] not in ("status", "start", "stop", "add", "remove", "set") \
+            or (a[0] == "set" and a[1:2] and a[1] not in PANEL_SETS):
+        return {"ok": False, "error": "bad"}
+    if a != ["status"]:
+        try:
+            log(f"вкладка: {command(s, a)}")
+        except ValueError:
+            return {"ok": False, "error": "bad"}
+    return snapshot(s)
+
+
+class Panel(threading.Thread):
+    """Сокет закрытой вкладки: строка JSON — ответ JSON. Пускает только пользователя API
+    (номер говорит ядро); из сети сокет не виден, базы и ключа API не видит."""
+
+    def __init__(self, db: str, path: str, uid: int) -> None:
+        super().__init__(daemon=True)
+        self.db, self.uid = db, uid
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(path)
+        self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.srv.bind(path)
+        os.chmod(path, 0o666)  # noqa: S103 — кто пришёл, проверяет answer()
+        self.srv.listen(8)
+
+    def answer(self, s: Store, c: socket.socket) -> None:
+        c.settimeout(3)
+        _, uid, _ = struct.unpack("3i", c.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        if uid != self.uid:
+            log(f"вкладка: чужой пользователь {uid} — отказ")
+            return
+        b = b""
+        while not b.endswith(b"\n"):
+            x = c.recv(4096)
+            if not x or len(b) > 4096:
+                return
+            b += x
+        c.sendall(json.dumps(panel(s, json.loads(b)), ensure_ascii=False).encode() + b"\n")
+
+    def run(self) -> None:
+        s = Store(self.db)
+        while True:
+            try:
+                c, _ = self.srv.accept()
+                with c:
+                    self.answer(s, c)
+            except Exception as e:  # noqa: BLE001 — битый запрос вкладку не останавливает
+                log(f"вкладка: {type(e).__name__}")
+                time.sleep(0.05)
+
+
+def open_panel(db: str, env: dict[str, str]) -> None:
+    """Нет пользователя или каталога — службе без вкладки жить можно."""
+    try:
+        Panel(db, os.path.join(env["RUNTIME_DIRECTORY"], "panel.sock"), pwd.getpwnam(env["BSCCOPY_PANEL_USER"]).pw_uid).start()
+    except (KeyError, OSError) as e:
+        log(f"без вкладки: {type(e).__name__}")
+
+
 def serve(path: str, env: dict[str, str]) -> None:
     s, key = Store(path), load_key(env)
+    open_panel(path, env)
     while key is None:                       # без ключа — ни одного запроса в сеть
         s.put("beat", time.time())
         log("ключа нет — жду (sudo bash tools/bsccopy-install.sh key)")
@@ -1095,7 +1216,8 @@ def serve(path: str, env: dict[str, str]) -> None:
             if time.time() - beat > 20:
                 beat = time.time()
                 now[0] = s.leaders()
-                chain.bnb_usd()              # цена заранее: покупке ждать нечего
+                s.put("bnb_usd", chain.bnb_usd())      # цена заранее: покупке ждать нечего
+                s.put("reserve", c.reserve() / WEI)
                 s.put("bnb", f"{chain.bnb(key.address) / WEI:.5f}")
                 s.put("beat", beat)
         except (RpcError, RpcRevert) as e:
