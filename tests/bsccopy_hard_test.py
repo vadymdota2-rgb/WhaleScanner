@@ -796,6 +796,37 @@ class SecondRevision(Case):
             self.c.digest()
         self.assertEqual(self.deals(), ["BUYING"])
 
+    def test_unforeseen_failure_of_one_coin_stops_nothing_else(self) -> None:
+        """Холостой прогон 28.12.2026: сбой на одной транзакции останавливал весь цикл вместе с продажами."""
+        for coin in (COIN, COIN2, COIN3):
+            self.n.he_buys(coin)
+        self.go(40)
+        self.assertEqual([self.deals(c) for c in (COIN, COIN2, COIN3)], [["OPEN"]] * 3)
+        for name in ("sell", "read"):
+            real = getattr(self.c, name)
+            where = {"sell": lambda x: x["token"] == COIN, "read": lambda x: x["tx"].endswith("bad")}[name]
+
+            def odd(x: Any, real: Any = real, where: Any = where) -> Any:
+                if where(x):
+                    raise ZeroDivisionError
+                return real(x)
+            with mock.patch.object(self.c, name, side_effect=odd):
+                if name == "sell":
+                    self.n.he_sells(COIN)
+                    self.n.he_sells(COIN2)
+                else:
+                    self.c.enqueue([("0x" + "77" * 20, "0x" + "bad".zfill(64), 1, 0)])
+                    self.n.he_sells(COIN3)
+                self.go(20)
+        self.assertEqual([self.deals(c) for c in (COIN2, COIN3)], [["CLOSED"]] * 2)
+        self.go(60)
+        self.assertEqual(self.deals(COIN), ["CLOSED"])                       # сбой прошёл — продаётся и она
+        self.n.he_buys(COIN)
+        with mock.patch.object(self.c, "buy", side_effect=TypeError):
+            self.go(3)
+        self.go(30)
+        self.assertEqual(self.deals(COIN), ["CLOSED", "OPEN"])
+
     def test_long_stuck_queue_does_not_hide_other_wallets(self) -> None:
         other = "0x" + "77" * 20
         self.c.enqueue([(other, f"0x{i:064x}", 1, i) for i in range(250)])

@@ -49,7 +49,7 @@ MUTANTS: list[tuple[str, str, str, str]] = [
     ("одна неудача — продажа брошена", LIVE, 'self.later(d, "продажа сейчас не проходит")', 'self.close(d["id"], "")'),
     ("частями не пробуем", LIVE, "else (1, 2, 4):", "else (1,):"),
     ("чужая доля продаётся", LIVE, '(have if total <= int(d["qty"]) else have * int(d["qty"]) // total)', "have"),
-    ("одна монета держит остальные", LIVE, "except (RpcError, RpcRevert) as e:       # беда", "except ZeroDivisionError as e:       # беда"),
+    ("одна монета держит остальные", LIVE, "except TROUBLE as e:       # беда", "except KeyboardInterrupt as e:       # беда"),
     ("отставший узел годится", LIVE, "if num(head) < max(block, self.floor):", "if False:"),
     ("s в верхней половине", CORE, "if s > N // 2 else (r, s, odd)", "if False else (r, s, odd)"),
     # Ревизия 27.12.2026.
@@ -62,7 +62,7 @@ MUTANTS: list[tuple[str, str, str, str]] = [
     ("платные отказы без передышки", LIVE, "if fails <= 5 else", "if True else"),
     ("газ сверх предела сети", LIVE, "min(gas, GAS_LIMIT)", "gas"),
     ("чужая битая транзакция держит продажи", LIVE, "        except core.ODD as err:", "        except ZeroDivisionError as err:"),
-    ("беда одного кошелька держит других", LIVE, "except (RpcError, RpcRevert) as err:", "except ZeroDivisionError as err:"),
+    ("беда одного кошелька держит других", LIVE, "except TROUBLE as err:", "except KeyboardInterrupt as err:"),
     ("простой: ждём старый блок вечно", LIVE, "old = self.clock() - t[\"first\"] > HIST_SEC", "old = False"),
     ("простой: сумма наугад сразу", LIVE, "old = self.clock() - t[\"first\"] > HIST_SEC", "old = True"),
     ("простой: остаток до сделки не записан", LIVE, '            self.s.put("pre_bnb", had)\n', ""),
@@ -75,6 +75,7 @@ MUTANTS: list[tuple[str, str, str, str]] = [
     ("нечитаемая транзакция держит вечно", LIVE, "                    self.unread(r)\n                continue\n            if d is None", "                continue\n            if d is None"),
     ("нет сети — сигнал теряется", LIVE, "                    self.c.head()\n                    self.unread(r)", "                    self.unread(r)"),
     ("застрявший кошелёк заслоняет других", LIVE, "PARTITION BY leader ORDER", "ORDER"),
+    ("непредвиденный сбой одной монеты держит всё", LIVE, "TROUBLE = (RpcError, RpcRevert, ArithmeticError, *core.ODD)", "TROUBLE = (RpcError, RpcRevert)"),
     # Редкие пары (просьба владельца 27.12.2026).
     ("редкая пара не покупается", LIVE, "        if found is None or (cap", "        if False and (cap"),
     ("пустой прямой пул заслоняет редкую пару", LIVE, "if found is None or (cap and d[\"rate\"]", "if found is None or (False and d[\"rate\"]"),

@@ -120,6 +120,8 @@ OVERLAP = 20               # блоков назад при каждом опр�
 TAX_NOTE = 10.0             # налог с комиссией на сторону, %, о котором пишем в журнал
 PANEL_SETS = ("amount_usd", "max_above_pct")   # что меняет закрытая вкладка; остальное — только на сервере
 WAIT_BEST = 6              # попыток продажи (2+4+8+16+16+16 с), пока ждём свой путь вместо почти пустого пула
+# Беда с одной монетой или транзакцией, даже непредвиденная, не останавливает остальные.
+TROUBLE = (RpcError, RpcRevert, ArithmeticError, *core.ODD)
 DUST = 100                 # остаток меньше 1/100 — пыль
 
 SCHEMA = """
@@ -650,9 +652,9 @@ class Copier:
                 continue
             try:
                 d = self.read(r)
-            except (RpcError, RpcRevert) as err:      # одна транзакция не держит ни продажи, ни другие кошельки
+            except TROUBLE as err:      # одна транзакция не держит ни продажи, ни другие кошельки
                 stuck.add(r["leader"])
-                log(f"{r['tx']}: {err}")
+                log(f"{r['tx']}: {type(err).__name__} {err}")
                 with contextlib.suppress(RpcError):   # сеть жива, а эту транзакцию не прочесть — ждём не вечно
                     self.c.head()
                     self.unread(r)
@@ -1088,8 +1090,8 @@ class Copier:
                 found = self.quote_sell(d, amount) if amount else None
                 if found and found[1] >= self.even(d, found[2]):
                     self.exit(d, "он перевёл монету, продаём без убытка", moved=1)
-            except (RpcError, RpcRevert) as e:
-                log(f"{d['token']}: {e}")
+            except TROUBLE as e:
+                log(f"{d['token']}: {type(e).__name__} {e}")
 
     # — страховка —
     def watch(self) -> None:
@@ -1148,7 +1150,7 @@ class Copier:
         """Сеть отказала на этой монете: 1, 2, 4 … 60 с паузы, проскальзывание не растёт."""
         n = self._bad[d["id"]] = self._bad.get(d["id"], 0) + 1
         self.s.deal(d["id"], next_try=self.clock() + min(60, 2 ** min(n - 1, 6)))
-        log(f"{d['token']}: {e}")
+        log(f"{d['token']}: {type(e).__name__} {e}")
 
     # — один шаг —
     def step(self) -> None:
@@ -1164,7 +1166,7 @@ class Copier:
         for d in self.s.q("SELECT * FROM deals WHERE state='SELLING' AND next_try<=? ORDER BY next_try, id", now):
             try:
                 self.sell(d)
-            except (RpcError, RpcRevert) as e:       # беда с одной монетой не держит остальные
+            except TROUBLE as e:       # беда с одной монетой не держит остальные
                 self.trouble(d, e)
             else:
                 self._bad.pop(d["id"], None)
@@ -1175,14 +1177,14 @@ class Copier:
                 continue                   # сначала продать старое: иначе не разобрать, где чьё
             try:
                 self.buy(d)
-            except (RpcError, RpcRevert) as e:
+            except TROUBLE as e:
                 self.trouble(d, e)
                 continue
             return
         for d in self.s.q("SELECT * FROM deals WHERE state='OPEN' AND approved=0 AND next_try<=? LIMIT 1", now):
             try:
                 self.approve(d, json.loads(d["route"]), self.amount(d)[0])      # заранее: продажа — одной транзакцией
-            except (RpcError, RpcRevert) as e:
+            except TROUBLE as e:
                 self.trouble(d, e)
             return
         if now >= self._moved:
