@@ -10,6 +10,7 @@ import base64
 import contextlib
 import hashlib
 import io
+import itertools
 import json
 import os
 import queue
@@ -37,6 +38,8 @@ from bsccopy_test import (  # noqa: E402
     KEY,
     ME,
     POOL,
+    RARE,
+    RARE2,
     URL,
     USD,
     WEI,
@@ -141,16 +144,16 @@ class HostileCoins(Case):
     def test_buy_trouble_does_not_hold_other_buys_or_sales(self) -> None:
         real = self.c.find_buy
 
-        def find(token: str, value: int, block: int) -> Any:
+        def find(groups: Any, token: str, value: int, block: int) -> Any:
             if token == COIN:
                 raise core.RpcError("узлы думают вечно")
-            return real(token, value, block)
+            return real(groups, token, value, block)
         with mock.patch.object(self.c, "find_buy", side_effect=find) as f:
             self.n.he_buys()
             self.n.he_buys(COIN2)
             self.go(30, blocks=1)
             self.assertEqual(self.deals(COIN2), ["OPEN"])
-            tries = sum(c.args[0] == COIN for c in f.call_args_list)
+            tries = sum(c.args[1] == COIN for c in f.call_args_list)
             self.assertLess(tries, 8)                                    # паузы растут
         self.late += 60
         self.go()
@@ -410,7 +413,7 @@ class Recovery(Case):
         rows = [[{"status": "0x1", "returnData": hex(v), "gasUsed": "0x1"} for v in (1, 0, out)] for out in (5, 9, 7)]
         with mock.patch.object(live, "routes", return_value=[[{"k": "v2", "path": [live.WBNB, x]} for x in (COIN, COIN2, COIN3)]]), \
                 mock.patch.object(self.c.c, "simulate", return_value=rows):
-            b = self.c.find_buy(COIN, 5, 1)
+            b = self.c.find_buy(live.routes(COIN), COIN, 5, 1)
         self.assertEqual(b and (b[0]["path"][1], b[1]), (COIN2, 8))
 
     def test_status_text(self) -> None:
@@ -508,6 +511,8 @@ class Money(unittest.TestCase):
         try:
             n = w.n
             start, coins = n.st["bnb"][ME], [COIN, COIN2, COIN3]
+            if seed % 3 == 0:
+                n.pair(COIN2, ("uni3", live.USDT, RARE, 10000))
             live.command(w.s, ["add", HE2])
             for _ in range(40):
                 coin, who, act = rnd.choice(coins), rnd.choice([HE, HE2]), rnd.random()
@@ -576,6 +581,126 @@ class Money(unittest.TestCase):
         for seed in range(self.SEEDS):
             with self.subTest(seed):
                 self.life(seed)
+
+
+class RarePairs(Case):
+    """Просьба владельца 27.12.2026: «Добавь покупку через редкие пары»."""
+    HIS = ("uni3", live.USDT, RARE, 10000)
+
+    def test_bought_and_sold_in_one_transaction_each(self) -> None:
+        self.n.pair(COIN, self.HIS)
+        start = self.n.st["bnb"][ME]
+        self.n.he_buys()
+        self.go()
+        self.assertEqual(self.deals(), ["OPEN"])
+        self.assertEqual(json.loads(self.s.one("SELECT route FROM deals"))["hops"],
+                         [["pcs3", live.WBNB, live.USDT, 100], ["uni3", live.USDT, RARE, 10000], ["portal", RARE, COIN, 0]])
+        self.assertAlmostEqual(self.n.bal(COIN, ME) / 1e6 * USD / WEI, 5, delta=0.01)
+        self.assertEqual(self.n.st["ok"][COIN, ME, live.HOLDER], self.n.bal(COIN, ME))      # разрешение — ровно на своё
+        self.n.he_sells(part=0.3)
+        self.go()
+        self.assertEqual((self.deals(), self.n.bal(COIN, ME), self.n.st["ok"][COIN, ME, live.HOLDER]), (["CLOSED"], 0, 0))
+        self.assertEqual([x["to"] for x in self.n.mined], [live.SETTLER, COIN, live.HOLDER])
+        self.assertAlmostEqual(self.s.one("SELECT got_usd-cost_usd FROM deals"), (self.n.st["bnb"][ME] - start) / WEI * USD, delta=0.01)
+        self.assertEqual(self.n.dust, 0)                                                     # в чужих контрактах не осело ничего
+
+    def test_other_shapes_of_the_chain(self) -> None:
+        self.n.pair(COIN, ("pcs3", live.WBNB, RARE2, 500), ("pcs3", RARE2, RARE, 500), flap=False)     # две редкие подряд, монета уже на DEX
+        self.n.pair(COIN2, ("v2", live.USDC, RARE, 0))
+        self.n.rare["0x" + "e2" * 20] = ("v2", live.WBNB, live.USDC, 0)
+        self.n.rate[live.USDC] = USD
+        self.n.he_buys(COIN)
+        self.n.he_buys(COIN2)
+        self.go(24)
+        self.assertEqual(self.deals() + self.deals(COIN2), ["OPEN", "OPEN"])
+        self.n.he_sells(COIN)
+        self.n.he_sells(COIN2)
+        self.go(24)
+        self.assertEqual((self.deals() + self.deals(COIN2), self.n.dust), (["CLOSED", "CLOSED"], 0))
+
+    def test_his_pool_is_of_unknown_kind(self) -> None:
+        """Редкую монету он взял в пуле v4 (его мы не умеем) — берём её в обычном пуле v3."""
+        self.n.pair(COIN, self.HIS)
+        logs = [{"address": next(iter(self.n.flap)), "topics": [live.T_V2], "data": "0x"}, {"address": POOL, "topics": [], "data": "0x"},
+                self.n.lg(COIN, POOL, HE, 10**23)]
+        self.n.add(self.n.st, COIN, HE, 10**23)
+        self.n.tx_of_his({"from": HE, "to": POOL, "value": hex(WEI // 10)}, logs)
+        self.go()
+        self.assertEqual(self.deals(), ["OPEN"])
+
+    def test_pool_dried_up_before_the_sale(self) -> None:
+        self.n.pair(COIN, self.HIS)
+        self.n.he_buys()
+        self.go()
+        del self.n.rare[next(k for k, x in self.n.rare.items() if x == self.HIS)]
+        self.n.rare["0x" + "e3" * 20] = ("pcs3", live.WBNB, RARE, 2500)
+        self.c.sell(self.s.q("SELECT * FROM deals")[0])
+        self.go()
+        self.assertEqual((self.deals(), self.n.bal(COIN, ME)), (["CLOSED"], 0))
+        self.assertEqual(json.loads(self.s.one("SELECT route FROM deals"))["hops"][0], ["pcs3", live.WBNB, RARE, 2500])
+
+    def test_all_rules_stay(self) -> None:
+        self.n.pair(COIN, self.HIS)
+        self.n.he_buys()
+        self.n.rate[COIN] /= 1.5
+        self.go()
+        self.assertEqual(self.deals(), ["SKIPPED"])
+        self.assertIn("выше его цены", self.why())
+        self.assertEqual(self.n.mined, [])
+
+    def test_no_way_at_all(self) -> None:
+        self.n.pair(COIN, self.HIS)
+        self.n.he_buys()
+        self.n.rare = {k: v for k, v in self.n.rare.items() if k in self.n.flap}            # редкую монету больше нигде не купить
+        self.go()
+        self.assertEqual((self.deals(), self.why()), (["SKIPPED"], "нет пути покупки за BNB"))
+        with mock.patch.object(self.c.c, "details", return_value=None):
+            self.assertEqual(self.c.pools(self.s.q("SELECT * FROM deals")[0]), [])
+
+    def test_ordinary_coin_never_asks_for_pools(self) -> None:
+        with mock.patch.object(self.c, "pools", side_effect=AssertionError) as p:
+            self.n.he_buys()
+            self.go()
+        p.assert_not_called()
+        self.assertEqual(self.deals(), ["OPEN"])
+
+    def test_junk_pools_are_dropped(self) -> None:
+        self.n.pair(COIN, self.HIS)
+        self.n.he_buys()
+        self.go(1)
+        d = self.s.q("SELECT * FROM deals")[0]
+        self.assertEqual(sorted(self.c.pools(d)), sorted([("pcs3", live.USDT, live.WBNB, 100), self.HIS, ("v2", RARE, COIN, 0)]))
+        logs = [{"address": f"0x{i:040x}", "topics": [live.T_UNI3], "data": "0x"} for i in range(50)]
+        no = core.RpcRevert("нет")
+        for answer in ([no, "0x1", "0x1"], ["0x1", no, "0x1"], ["0x1", "0x1", no]):
+            with mock.patch.object(self.c.c, "details", return_value=({}, {"logs": logs}, 0)), \
+                    mock.patch.object(self.c.c.rpc, "many", return_value=answer) as m:
+                self.assertEqual(self.c.pools(d), [])
+                self.assertEqual(m.call_count, 8)                                             # сотня пулов в журнале — не сотня запросов
+
+    def test_chains_of_any_pools_are_sane(self) -> None:
+        rnd = random.Random(5)  # noqa: S311
+        coins = [COIN, RARE, RARE2, COIN2, live.WBNB, live.USDT, live.USDC]
+        seen = 0
+        for _ in range(2000):
+            edges = [(rnd.choice(("v2", "pcs3", "uni3")), *rnd.sample(coins, 2), 500) for _ in range(rnd.randint(0, 8))]
+            groups = live.chains(COIN, edges)
+            self.assertLessEqual(len(groups), 5)
+            for r in (r for g in groups for r in g):
+                seen += 1
+                hops = r["hops"]
+                self.assertEqual((hops[0][1], hops[-1][2]), (live.WBNB, COIN))
+                self.assertTrue(all(a[2] == b[1] for a, b in itertools.pairwise(hops)))
+                self.assertLessEqual(len(hops), live.MAX_HOPS + 1)
+                self.assertEqual(len({h[2] for h in hops}), len(hops))                       # без кругов
+            self.assertTrue(all(len(g) <= 16 for g in groups))
+        self.assertGreater(seen, 1000)
+
+    def test_bytes_are_those_checked_in_the_network(self) -> None:
+        """Кодировка сверена 27.12.2026 с настоящей сетью (8 его редких монет, eth_simulateV1): менять — только с новой такой проверкой."""
+        r = live.via([("pcs3", live.WBNB, live.USDT, 100), ("uni3", live.USDT, RARE, 10000), ("v2", RARE, RARE2, 0), ("portal", RARE2, COIN, 0)])
+        got = [core.keccak(bytes.fromhex(x["data"][2:])).hex()[:16] for x in (live.buy_call(r, COIN, ME, 10**16, 7), live.sell_call(r, COIN, ME, 10**18, 9))]
+        self.assertEqual(got, ["2752dd2e8219a344", "a1b2ee0a5dd1d68e"])
 
 
 class HostileNodes(unittest.TestCase):
@@ -1039,7 +1164,10 @@ class Policy(unittest.TestCase):
         self.assertEqual(got, hosts)
 
     def test_money_goes_only_to_known_contracts(self) -> None:
-        """Подписывается только вызов Portal, роутеров PancakeSwap, approve им же или пустой перевод себе."""
+        """Подписывается только вызов Portal, роутеров PancakeSwap, 0x Settler, approve им же или пустой перевод себе."""
+        via = live.via([("pcs3", live.WBNB, RARE, 500), ("uni3", RARE, RARE2, 3000), ("portal", RARE2, COIN, 0)])
+        self.assertEqual((live.buy_call(via, COIN, ME, 1, 1)["to"], live.sell_call(via, COIN, ME, 1, 1)["to"], live.spender(via)),
+                         (live.SETTLER, live.HOLDER, live.HOLDER))
         for r in [x for g in live.routes(COIN) for x in g]:
             self.assertIn(live.buy_call(r, COIN, ME, 1, 1)["to"], (live.PORTAL, live.V2_ROUTER, live.SMART_ROUTER))
             sell = live.sell_call(r, COIN, ME, 1, 1)
@@ -1052,6 +1180,8 @@ class Policy(unittest.TestCase):
         self.assertEqual(sorted(x.split("(")[0] for x in callers), ["approve_call", "buy_call", "sell_call"])
         with open(os.path.join(ROOT, WORK[0]), encoding="utf-8") as f:
             text = f.read()
+        self.assertEqual((live.SETTLER, live.HOLDER, live.UNI_ROUTER), (
+            "0x3e62e6b1d3f22408f24f052b5451cdaee061badc", "0x0000000000001ff3684f28c67538d4d072c22734", "0xb971ef87ede563556b2ed4b1c0b0019111dd85d2"))
         self.assertEqual((live.PORTAL, live.V2_ROUTER, live.SMART_ROUTER), (
             "0xe2ce6ab80874fa9fa2aae65d277dd6b8e65c9de0", "0x10ed43c718714eb63d5aa57b78b54704e256024e", "0x13f4ea83d0bd40e75c8222255bc855a974568dd4"))
         self.assertNotIn("transfer(address,uint256)\"", text)                             # вывод монет на чужой адрес не написан вообще

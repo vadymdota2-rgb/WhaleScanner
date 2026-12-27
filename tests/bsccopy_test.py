@@ -30,10 +30,17 @@ import bsccopy_live as live  # noqa: E402
 
 HE, HE2 = "0x" + "a1" * 20, "0x" + "a2" * 20
 COIN, COIN2, COIN3 = "0x" + "c1" * 20, "0x" + "c2" * 20, "0x" + "c3" * 20
+RARE, RARE2 = "0x" + "d1" * 20, "0x" + "d2" * 20                  # редкие монеты, за которые продают другие
 POOL, URL = "0x" + "99" * 20, "https://node.test"
 KEY = core.Key(b"\x11" * 32)
 ME = KEY.address
 USD, WEI = 500.0, 10**18
+
+
+def must(ok: bool) -> None:
+    """Подменённый контракт получил не то, что ждёт настоящий."""
+    if not ok:
+        raise AssertionError("вызов не по правилам контракта")
 
 
 def unrlp(b: bytes) -> list[int | bytes]:
@@ -84,6 +91,10 @@ class Node:
         self.trap: set[str] = set()                           # в пробе продаётся, в сети — нет
         self.memory = 10**9                                   # сколько блоков помнят узлы
         self.portal = {COIN, COIN2, COIN3}
+        self.rare: dict[str, tuple[str, str, str, int]] = {}  # пул → где, монета, монета, комиссия
+        self.flap: set[str] = set()                           # пулы вида v2, которые на деле — кривая Flap
+        self.dust = 0                                         # осело в чужих контрактах
+        self.ways: dict[str, Any] = {}                        # монета → маршрут его сделок
         self.auto, self.down, self.nologs, self.dead = True, False, False, 0
         self.calls: list[str] = []
         self.save()
@@ -116,6 +127,13 @@ class Node:
         sel, args = c["data"][2:10], [int(c["data"][i:i + 64], 16) for i in range(10, len(c["data"]) // 64 * 64 + 10, 64) if c["data"][i:i + 64]]
         ad = lambda n: "0x" + f"{n:040x}"[-40:]  # noqa: E731
         s = core.selector
+        if to in (live.SETTLER, live.HOLDER):
+            return self.settle(st, me, to, c["data"], value)
+        if to in self.rare and sel in (s("token0()"), s("token1()"), s("fee()")):
+            v, a, b, fee = self.rare[to]
+            if v == "v2" and sel == s("fee()"):
+                return False, "0x", []
+            return True, "0x" + core.word({s("token0()"): a, s("token1()"): b, s("fee()"): fee}[sel]), []
         if to == live.MULTICALL:
             return True, "0x" + core.word(st["bnb"].get(ad(args[0]), 0)), []
         if sel == s("balanceOf(address)") and to in self.broken:
@@ -144,7 +162,7 @@ class Node:
             coin, buying, amount, least = ad(args[6]), False, args[0], args[1]
         else:
             return False, "0x", []
-        if to == live.V2_ROUTER and (coin in self.portal or args[5 if not buying else 4] != 2):
+        if to == live.V2_ROUTER and (coin in self.portal or coin in self.ways or args[5 if not buying else 4] != 2):
             return False, "0x", []
         keep = 1 - self.tax.get(coin, 0)
         if buying:
@@ -165,6 +183,78 @@ class Node:
         st["bnb"][me] = st["bnb"].get(me, 0) + out
         return True, "0x" + core.word(out), [self.lg(coin, me, POOL, amount), {"address": POOL, "topics": [sorted(live.T_TRADE)[0]], "data": "0x"}]
 
+    def settle(self, st: Any, me: str, to: str, data: str, value: int) -> tuple[bool, str, list[dict[str, Any]]]:
+        """0x Settler и AllowanceHolder: шаги по одному, каждый отдаёт долю остатка (1 000 000 — всё), не вышло — отмена всего."""
+        s, no = core.selector, (False, "0x", [])
+        w = lambda h, i: int(h[i * 64:i * 64 + 64], 16)  # noqa: E731
+        ad = lambda x: f"0x{x:040x}"  # noqa: E731
+        raw = lambda h, at: h[at * 2 + 64:at * 2 + 64 + 2 * int(h[at * 2:at * 2 + 64], 16)]  # noqa: E731
+        may: tuple[str, int] = ("", 0)
+        b = data[10:]
+        if to == live.HOLDER:
+            must(data[2:10] == s("exec(address,address,uint256,address,bytes)"))
+            must(ad(w(b, 0)) == ad(w(b, 3)) == live.SETTLER)
+            may, b = (ad(w(b, 1)), w(b, 2)), raw(b, w(b, 4))
+            data, b = "0x" + b, b[8:]
+        must(data[2:10] == s("execute((address,address,uint256),bytes[],bytes32)"))
+        who, want, least, at = ad(w(b, 0)), ad(w(b, 1)), w(b, 2), w(b, 3)
+        must(who == me)
+        arr = b[at * 2 + 64:]
+        steps = [raw(arr, w(arr, i)) for i in range(w(b[at * 2:], 0))]
+        box: dict[str, int] = {live.ETH: value}
+        logs: list[dict[str, Any]] = []
+        if st["bnb"].get(me, 0) < value:
+            return no
+        st["bnb"][me] -= value
+        for x in steps:
+            y = x[8:]
+            if x[:8] == s("TRANSFER_FROM(address,((address,uint256),uint256,uint256),bytes)"):
+                t, v = ad(w(y, 1)), w(y, 2)
+                if (t, v) != may or t in self.stuck or st["ok"].get((t, me, live.HOLDER), 0) < v or st["tok"].get((t, me), 0) < v:
+                    return no
+                st["ok"][t, me, live.HOLDER] -= v
+                self.add(st, t, me, -v)
+                box[t] = v
+                logs.append(self.lg(t, me, live.SETTLER, v))
+                continue
+            must(x[:8] == s("BASIC(address,uint256,address,uint256,bytes)"))
+            t, where, off, inner = ad(w(y, 0)), ad(w(y, 2)), w(y, 3), raw(y, w(y, 4))
+            amount = box.get(t, 0) * w(y, 1) // 1_000_000
+            box[t] = box.get(t, 0) - amount
+            inner = inner[:off * 2] + core.word(amount) + inner[off * 2 + 64:]
+            z = inner[8:]
+            if where == live.WBNB:
+                must(inner[:8] in (s("deposit()"), s("withdraw(uint256)")))
+                out = live.WBNB if t == live.ETH else live.ETH
+                box[out] = box.get(out, 0) + amount
+                continue
+            if where == live.PORTAL:
+                v, a, o, fee, put = "portal", ad(w(z, 1)), ad(w(z, 2)), 0, w(z, 3)
+            elif where == live.V2_ROUTER:
+                v, a, o, fee, put = "v2", ad(w(z, 6)), ad(w(z, 7)), 0, w(z, 0)
+                must(ad(w(z, 3)) == live.SETTLER)
+            else:
+                p = raw(z[64:], w(z, 1))
+                v, a, o, fee, put = {live.SMART_ROUTER: "pcs3", live.UNI_ROUTER: "uni3"}[where], "0x" + p[:40], "0x" + p[46:], int(p[40:46], 16), w(z, 3)
+                must(ad(w(z, 2)) == live.SETTLER)
+            must((a, put) == (t, amount))
+            pool = next((k for k, (pv, p0, p1, pf) in self.rare.items() if {p0, p1} == {a, o} and pf == fee and (pv == v or (pv == "v2" and k in self.flap and v == "portal"))
+                         and not (pv == "v2" and k in self.flap and v == "v2")), None)
+            if pool is None:
+                return no
+            rate = {live.WBNB: 1.0, live.USDT: USD, **self.rate}
+            box[o] = box.get(o, 0) + int(amount / rate[a] * rate[o] * (1 - self.tax.get(o, 0) - self.tax.get(a, 0)))
+            logs.append({"address": pool, "topics": [{"v2": live.T_V2, "pcs3": live.T_PCS3, "uni3": live.T_UNI3}[self.rare[pool][0]]], "data": "0x"})
+        if box.get(want, 0) < least:
+            return no
+        if want == live.ETH:
+            st["bnb"][me] += box.pop(want, 0)
+        else:
+            self.add(st, want, me, box[want])
+            logs.append(self.lg(want, live.SETTLER, me, box.pop(want)))
+        self.dust += sum(box.values())
+        return True, "0x", logs
+
     def put(self, h: str, c: dict[str, Any], ok: bool, logs: list[dict[str, Any]], fee: int = 0) -> str:
         n = {"blockNumber": hex(self.block), "transactionIndex": hex(len([1 for r in self.receipts.values() if r["blockNumber"] == hex(self.block)])),
              "transactionHash": h}
@@ -180,7 +270,7 @@ class Node:
             self.st["nonce"][ME] = n + 1
             trial = copy.deepcopy(self.st)
             ok, _, logs = self.run(trial, c) if c["data"] != "0x" else (True, "0x", [])
-            ok = ok and not (c["value"] == "0x0" and any(core.word(x) in c["data"] for x in self.trap) and c["to"] in (live.PORTAL, live.V2_ROUTER))
+            ok = ok and not (c["value"] == "0x0" and any(core.word(x) in c["data"] for x in self.trap) and c["to"] in (live.PORTAL, live.V2_ROUTER, live.HOLDER))
             if ok:
                 self.st = trial
             self.st["bnb"][ME] -= 100000 * price
@@ -200,7 +290,22 @@ class Node:
         self.save()
         return self.put(h, c, ok, logs)
 
+    def pair(self, coin: str = COIN, *more: tuple[str, str, str, int], quote: str = RARE, flap: bool = True) -> None:
+        """Монета продаётся только за редкую quote; more — где берут саму quote, по порядку от BNB или доллара."""
+        self.portal.discard(coin)
+        self.rate.setdefault(quote, 50.0)
+        self.rate.setdefault(RARE2, 7.0)
+        self.rare["0x" + "e0" * 20] = ("pcs3", live.USDT, live.WBNB, 100)
+        hops = [*more, ("v2", quote, coin, 0)]
+        for i, h in enumerate(hops):
+            self.rare["0x" + coin[2:22] + f"{i:020x}"] = h
+        if flap:
+            self.flap.add("0x" + coin[2:22] + f"{len(more):020x}")
+        self.ways[coin] = live.via([*live.START[more[0][1]], *more, ("portal" if flap else "v2", quote, coin, 0)])
+
     def way(self, coin: str) -> dict[str, Any]:
+        if coin in self.ways:
+            return dict(self.ways[coin])
         return {"k": "portal"} if coin in self.portal else {"k": "v2", "path": [live.WBNB, coin]}
 
     def he_buys(self, coin: str = COIN, bnb: float = 0.5, who: str = HE) -> str:

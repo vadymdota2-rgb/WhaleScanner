@@ -54,6 +54,12 @@ BASE = {WBNB, *USDS, "0xe9e7cea3dedca5984780bafc599bd69add087d56", "0xc5f0f7b667
 PORTAL = "0xe2ce6ab80874fa9fa2aae65d277dd6b8e65c9de0"
 V2_ROUTER = "0x10ed43c718714eb63d5aa57b78b54704e256024e"      # PancakeSwap Router v2
 SMART_ROUTER = "0x13f4ea83d0bd40e75c8222255bc855a974568dd4"   # PancakeSwap SmartRouter (v3)
+# Редкая пара (монету продают не за BNB и не за доллар): цепочка обменов одной транзакцией
+# через открытый контракт 0x Settler. Шаги составляем мы сами, чужого сервера нет.
+SETTLER = "0x3e62e6b1d3f22408f24f052b5451cdaee061badc"        # версия закреплена: новую — только вместе с проверкой
+HOLDER = "0x0000000000001ff3684f28c67538d4d072c22734"         # 0x AllowanceHolder: берёт монету, только когда зовём его мы
+UNI_ROUTER = "0xb971ef87ede563556b2ed4b1c0b0019111dd85d2"     # Uniswap SwapRouter02
+ETH = "0x" + "e" * 40                                         # так Settler называет BNB
 MULTICALL = "0xca11bde05977b3631167028862be2a173976ca11"      # Multicall3: getEthBalance
 
 T_TRANSFER = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
@@ -63,11 +69,14 @@ def topic(sig: str) -> str:
     return "0x" + core.keccak(sig.encode()).hex()
 
 
+# Виды пулов, через которые идёт цепочка обменов редкой пары (via).
+T_V2 = topic("Swap(address,uint256,uint256,uint256,uint256,address)")                  # v2 и кривая Flap
+T_UNI3 = topic("Swap(address,address,int256,int256,uint160,uint128,int24)")
+T_PCS3 = topic("Swap(address,address,int256,int256,uint160,uint128,int24,uint128,uint128)")
+
 T_SOLD = topic("TokenSold(uint256,address,address,uint256,uint256,uint256,uint256)")   # Flap Portal
 T_TRADE = {                                                                            # обмен в пуле DEX
-    topic("Swap(address,uint256,uint256,uint256,uint256,address)"),                    # Uniswap/Pancake v2
-    topic("Swap(address,address,int256,int256,uint160,uint128,int24)"),                # Uniswap v3
-    topic("Swap(address,address,int256,int256,uint160,uint128,int24,uint128,uint128)"),  # Pancake v3
+    T_V2, T_UNI3, T_PCS3,
     topic("Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24)"),         # Uniswap v4
     topic("Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24,uint16)"),  # Pancake Infinity
     topic("Withdrawal(address,uint256)"),                                              # WBNB → BNB
@@ -265,6 +274,10 @@ def classify(tx: dict[str, Any], receipt: dict[str, Any], who: str, bnb_usd: Cal
 # ── маршруты: Portal, PancakeSwap v2 и v3 ───────────────────────────────────
 Route = dict[str, Any]
 NEVER = 2**40
+MAX_HOPS = 3                # обменов в цепочке редкой пары после BNB или доллара
+V3_POOLS = [("pcs3", f) for f in (100, 500, 2500, 10000)] + [("uni3", f) for f in (100, 500, 3000, 10000)]
+START: dict[str, list[tuple[str, str, str, int]]] = {       # чем начинается цепочка: наши BNB → монета из BASE
+    WBNB: [], USDT: [("pcs3", WBNB, USDT, 100)], **{u: [("v2", WBNB, u, 0)] for u in USDS if u != USDT}}
 
 
 def routes(token: str) -> list[list[Route]]:
@@ -276,8 +289,70 @@ def routes(token: str) -> list[list[Route]]:
     return [[{"k": "portal"}], r]
 
 
+def via(hops: Sequence[Sequence[Any]]) -> Route:
+    """Редкая пара: цепочка обменов [где, что, на что, комиссия пула] от WBNB до монеты."""
+    return {"k": "via", "hops": [list(h) for h in hops]}
+
+
+def chains(token: str, edges: Sequence[tuple[str, str, str, int]]) -> list[list[Route]]:
+    """Цепочки через редкую монету, группами: сначала — его же путь по пулам его транзакции
+    (edges), потом — обычные пулы v3 той монеты, в паре с которой торгуется наша."""
+    todo: list[tuple[str, list[tuple[str, str, str, int]]]] = [(token, [])]
+    seen, near = {token}, []
+    exact: list[Route] = []
+    while todo:                            # от нашей монеты к BNB или доллару, самым коротким путём
+        at, tail = todo.pop(0)
+        for v, a, b, fee in edges:
+            other = b if a == at else a if b == at else at
+            if other in seen or len(tail) >= MAX_HOPS:
+                continue
+            path = [(v, other, at, fee), *tail]
+            if other in START:
+                exact += [via([*START[other], *x]) for x in _venues(path)]
+            else:
+                seen.add(other)
+                near += [other] if at == token else []
+                todo.append((other, path))
+    out = [exact[:8]] if exact else []
+    for q in near[:2]:
+        for last in ("portal", "v2"):
+            out.append([via([*START[base], (v, base, q, fee), (last, q, token, 0)]) for base in (WBNB, USDT) for v, fee in V3_POOLS])
+    return out
+
+
+def _venues(path: Sequence[tuple[str, str, str, int]]) -> list[list[tuple[str, str, str, int]]]:
+    """Пул вида v2 — это или PancakeSwap v2, или Flap: пробуем оба."""
+    out: list[list[tuple[str, str, str, int]]] = [[]]
+    for v, a, b, fee in path:
+        out = [[*x, (w, a, b, fee)] for x in out for w in (("portal", "v2") if v == "v2" else (v,))]
+    return out
+
+
 def spender(r: Route) -> str:
-    return {"portal": PORTAL, "v2": V2_ROUTER, "v3": SMART_ROUTER}[r["k"]]
+    return {"portal": PORTAL, "v2": V2_ROUTER, "v3": SMART_ROUTER, "via": HOLDER}[r["k"]]
+
+
+def _basic(token: str, to: str, at: int, data: str) -> str:
+    """Шаг Settler: весь остаток token (1 000 000 — это 100 %) отдать в вызов data контракта to; at — место суммы в data."""
+    return call_data("BASIC(address,uint256,address,uint256,bytes)", token, 1_000_000, to, at, 160) + abi_bytes(data[2:])
+
+
+def _hop(v: str, a: str, b: str, fee: int) -> str:
+    if v == "portal":
+        return _basic(a, PORTAL, 100, _portal(a, b, 0, 0))
+    if v == "v2":
+        return _basic(a, V2_ROUTER, 4, call_data("swapExactTokensForTokensSupportingFeeOnTransferTokens(uint256,uint256,address[],address,uint256)",
+                                                 0, 0, 160, SETTLER, NEVER, 2, a, b))
+    return _basic(a, {"pcs3": SMART_ROUTER, "uni3": UNI_ROUTER}[v], 100, _v3([a, b], [fee], SETTLER, 0, 0))
+
+
+def _settle(me: str, want: str, least: int, steps: Sequence[str]) -> str:
+    """Все шаги — одной транзакцией: получили меньше least — отменяется всё целиком."""
+    parts, at, head = [abi_bytes(x[2:]) for x in steps], 32 * len(steps), ""
+    for p in parts:
+        head += core.word(at)
+        at += len(p) // 2
+    return call_data("execute((address,address,uint256),bytes[],bytes32)", me, want, least, 160, 0, len(parts)) + head + "".join(parts)
 
 
 def _portal(a: str, b: str, amount: int, least: int) -> str:
@@ -295,6 +370,9 @@ def buy_call(r: Route, token: str, me: str, value: int, least: int) -> dict[str,
     elif r["k"] == "v2":
         d = call_data("swapExactETHForTokensSupportingFeeOnTransferTokens(uint256,address[],address,uint256)",
                       least, 128, me, NEVER, len(r["path"]), *r["path"])
+    elif r["k"] == "via":
+        d = _settle(me, token, least, [_basic(ETH, WBNB, 4, call_data("deposit()", 0)), *(_hop(*h) for h in r["hops"])])
+        return {"from": me, "to": SETTLER, "value": hex(value), "data": d}
     else:
         d = _v3(r["path"], r["fees"], me, value, least)
     return {"from": me, "to": spender(r), "value": hex(value), "data": d}
@@ -306,6 +384,11 @@ def sell_call(r: Route, token: str, me: str, amount: int, least: int) -> dict[st
     elif r["k"] == "v2":
         d = call_data("swapExactTokensForETHSupportingFeeOnTransferTokens(uint256,uint256,address[],address,uint256)",
                       amount, least, 160, me, NEVER, len(r["path"]), *r["path"][::-1])
+    elif r["k"] == "via":
+        take = call_data("TRANSFER_FROM(address,((address,uint256),uint256,uint256),bytes)", SETTLER, token, amount, 0, NEVER, 192, 0)
+        x = _settle(me, ETH, least, [take, *(_hop(v, b, a, fee) for v, a, b, fee in r["hops"][::-1]),
+                                     _basic(WBNB, WBNB, 4, call_data("withdraw(uint256)", 0))])
+        d = call_data("exec(address,address,uint256,address,bytes)", SETTLER, token, amount, SETTLER, 160) + abi_bytes(x[2:])
     else:   # v3 отдаёт WBNB: обмен на адрес роутера и сразу BNB нам
         a = _v3(r["path"][::-1], r["fees"][::-1], "0x" + "0" * 39 + "2", amount, 0)[2:]
         b = call_data("unwrapWETH9(uint256,address)", least, me)[2:]
@@ -828,9 +911,11 @@ class Copier:
             # правило владельца 27.12.2026: «нет денег — ничего не покупаем и ждём его продажи или пополнения»
             self.skip(d, "нет денег на покупку и запас на комиссию")
             return
-        found = self.find_buy(d["token"], value, d["sig_block"])
+        found = self.find_buy(routes(d["token"]), d["token"], value, d["sig_block"])
+        if found is None:                      # редкая пара (просьба владельца 27.12.2026): повторяем его цепочку обменов
+            found = self.find_buy(chains(d["token"], self.pools(d)), d["token"], value, d["sig_block"])
         if found is None:
-            self.skip(d, "нет пути покупки за BNB (Portal, PancakeSwap v2/v3)")
+            self.skip(d, "нет пути покупки за BNB")
             return
         r, got, gas, pre = found
         # правило владельца 27.12.2026: «если ушло выше на 30% то не покупаем»
@@ -855,8 +940,21 @@ class Copier:
         self.s.deal(d["id"], reason=note, route=json.dumps(r), mark_usd=(back or 0) / WEI * usd)
         self.submit(d["id"], "buy", buy_call(r, d["token"], self.me, value, least), gas * 3 // 2 + 50000, pre)
 
-    def find_buy(self, token: str, value: int, block: int) -> tuple[Route, int, int, int] | None:
-        for group in routes(token):
+    def pools(self, d: sqlite3.Row) -> list[tuple[str, str, str, int]]:
+        """Пулы его сделки (сначала её транзакции): где, монета, монета, комиссия."""
+        got = self.c.details(d["sig_tx"], d["sig_block"])
+        kinds = {T_V2: "v2", T_UNI3: "uni3", T_PCS3: "pcs3"}
+        logs = got[1]["logs"] if got else []
+        found = list(dict.fromkeys((lg["address"].lower(), kinds[lg["topics"][0]]) for lg in logs if lg["topics"] and lg["topics"][0] in kinds))[:8]
+        out = []
+        for p, v in found:
+            a, b, fee = self.c.rpc.many([("eth_call", [{"to": p, "data": call_data(s)}, "latest"]) for s in ("token0()", "token1()", "fee()")])
+            if not isinstance(a, RpcRevert) and not isinstance(b, RpcRevert) and (v == "v2" or not isinstance(fee, RpcRevert)):
+                out.append((v, f"0x{num(a):040x}", f"0x{num(b):040x}", 0 if v == "v2" else num(fee)))
+        return out
+
+    def find_buy(self, groups: Sequence[Sequence[Route]], token: str, value: int, block: int) -> tuple[Route, int, int, int] | None:
+        for group in groups:
             sims = self.c.simulate(self.me, [[bal_call(token, self.me), buy_call(r, token, self.me, value, 1),
                                               bal_call(token, self.me)] for r in group], block, extra=value + WEI)
             best: tuple[Route, int, int, int] | None = None
@@ -889,7 +987,8 @@ class Copier:
         """Лучший маршрут продажи сейчас: монета могла уйти с кривой на DEX."""
         token = d["token"]
         mine = [json.loads(d["route"])] if d["route"] else []
-        for group in [mine, *routes(token)]:
+        hops = [(v, a, b, fee) for r in mine for v, a, b, fee in r.get("hops", [])]      # редкая пара: пул опустел — другой
+        for group in [mine, *routes(token), *(chains(token, hops) if hops else [])]:
             if not group:
                 continue
             sims = self.c.simulate(self.me, [[approve_call(token, self.me, spender(r), amount), bnb_call(self.me),
