@@ -66,6 +66,15 @@ MUTANTS: list[tuple[str, str, str, str]] = [
     ("простой: ждём старый блок вечно", LIVE, "old = self.clock() - t[\"first\"] > HIST_SEC", "old = False"),
     ("простой: сумма наугад сразу", LIVE, "old = self.clock() - t[\"first\"] > HIST_SEC", "old = True"),
     ("простой: остаток до сделки не записан", LIVE, '            self.s.put("pre_bnb", had)\n', ""),
+    # Ревизия 27.12.2026.
+    ("сдача от обмена — покупка", LIVE, "or v * DUST < biggest(receipt, a)", "or False"),
+    ("награда внутри обмена — покупка", LIVE, "(a not in named or v", "(False or v"),
+    ("пустой соседний пул не ждёт", LIVE, "if d[\"tries\"] < WAIT_BEST and", "if False and"),
+    ("свой путь ждать вечно", LIVE, "if d[\"tries\"] < WAIT_BEST and", "if"),
+    ("запасная цепочка кончается не тем пулом", LIVE, "else ((v, fee),) for v, a, b, fee in edges", "else ((\"v2\", 0),) for v, a, b, fee in edges"),
+    ("нечитаемая транзакция держит вечно", LIVE, "                    self.unread(r)\n                continue\n            if d is None", "                continue\n            if d is None"),
+    ("нет сети — сигнал теряется", LIVE, "                    self.c.head()\n                    self.unread(r)", "                    self.unread(r)"),
+    ("застрявший кошелёк заслоняет других", LIVE, "PARTITION BY leader ORDER", "ORDER"),
     # Редкие пары (просьба владельца 27.12.2026).
     ("редкая пара не покупается", LIVE, "        if found is None or (cap", "        if False and (cap"),
     ("пустой прямой пул заслоняет редкую пару", LIVE, "if found is None or (cap and d[\"rate\"]", "if found is None or (False and d[\"rate\"]"),

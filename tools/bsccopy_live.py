@@ -119,6 +119,7 @@ HIST_SEC = 120              # столько ждём остатки прошл�
 OVERLAP = 20               # блоков назад при каждом опросе: узел мог отдать блок без журнала
 TAX_NOTE = 10.0             # налог с комиссией на сторону, %, о котором пишем в журнал
 PANEL_SETS = ("amount_usd", "max_above_pct")   # что меняет закрытая вкладка; остальное — только на сервере
+WAIT_BEST = 6              # попыток продажи (2+4+8+16+16+16 с), пока ждём свой путь вместо почти пустого пула
 DUST = 100                 # остаток меньше 1/100 — пыль
 
 SCHEMA = """
@@ -233,6 +234,12 @@ def net_moves(receipt: dict[str, Any], who: str) -> dict[str, int]:
     return {a: v for a, v in net.items() if v}
 
 
+def biggest(receipt: dict[str, Any], token: str) -> int:
+    """Самый большой перевод монеты в транзакции."""
+    return max(int(lg["data"], 16) for lg in receipt["logs"]
+               if lg["address"].lower() == token and lg["topics"][:1] == [T_TRANSFER] and len(lg["data"]) == 66)
+
+
 def is_trade(tx: dict[str, Any], receipt: dict[str, Any], token: str, who: str) -> bool:
     """Обмен, а не перевод: вызван не сам токен (transfer монеты с налогом тоже
     задевает пул — её же налог продаётся), и в журнале — обмен в пуле, продажа
@@ -257,9 +264,12 @@ def classify(tx: dict[str, Any], receipt: dict[str, Any], who: str, bnb_usd: Cal
     net, own = net_moves(receipt, who), tx["from"].lower() == who
     paid = int(tx["value"], 16) if own else 0
     out: list[dict[str, Any]] = []
-    for a, v in net.items():
-        if a in BASE:
-            continue
+    coins = [a for a in net if a not in BASE]
+    named = [a for a in coins if a[2:] in str(tx.get("input")).lower()] or coins
+    for a in coins:
+        v = net[a]
+        if v > 0 and (a not in named or v * DUST < biggest(receipt, a)):
+            continue                   # не покупка: награда монеты за чужой обмен или сдача от промежуточной монеты
         if v < 0:
             out.append({"token": a, "kind": "sell" if is_trade(tx, receipt, a, who) else "transfer", "rate": None})
         elif own and (paid or any(x < 0 for x in net.values())) and (tx["to"] or "").lower() != a:
@@ -315,8 +325,9 @@ def chains(token: str, edges: Sequence[tuple[str, str, str, int]]) -> list[list[
                 todo.append((other, path))
     out = [exact[:8]] if exact else []
     for q in near[:2]:
-        for last in ("portal", "v2"):
-            out.append([via([*START[base], (v, base, q, fee), (last, q, token, 0)]) for base in (WBNB, USDT) for v, fee in V3_POOLS])
+        mine = [(("portal", 0), ("v2", 0)) if v in ("v2", "portal") else ((v, fee),) for v, a, b, fee in edges if {a, b} == {q, token}]
+        for last in list(dict.fromkeys(x for m in mine for x in m))[:3]:       # последний обмен — в пуле того же вида, что у него
+            out.append([via([*START[base], (v, base, q, fee), (last[0], q, token, last[1])]) for base in (WBNB, USDT) for v, fee in V3_POOLS])
     return out
 
 
@@ -632,7 +643,9 @@ class Copier:
         """Разбор очереди строго по порядку блоков: не разобрана одна транзакция
         кошелька — следующие его транзакции ждут."""
         stuck: set[str] = set()
-        for r in self.s.q("SELECT * FROM seen WHERE done=0 ORDER BY block, idx LIMIT 200"):
+        # По 200 на кошелёк: застрявший кошелёк с длинной очередью не заслоняет остальные.
+        for r in self.s.q("SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY leader ORDER BY block, idx) n FROM seen WHERE done=0) "
+                          "WHERE n<=200 ORDER BY block, idx"):
             if r["leader"] in stuck:
                 continue
             try:
@@ -640,17 +653,23 @@ class Copier:
             except (RpcError, RpcRevert) as err:      # одна транзакция не держит ни продажи, ни другие кошельки
                 stuck.add(r["leader"])
                 log(f"{r['tx']}: {err}")
+                with contextlib.suppress(RpcError):   # сеть жива, а эту транзакцию не прочесть — ждём не вечно
+                    self.c.head()
+                    self.unread(r)
                 continue
             if d is None:
                 # Блок отброшен сетью — транзакции нет ни у кого; через минуты перестаём ждать.
                 stuck.add(r["leader"])
-                self.s.db.execute("UPDATE seen SET tries=tries+1, done=(tries>=300) WHERE leader=? AND tx=?", (r["leader"], r["tx"]))
+                self.unread(r)
                 continue
             evs, ts = d
             with self.s.tx():
                 for e in evs:
                     self.on_event(r, e, ts)
                 self.s.db.execute("UPDATE seen SET done=1 WHERE leader=? AND tx=?", (r["leader"], r["tx"]))
+
+    def unread(self, r: sqlite3.Row) -> None:
+        self.s.db.execute("UPDATE seen SET tries=tries+1, done=(tries>=300) WHERE leader=? AND tx=?", (r["leader"], r["tx"]))
 
     def read(self, r: sqlite3.Row) -> tuple[list[dict[str, Any]], int] | None:
         """События одной его транзакции и её время; узлы её не видят или не разобрать — None."""
@@ -1029,6 +1048,11 @@ class Copier:
             self.later(d, "продажа сейчас не проходит")
             return
         r, out, gas = found
+        if d["tries"] < WAIT_BEST and d["route"] and r != json.loads(d["route"]) and out / WEI * self.c.bnb_usd() * 2 < d["cost_usd"] * part / amount:
+            # Наш путь отказал, а другой даёт гроши — рядом бывает почти пустой пул. Около минуты ждём свой.
+            self.s.deal(d["id"], tries=d["tries"] + 1, next_try=self.clock() + 2 ** min(d["tries"] + 1, 4))
+            log(f"{d['token']}: другой путь даёт меньше половины вложенного, ждём свой")
+            return
         floor = self.even(d, gas) * part // amount if d["moved"] else 0
         if out < floor:                    # цена ушла, пока собирались: снова ждём без убытка
             self.s.deal(d["id"], state=OPEN, tries=0, next_try=0)

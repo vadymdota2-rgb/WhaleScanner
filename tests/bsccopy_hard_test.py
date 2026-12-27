@@ -703,7 +703,7 @@ class RarePairs(Case):
         for _ in range(2000):
             edges = [(rnd.choice(("v2", "pcs3", "uni3")), *rnd.sample(coins, 2), 500) for _ in range(rnd.randint(0, 8))]
             groups = live.chains(COIN, edges)
-            self.assertLessEqual(len(groups), 5)
+            self.assertLessEqual(len(groups), 7)
             for r in (r for g in groups for r in g):
                 seen += 1
                 hops = r["hops"]
@@ -719,6 +719,98 @@ class RarePairs(Case):
         r = live.via([("pcs3", live.WBNB, live.USDT, 100), ("uni3", live.USDT, RARE, 10000), ("v2", RARE, RARE2, 0), ("portal", RARE2, COIN, 0)])
         got = [core.keccak(bytes.fromhex(x["data"][2:])).hex()[:16] for x in (live.buy_call(r, COIN, ME, 10**16, 7), live.sell_call(r, COIN, ME, 10**18, 9))]
         self.assertEqual(got, ["2752dd2e8219a344", "a1b2ee0a5dd1d68e"])
+
+
+class SecondRevision(Case):
+    """Ревизия 27.12.2026: дыры, найденные прогоном всех его транзакций за месяц."""
+
+    def test_change_from_the_router_is_not_a_buy(self) -> None:
+        """Его сделка 0xea1b5fd3…: купил монету за ZEC, а 2 «копейки» ZEC вернулись сдачей — ZEC он не покупал."""
+        tx = {"from": HE, "to": POOL, "value": hex(WEI // 10), "input": "0x" + RARE[2:] + COIN[2:]}
+        for back, want in ((2, [COIN]), (10**18 // 100 - 1, [COIN]), (10**18 // 100, sorted([COIN, RARE]))):
+            logs = [self.n.lg(RARE, POOL, live.V2_ROUTER, 10**18), self.n.lg(COIN, POOL, HE, 10**23), self.n.lg(RARE, live.V2_ROUTER, HE, back)]
+            got = live.classify(tx, {"status": "0x1", "logs": logs}, HE, lambda: 500.0)
+            self.assertEqual(sorted(e["token"] for e in got), want, back)
+
+    def test_reward_inside_his_own_swap_is_not_a_buy(self) -> None:
+        """Обмен заодно раздал ему награду другой монетой: в его вызове её адреса нет."""
+        for data, want in ((COIN[2:].upper(), [COIN]), ("", sorted([COIN, RARE])), (COIN[2:] + RARE[2:], sorted([COIN, RARE]))):
+            logs = [self.n.lg(COIN, POOL, HE, 10**23), self.n.lg(RARE, POOL, HE, 10**17)]
+            tx = {"from": HE, "to": POOL, "value": hex(WEI // 10), "input": "0x" + data}
+            self.assertEqual(sorted(e["token"] for e in live.classify(tx, {"status": "0x1", "logs": logs}, HE, lambda: 500.0)), want)
+        logs = [self.n.lg(COIN, HE, POOL, 10**23), self.n.lg(RARE, POOL, HE, 10**17), {"address": POOL, "topics": [live.T_V2], "data": "0x"}]
+        tx = {"from": HE, "to": POOL, "value": "0x0", "input": "0x" + COIN[2:]}
+        self.assertEqual([(e["kind"], e["token"]) for e in live.classify(tx, {"status": "0x1", "logs": logs}, HE, lambda: 500.0)], [("sell", COIN)])
+        tx["input"] = "0x" + RARE[2:]                                        # продажу видим, даже если её адреса в вызове нет
+        self.assertEqual([e["kind"] for e in live.classify(tx, {"status": "0x1", "logs": logs}, HE, lambda: 500.0)], ["sell", "buy"])
+
+    def test_empty_pool_next_door_waits_for_the_real_one(self) -> None:
+        """Свой путь на миг отказал, а рядом почти пустой пул: ждём свой около минуты, потом берём что есть."""
+        self.n.he_buys()
+        self.go()
+        d = self.s.q("SELECT * FROM deals")[0]
+        own, junk = json.loads(d["route"]), {"k": "v2", "path": [live.WBNB, COIN]}
+        self.c.exit(d, "он продал")
+        cheap = int(d["cost_usd"] / USD * WEI * 0.4)
+        with mock.patch.object(self.c, "quote_sell", return_value=(junk, cheap, 100000)), mock.patch.object(self.c, "submit") as go:
+            for i in range(live.WAIT_BEST):
+                d = self.s.q("SELECT * FROM deals")[0]
+                self.assertEqual(d["tries"], i)
+                self.c.sell(d)
+                go.assert_not_called()
+                self.assertEqual(self.s.one("SELECT next_try FROM deals") - self.c.clock(), min(16, 2 ** (i + 1)))
+            self.c.sell(self.s.q("SELECT * FROM deals")[0])
+            go.assert_called_once()                                          # дождались — продаём туда, куда берут
+        self.s.deal(d["id"], tries=0)
+        for r, out in ((own, cheap), (junk, int(cheap * 1.5))):              # свой путь и честная цена не ждут ничего
+            with mock.patch.object(self.c, "quote_sell", return_value=(r, out, 100000)), mock.patch.object(self.c, "submit") as go:
+                self.c.sell(self.s.q("SELECT * FROM deals")[0])
+                go.assert_called_once()
+            self.s.deal(d["id"], tries=0)
+
+    def test_spare_way_keeps_the_last_pool(self) -> None:
+        """Монета торгуется к редкой в пуле v3: запасные цепочки кончаются в нём же, а не в несуществующем v2."""
+        got = live.chains(COIN, [("pcs3", RARE, COIN, 2500)])
+        self.assertEqual([{tuple(r["hops"][-1]) for r in g} for g in got], [{("pcs3", RARE, COIN, 2500)}])
+        for v in ("v2", "portal"):
+            self.assertEqual([g[0]["hops"][-1][0] for g in live.chains(COIN, [(v, RARE, COIN, 0)])], ["portal", "v2"])
+
+    def test_unreadable_transaction_does_not_hold_the_wallet_forever(self) -> None:
+        self.go(1)
+        self.c.enqueue([(HE, "0x" + "bad".zfill(64), self.n.block, 0)])
+        self.n.he_buys()
+        real = self.c.read
+
+        def read(r: Any) -> Any:
+            if r["tx"].endswith("bad"):
+                raise core.RpcError("не прочесть")
+            return real(r)
+        with mock.patch.object(self.c, "read", side_effect=read):
+            with mock.patch.object(self.c.c, "head", side_effect=core.RpcError("сети нет")):
+                self.c.digest()
+            self.assertEqual(self.s.one("SELECT MAX(tries) FROM seen"), 0)   # сети нет — ждём сколько нужно
+            for _ in range(301):
+                self.c.digest()
+            self.assertEqual(self.deals(), [])
+            self.c.poll()
+            self.c.digest()
+        self.assertEqual(self.deals(), ["BUYING"])
+
+    def test_long_stuck_queue_does_not_hide_other_wallets(self) -> None:
+        other = "0x" + "77" * 20
+        self.c.enqueue([(other, f"0x{i:064x}", 1, i) for i in range(250)])
+        self.n.he_buys()
+        self.c.poll()
+        real = self.c.read
+        with mock.patch.object(self.c, "read", side_effect=lambda r: None if r["leader"] == other else real(r)):
+            self.c.digest()
+        self.assertEqual(self.deals(), ["BUYING"])
+
+    def test_endless_websocket_message(self) -> None:
+        w = core.Ws.__new__(core.Ws)
+        w.sock, w.buf, w.part = mock.Mock(), bytearray(b"\x01\x04abcd" * 5), bytearray()
+        with mock.patch.object(core, "MAX_REPLY", 16), self.assertRaisesRegex(OSError, "без конца"):
+            w.recv(1)
 
 
 class HostileNodes(unittest.TestCase):

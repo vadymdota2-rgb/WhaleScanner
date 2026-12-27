@@ -441,6 +441,8 @@ class Ws:
             if op >= 8:
                 return ""
             self.part += data
+            if len(self.part) > MAX_REPLY:
+                raise OSError("сообщение WebSocket без конца")
             if last:
                 text = self.part.decode()
                 self.part = bytearray()
