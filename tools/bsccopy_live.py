@@ -11,7 +11,10 @@
  5 купил снова после закрытия — новая сделка
  6 не продаёт — держим, выхода по времени нет
  7 нет денег — не покупаем и ждём      8 цена — любая в пределах разумного
- 9 только спот, только BSC DEX"""
+ 9 только спот, только BSC DEX
+Уточнение владельца 27.12.2026: «Полное зеркало по 5 долларов на монету пока есть
+деньги без никаких правил», единственное — ушло выше на 30 % — не покупаем.
+Поэтому налог и непродаваемость монеты только пишутся в журнал."""
 from __future__ import annotations
 
 import contextlib
@@ -82,15 +85,10 @@ SEND_URLS = ("https://bscrpc.pancakeswap.finance",)          # MEV Guard Pancake
 SETTINGS: dict[str, tuple[Any, Any, Any, str]] = {
     "enabled": (False, None, None, "покупать новые монеты (start/stop); продажи идут всегда"),
     "amount_usd": (5.0, 1.0, 50.0, "сколько долларов на монету — правило 2"),
-    # Ниже — предложено, владельцем ещё не подтверждено (27.12.2026).
     "max_above_pct": (30.0, 0.0, 1000.0, "не входить, если цена выше его цены на столько %; 0 — не проверять"),
-    "max_tax_pct": (10.0, 0.0, 50.0, "не покупать, если налог с комиссией больше стольких % на сторону"),
-    "max_buys_day": (10, 0, 1000, "покупок за 24 часа, не больше"),
-    "max_loss_usd": (200.0, 0.0, 100000.0, "общие потери, после которых покупок больше нет"),
-    "reentry_after_full_exit": (False, None, None, "новая сделка — только если он до этого продал всё до конца"),
     "on_transfer": ("hold", ("hold", "sell"), None, "он перевёл монету на другой адрес: hold — держим, sell — продаём"),
     # Техника.
-    "max_age_sec": (60, 5, 3600, "сигнал старше — не покупаем"),
+    "max_age_sec": (600, 5, 3600, "сигнал старше — не покупаем"),
     "buy_slippage_pct": (10.0, 0.5, 50.0, "проскальзывание покупки"),
     "sell_slippage_pct": (10.0, 0.5, 50.0, "проскальзывание продажи (с повторами растёт до 50)"),
     "reserve_bnb": (0.005, 0.0005, 1.0, "BNB, которые не тратятся на покупки: комиссия продаж"),
@@ -103,6 +101,7 @@ POLL_SEC, WATCH_SEC, MARK_SEC = 5.0, 20.0, 20.0
 RESEND_SEC, REPLACE_SEC, LOST_CHECKS = 3.0, 15.0, 8
 GAS_MAX_GWEI = 5.0
 OVERLAP = 20               # блоков назад при каждом опросе: узел мог отдать блок без журнала
+TAX_NOTE = 10.0             # налог с комиссией на сторону, %, о котором пишем в журнал
 DUST = 100                 # остаток меньше 1/100 — пыль
 
 SCHEMA = """
@@ -573,12 +572,9 @@ class Copier:
         elif self.s.one("SELECT 1 FROM events WHERE leader=? AND token=? AND kind='sell' AND (block>? OR (block=? AND idx>?))",
                         leader, token, r["block"], r["block"], r["idx"]):
             why = "он уже продаёт"
-        elif e.get("had", 0) * DUST > e["got"]:
-            # правило владельца 27.12.2026: «купил ту же монету снова после закрытия — новая сделка»
-            if d is None:
-                why = "монета была у него до начала копирования"
-            elif self.s.get("reentry_after_full_exit"):
-                why = "он ещё не продал всё от прошлой сделки"
+        elif d is None and e.get("had", 0) * DUST > e["got"]:
+            # Только до первой сделки: «купил ту же монету снова после закрытия — новая сделка» (правило 5)
+            why = "монета была у него до начала копирования"
         his = str(e["had"] + e["got"]) if "had" in e else None
         self.s.db.execute("INSERT INTO deals(leader,token,state,sig_tx,sig_block,sig_ts,rate,reason,his_bal,his_block) VALUES(?,?,?,?,?,?,?,?,?,?)",
                           (leader, token, SKIPPED if why else BUYING, r["tx"], r["block"], ts, e["rate"], why, his, r["block"]))
@@ -590,7 +586,7 @@ class Copier:
         if d["state"] == SKIPPED or (d["state"] == BUYING and not flying):
             self.close(d["id"], d["reason"] or why + " раньше, чем мы купили")
         else:
-            self.s.deal(d["id"], state=SELLING, reason=why, tries=0, next_try=0)
+            self.s.deal(d["id"], state=SELLING, reason="; ".join(x for x in (why, d["reason"]) if x), tries=0, next_try=0)
             log(f"продаём {d['token']}: {why}")
 
     def close(self, i: int, why: str) -> None:
@@ -725,19 +721,6 @@ class Copier:
         log(f"{t['kind']} сделки {d['id']}: номер занят другой транзакцией — сверились с кошельком")
 
     # — покупка —
-    def risk(self) -> str:
-        """Предложенные пределы: число покупок и общие потери."""
-        n = self.s.one("SELECT COUNT(*) FROM txs WHERE kind='buy' AND state IN ('ok','pending') AND first>?", self.clock() - 86400)
-        if n >= self.s.get("max_buys_day"):
-            return f"уже {n} покупок за 24 часа"
-        if self.loss() >= self.s.get("max_loss_usd"):
-            return f"общие потери {self.loss():.0f} $ — предел"
-        return ""
-
-    def loss(self) -> float:
-        """Потери: потрачено с комиссиями − получено − сколько дадут сейчас за то, что держим."""
-        return float(self.s.one("SELECT COALESCE(SUM(cost_usd-got_usd-mark_usd),0) FROM deals"))
-
     def reserve(self) -> int:
         """BNB, которых хватит на разрешение и продажу каждой открытой монеты с двойным запасом."""
         n = self.s.one("SELECT COUNT(*) FROM deals WHERE state IN ('BUYING','OPEN','SELLING')") + 1
@@ -745,7 +728,7 @@ class Copier:
 
     def buy(self, d: sqlite3.Row) -> None:
         why = "" if self.s.get("enabled") else "покупки выключены"
-        why = why or ("" if self.fresh(d["sig_ts"]) else "сигнал устарел") or self.risk()
+        why = why or ("" if self.fresh(d["sig_ts"]) else "сигнал устарел")
         if why:
             self.skip(d, why)
             return
@@ -760,6 +743,7 @@ class Copier:
             self.skip(d, "нет пути покупки за BNB (Portal, PancakeSwap v2/v3)")
             return
         r, got, gas, pre = found
+        # правило владельца 27.12.2026: «если ушло выше на 30% то не покупаем»
         cap = self.s.get("max_above_pct")
         least = int(got * (1 - self.s.get("buy_slippage_pct") / 100))
         if cap:
@@ -771,15 +755,14 @@ class Copier:
                 self.skip(d, f"цена уже на {above:.0f} % выше его цены")
                 return
             least = max(least, int(d["rate"] * value / (1 + cap / 100)))
+        # Не запрет (уточнение владельца 27.12.2026), а запись: чтобы была видна причина потерь.
         back = self.trial(d["token"], r, value, got, d["sig_block"])
-        if back is None:
-            self.skip(d, "пробная продажа не проходит")
-            return
-        side = (1 - (back / value) ** 0.5) * 100
-        if side > self.s.get("max_tax_pct"):
-            self.skip(d, f"налог с комиссией {side:.0f} % на сторону")
-            return
-        self.s.deal(d["id"], route=json.dumps(r), mark_usd=back / WEI * usd)
+        note = "ВНИМАНИЕ: пробная продажа не проходит" if back is None else ""
+        if back is not None and (side := (1 - (back / value) ** 0.5) * 100) > TAX_NOTE:
+            note = f"ВНИМАНИЕ: налог с комиссией {side:.0f} % на сторону"
+        if note:
+            log(f"{d['token']}: {note}")
+        self.s.deal(d["id"], reason=note, route=json.dumps(r), mark_usd=(back or 0) / WEI * usd)
         self.submit(d["id"], "buy", buy_call(r, d["token"], self.me, value, least), gas * 3 // 2 + 50000, pre)
 
     def find_buy(self, token: str, value: int, block: int) -> tuple[Route, int, int, int] | None:
@@ -900,7 +883,7 @@ class Copier:
                         a = b + 1
 
     def mark(self) -> None:
-        """Сколько дадут за одну из открытых монет — по кругу, для предела потерь."""
+        """Сколько дадут за одну из открытых монет — по кругу, для итога в status."""
         rows = self.s.q("SELECT * FROM deals WHERE state='OPEN' ORDER BY id")
         if not rows:
             return

@@ -354,21 +354,6 @@ class Rules(Case):
         self.go()
         self.assertEqual((self.deals(), len(self.buys())), (["CLOSED", "OPEN"], 2))
 
-    def test_reentry_only_after_full_exit_is_a_setting(self) -> None:
-        self.put("reentry_after_full_exit", "1")
-        self.n.he_buys()
-        self.go()
-        self.n.he_sells(part=0.5)
-        self.go()
-        self.n.he_buys()
-        self.go()
-        self.assertEqual((self.deals(), len(self.buys())), (["CLOSED", "SKIPPED"], 1))
-        self.n.he_sells()
-        self.go()
-        self.n.he_buys()
-        self.go()
-        self.assertEqual(self.deals(), ["CLOSED", "CLOSED", "OPEN"])
-
     def test_rebuy_while_we_still_sell(self) -> None:
         self.n.he_buys()
         self.go()
@@ -442,44 +427,34 @@ class Rules(Case):
         sell = self.n.mined[-1]
         self.assertAlmostEqual(int(sell["data"][10 + 64 * 4:10 + 64 * 5], 16) / (0.01 * WEI), 0.9, 3)
 
-    def test_tax_and_honeypot(self) -> None:
+    def test_tax_and_honeypot_only_noted(self) -> None:
         self.n.tax[COIN] = 0.12
         self.n.stuck.add(COIN2)
         self.n.tax[COIN3] = 0.08
         for c in (COIN, COIN2, COIN3):
             self.n.he_buys(c)
             self.go()
-        self.assertEqual((self.deals(), self.deals(COIN2), self.deals(COIN3)), (["SKIPPED"], ["SKIPPED"], ["OPEN"]))
+        self.assertEqual((self.deals(), self.deals(COIN2), self.deals(COIN3)), (["OPEN"], ["OPEN"], ["OPEN"]))
         self.assertIn("налог", self.why())
         self.assertIn("пробная продажа", self.why(COIN2))
-
-    def test_daily_limit(self) -> None:
-        self.put("max_buys_day", "1")
-        self.n.he_buys()
-        self.go()
-        self.n.he_buys(COIN2)
-        self.go()
-        self.assertEqual(self.deals(COIN2), ["SKIPPED"])
-        self.n.t0 += 86400
-        self.n.he_buys(COIN3)
-        self.go()
-        self.assertEqual(self.deals(COIN3), ["OPEN"])
-
-    def test_loss_limit_counts_what_we_hold_at_todays_price(self) -> None:
-        self.put("max_loss_usd", "4")
-        self.n.he_buys()
-        self.go()
-        self.n.rate[COIN] *= 100                                    # упала в 100 раз, он не продаёт
-        self.n.t0 += 60
-        self.go()
-        self.assertGreater(self.c.loss(), 4)
-        self.n.he_buys(COIN2)
-        self.go()
-        self.assertEqual((self.deals(), self.deals(COIN2)), (["OPEN"], ["SKIPPED"]))
+        self.assertEqual(self.why(COIN3), "")
         self.n.he_sells()
         self.go()
-        self.assertEqual(self.deals(), ["CLOSED"])
+        self.assertIn("налог", self.why())
 
+    def test_no_other_limits(self) -> None:
+        """«Без никаких правил»: много покупок и большие потери копирование не останавливают."""
+        coins = ["0x" + f"{i:02x}" * 20 for i in range(0x20, 0x20 + 14)]
+        for c in coins:
+            self.n.rate[c] = 1e6
+            self.n.portal.add(c)
+            self.n.he_buys(c)
+            self.go(6)
+            self.n.rate[c] *= 1000
+        self.s.db.execute("UPDATE deals SET cost_usd=1000")
+        self.n.he_buys()
+        self.go()
+        self.assertEqual((self.deals(), len(self.buys())), (["OPEN"], 15))
     def test_stop_keeps_selling(self) -> None:
         self.n.he_buys()
         self.go()
@@ -519,7 +494,7 @@ class Rules(Case):
 
     def test_late_signal_is_not_bought(self) -> None:
         self.n.he_buys()
-        self.late += 90
+        self.late += 700
         self.go()
         self.assertEqual(self.deals(), ["SKIPPED"])
 
@@ -738,7 +713,7 @@ class Safety(Case):
         self.go()
         self.n.he_sells()
         self.go()
-        self.assertAlmostEqual(self.c.loss(), (start - self.n.st["bnb"][ME]) / WEI * USD, 6)
+        self.assertAlmostEqual(self.s.one("SELECT TOTAL(cost_usd-got_usd) FROM deals"), (start - self.n.st["bnb"][ME]) / WEI * USD, 6)
 
     def test_new_wallet_key(self) -> None:
         self.n.he_buys()
@@ -912,7 +887,7 @@ class Owner(unittest.TestCase):
         s = live.Store(os.path.join(self.d, "x.db"))
         self.addCleanup(s.db.close)
         self.assertEqual(s.get("amount_usd"), 5.0)
-        for k, v in (("amount_usd", "500"), ("amount_usd", "nan"), ("enabled", "да"), ("on_transfer", "x"), ("нет", "1"), ("max_buys_day", "x")):
+        for k, v in (("amount_usd", "500"), ("amount_usd", "nan"), ("enabled", "да"), ("on_transfer", "x"), ("нет", "1"), ("max_age_sec", "x")):
             with self.assertRaises(ValueError):
                 live.command(s, ["set", k, v])
         self.assertEqual(live.command(s, ["set", "amount_usd", "7"]), "amount_usd = 7.0")
