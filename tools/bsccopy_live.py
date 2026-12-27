@@ -31,6 +31,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -102,6 +103,10 @@ LIVE = (BUYING, OPEN, SELLING)
 POLL_SEC, WATCH_SEC, MARK_SEC, MOVED_SEC = 5.0, 20.0, 20.0, 5.0
 RESEND_SEC, REPLACE_SEC, LOST_CHECKS = 3.0, 15.0, 8
 GAS_MAX_GWEI = 5.0
+GAS_LIMIT = 16_000_000      # больше газа в одну транзакцию BSC не берёт (EIP-7825: 2^24)
+APPROVES = 3                # разрешений на сделку: дальше верим пробной продаже, а не allowance()
+CONFIRM = 2                 # блоков поверх нашей транзакции: блок без них сеть ещё может отбросить
+HIST_SEC = 120              # столько ждём остатки прошлого блока, потом считаем по нынешним
 OVERLAP = 20               # блоков назад при каждом опросе: узел мог отдать блок без журнала
 TAX_NOTE = 10.0             # налог с комиссией на сторону, %, о котором пишем в журнал
 PANEL_SETS = ("amount_usd", "max_above_pct")   # что меняет закрытая вкладка; остальное — только на сервере
@@ -191,10 +196,6 @@ class Store:
             if raw not in ("0", "1"):
                 raise ValueError("нужно 0 или 1")
             v = raw == "1"
-        elif isinstance(default, str):
-            if raw not in lo:
-                raise ValueError("нужно одно из: " + ", ".join(lo))
-            v = raw
         else:
             v = type(default)(raw)
             if not lo <= v <= hi:      # nan сюда тоже не проходит
@@ -344,13 +345,14 @@ class Chain:
         self.sender = Rpc([*send, *sim.urls], 5, sim.dial)
         self._usd, self._gas = (0.0, 0.0), (0, 0.0)
         self._turn = 0
+        self.floor = 0        # блок нашей последней транзакции: узел, который его не видел, не годится
 
     def bnb_usd(self) -> float:
         """Цена BNB: пул WBNB/USDT на PancakeSwap v2, раз в минуту."""
         if self.clock() - self._usd[1] > 60:
             r = self.rpc.call("eth_call", [{"to": V2_ROUTER, "data": call_data(
                 "getAmountsOut(uint256,address[])", WEI, 64, 2, WBNB, USDT)}, "latest"])
-            p = num("0x" + r[2 + 64 * 3:2 + 64 * 4]) / WEI
+            p = num("0x" + str(r)[2 + 64 * 3:2 + 64 * 4]) / WEI
             if not 10 < p < 100000:
                 raise RpcError(f"цена BNB {p} — не похоже на правду")
             self._usd = (p, self.clock())
@@ -366,21 +368,53 @@ class Chain:
 
         def fresh(url: str) -> list[list[dict[str, Any]]]:
             head, *sims = self.rpc.many_at(url, ask)
-            if num(head) < block:
+            if num(head) < max(block, self.floor):
                 raise RpcError("узел отстал")
             for r in sims:
                 if isinstance(r, RpcRevert):
                     raise RpcError(str(r))
-            return [r[0]["calls"] for r in sims]
+            out = [r[0]["calls"] for r in sims]
+            for b, calls in zip(batches, out, strict=True):      # форма — здесь: врёт узел, спросим другой
+                if len(calls) != len(b) or not all(isinstance(int(c["gasUsed"], 16) and c["returnData"], str) and c["status"] for c in calls):
+                    raise RpcError("симуляция не по правилам")
+            return out
         got: list[list[dict[str, Any]]] = self.rpc.any(fresh)
         return got
 
+    def latest(self, method: str, params: list[Any]) -> Any:
+        """Ответ последнего блока; узел, не видевший нашей последней транзакции, не годится."""
+        def ask(url: str) -> Any:
+            head, got = self.rpc.many_at(url, [("eth_blockNumber", []), (method, [*params, "latest"])])
+            if num(head) < self.floor:
+                raise RpcError("узел отстал")
+            if isinstance(got, RpcRevert):
+                raise got
+            return got
+        return self.rpc.any(ask)
+
     def balance(self, token: str, who: str, block: int | None = None) -> int:
-        at = hex(block) if block else "latest"
-        return num(self.rpc.call("eth_call", [bal_call(token, who), at]))
+        """Остаток монеты. RpcRevert — у монеты сломан сам контракт: другой узел скажет то же."""
+        c = bal_call(token, who)
+        raw = self.rpc.call("eth_call", [c, hex(block)]) if block else self.latest("eth_call", [c])
+        if raw == "0x":
+            raise RpcRevert("контракта монеты больше нет")
+        return num(raw)
 
     def bnb(self, who: str, block: int | None = None) -> int:
-        return num(self.rpc.call("eth_getBalance", [who, hex(block) if block else "latest"]))
+        return num(self.rpc.call("eth_getBalance", [who, hex(block)]) if block else self.latest("eth_getBalance", [who]))
+
+    def nonce(self, who: str) -> int:
+        return self.account(who)[0]
+
+    def account(self, who: str) -> tuple[int, int]:
+        """Номер следующей транзакции и остаток BNB — одним запросом, с одного блока."""
+        def ask(url: str) -> tuple[int, int]:
+            head, n, bnb = self.rpc.many_at(url, [("eth_blockNumber", []), ("eth_getTransactionCount", [who, "latest"]), ("eth_getBalance", [who, "latest"])])
+            if num(head) < self.floor:
+                raise RpcError("узел отстал")
+            return num(n), num(bnb)
+        got: tuple[int, int] = self.rpc.any(ask)
+        return got
 
     def head(self) -> int:
         return num(self.rpc.call("eth_blockNumber", []))
@@ -398,23 +432,26 @@ class Chain:
             try:
                 t, r, b = self.rpc.many_at(url, [("eth_getTransactionByHash", [tx]), ("eth_getTransactionReceipt", [tx]),
                                                  ("eth_getBlockByNumber", [hex(block), False])])
-            except RpcError:
+                if isinstance(t, dict) and isinstance(r, dict) and isinstance(b, dict):
+                    return t, r, int(b["timestamp"], 16)
+            except (RpcError, *core.ODD):
+                self.rpc.tired(url)
                 dead += 1
-                continue
-            if isinstance(t, dict) and isinstance(r, dict) and isinstance(b, dict):
-                return t, r, int(b["timestamp"], 16)
         if dead == len(self.rpc.urls):
             raise RpcError("ни один узел не ответил про транзакцию")
         return None
 
     def receipt(self, h: str, everywhere: bool = False) -> dict[str, Any] | None:
-        got: dict[str, Any] | None = None
+        def ask(url: str) -> dict[str, Any] | None:
+            r: dict[str, Any] | None = self.rpc.at(url, "eth_getTransactionReceipt", [h])
+            if r is not None and not (r["status"] in ("0x0", "0x1") and all(int(r[k], 16) >= 0 for k in ("blockNumber", "gasUsed", "effectiveGasPrice"))):
+                raise RpcError("чек не по правилам")
+            return r
         if not everywhere:
-            got = self.rpc.call("eth_getTransactionReceipt", [h])
+            got: dict[str, Any] | None = self.rpc.any(ask)
             return got
-        for url in self.rpc.urls:        # отказ любого узла — RpcError: «нет» должны сказать все
-            got = got or self.rpc.at(url, "eth_getTransactionReceipt", [h])
-        return got
+        # Отказ любого узла — RpcError: «нет» должны сказать все.
+        return next((r for r in [self.rpc.any_of([u], ask) for u in self.rpc.urls] if r), None)
 
     def moves(self, leaders: Sequence[str], a: int, token: str | None = None, far: bool = False) -> tuple[int, list[tuple[str, str, int, int]]]:
         """Движения токенов у кошельков с блока a: (по какой блок включительно, [(кошелёк, tx, блок, номер)]).
@@ -465,6 +502,7 @@ class Copier:
         self.me = key.address
         self.bell: queue.Queue[tuple[str, str, int, int]] = queue.Queue()
         self._poll = self._moved = self._watch = self._mark = self._resent = 0.0
+        self._bad: dict[int, int] = {}       # сделка → отказов сети подряд
 
     def adopt(self) -> None:
         """Кошелёк сменили — сделки старого кошелька этой службе уже не продать."""
@@ -514,21 +552,39 @@ class Copier:
         for r in self.s.q("SELECT * FROM seen WHERE done=0 ORDER BY block, idx LIMIT 200"):
             if r["leader"] in stuck:
                 continue
-            d = self.c.details(r["tx"], r["block"])
+            try:
+                d = self.read(r)
+            except (RpcError, RpcRevert) as err:      # одна транзакция не держит ни продажи, ни другие кошельки
+                stuck.add(r["leader"])
+                log(f"{r['tx']}: {err}")
+                continue
             if d is None:
                 # Блок отброшен сетью — транзакции нет ни у кого; через минуты перестаём ждать.
                 stuck.add(r["leader"])
                 self.s.db.execute("UPDATE seen SET tries=tries+1, done=(tries>=300) WHERE leader=? AND tx=?", (r["leader"], r["tx"]))
                 continue
-            tx, rec, ts = d
-            evs = classify(tx, rec, r["leader"], self.c.bnb_usd)
-            for e in evs:                  # остаток до покупки: узнать до записи в базу
-                if e["kind"] == "buy" and self.fresh(ts) and self.known(r["leader"], e["token"]) in (None, CLOSED):
-                    e["had"] = max(0, self.c.balance(e["token"], r["leader"], r["block"]) - e["got"])
+            evs, ts = d
             with self.s.tx():
                 for e in evs:
                     self.on_event(r, e, ts)
                 self.s.db.execute("UPDATE seen SET done=1 WHERE leader=? AND tx=?", (r["leader"], r["tx"]))
+
+    def read(self, r: sqlite3.Row) -> tuple[list[dict[str, Any]], int] | None:
+        """События одной его транзакции и её время; узлы её не видят или не разобрать — None."""
+        d = self.c.details(r["tx"], r["block"])
+        if d is None:
+            return None
+        tx, rec, ts = d
+        try:
+            evs = classify(tx, rec, r["leader"], self.c.bnb_usd)
+        except core.ODD as err:
+            log(f"{r['tx']}: не разобрать ({type(err).__name__})")
+            return None
+        for e in evs:                  # остаток до покупки: узнать до записи в базу
+            if e["kind"] == "buy" and self.fresh(ts) and self.known(r["leader"], e["token"]) in (None, CLOSED):
+                with contextlib.suppress(RpcRevert):      # монета не говорит остаток — считаем новой
+                    e["had"] = max(0, self.c.balance(e["token"], r["leader"], r["block"]) - e["got"])
+        return evs, ts
 
     def fresh(self, ts: int) -> bool:
         return self.clock() - ts <= float(self.s.get("max_age_sec"))
@@ -603,17 +659,19 @@ class Copier:
     def submit(self, deal: int, kind: str, call: dict[str, str], gas: int, pre: int) -> None:
         """Подписать, записать на диск и только потом отправить. Перезапуск между
         записью и отправкой не страшен: settle() пошлёт ту же самую транзакцию."""
-        nonce = num(self.c.rpc.call("eth_getTransactionCount", [self.me, "latest"]))
+        nonce, had = self.c.account(self.me)
         done = self.s.one("SELECT MAX(nonce) FROM txs WHERE wallet=?", self.me)
         if done is not None and nonce <= done:
             raise RpcError("узел отстал: старый nonce")
-        usd, price, now = self.c.bnb_usd(), self.gas_price(), self.clock()
+        usd, price, now, gas = self.c.bnb_usd(), self.gas_price(), self.clock(), min(gas, GAS_LIMIT)
         raw, h = core.sign_tx(self.key, nonce=nonce, gas_price=price, gas=gas, to=call["to"],
                               value=int(call["value"], 16), data=call["data"])
-        self.s.db.execute("INSERT INTO txs(wallet,deal,kind,nonce,dst,data,value,gas,gas_price,pre_qty,bnb_usd,state,hashes,raws,sent,first)"
-                          " VALUES(?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?,?)",
-                          (self.me, deal, kind, nonce, call["to"], call["data"], str(int(call["value"], 16)), gas, price, str(pre), usd,
-                           json.dumps([h]), json.dumps([raw]), now, now))
+        with self.s.tx():
+            self.s.put("pre_bnb", had)
+            self.s.db.execute("INSERT INTO txs(wallet,deal,kind,nonce,dst,data,value,gas,gas_price,pre_qty,bnb_usd,state,hashes,raws,sent,first)"
+                              " VALUES(?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?,?)",
+                              (self.me, deal, kind, nonce, call["to"], call["data"], str(int(call["value"], 16)), gas, price, str(pre), usd,
+                               json.dumps([h]), json.dumps([raw]), now, now))
         log(f"{kind}: сделка {deal}, nonce {nonce}, {h}")
         self.c.send(raw, everywhere=False)
 
@@ -629,9 +687,11 @@ class Copier:
         for i, h in enumerate(json.loads(t["hashes"])):
             rec = self.c.receipt(h)
             if rec:
+                if self.c.head() < num(rec["blockNumber"]) + CONFIRM:
+                    return False
                 self.finish(t, rec, i)
                 return True
-        if num(self.c.rpc.call("eth_getTransactionCount", [self.me, "latest"])) > t["nonce"]:
+        if self.c.nonce(self.me) > t["nonce"]:
             # Номер занят, а чека нет: узел отстал или кошельком пользовались вручную.
             self.s.db.execute("UPDATE txs SET checks=checks+1 WHERE id=?", (t["id"],))
             if t["checks"] + 1 >= LOST_CHECKS and now - t["first"] > 20:
@@ -655,7 +715,10 @@ class Copier:
         не прошедшая вовремя, заменяется пустым переводом себе: цена уже ушла."""
         cap = int(GAS_MAX_GWEI * 1e9)
         price = min(max(t["gas_price"] * 13 // 10, self.gas_price()), cap)
-        if price <= t["gas_price"]:
+        poor = t["kind"] != "buy" and self.c.bnb(self.me) < t["gas"] * price
+        if poor:
+            log(f"{t['kind']}: на комиссию не хватает BNB — пополните кошелёк")
+        if poor or price <= t["gas_price"]:
             self.c.send(json.loads(t["raws"])[-1], everywhere=True)
             self.s.db.execute("UPDATE txs SET sent=? WHERE id=?", (now, t["id"]))
             return
@@ -673,21 +736,42 @@ class Copier:
         ok, block = rec["status"] == "0x1", int(rec["blockNumber"], 16)
         cancelled = t["kind"] == "buy" and which > 0
         fee = int(rec["gasUsed"], 16) * int(rec["effectiveGasPrice"], 16)
-        usd, wei = t["bnb_usd"], self.c.bnb(self.me, block) - self.c.bnb(self.me, block - 1)
-        have = self.c.balance(d["token"], self.me, block)
+        usd, pre = t["bnb_usd"], int(t["pre_qty"])
+        self.c.floor = max(self.c.floor, block)
+        old = self.clock() - t["first"] > HIST_SEC
+        try:
+            wei = self.c.bnb(self.me, block) - self.c.bnb(self.me, block - 1)
+        except RpcError:
+            if not old:
+                raise
+            # После простоя узлы прошлых остатков уже не помнят. В полёте одна транзакция: между
+            # остатком, записанным вместе с ней, и нынешним — только она.
+            wei = self.c.bnb(self.me) - int(self.s.meta("pre_bnb") or 0)
+            log(f"сделка {d['id']}: сумма — по нынешнему остатку")
+        broken = False
+        try:
+            have = self.c.balance(d["token"], self.me, block)
+        except RpcRevert:                # остаток монеты не читается: ждать нечего, остальные сделки важнее
+            have, broken = pre if t["kind"] == "buy" else 0, True
+        except RpcError:
+            if not old:
+                raise
+            have = self.c.balance(d["token"], self.me)
         with self.s.tx():
             self.s.db.execute("UPDATE txs SET state=? WHERE id=?", ("ok" if ok else "fail", t["id"]))
             if t["kind"] == "sell" and ok:
                 self.s.deal(d["id"], got_usd=d["got_usd"] + max(0, wei + fee) / WEI * usd, cost_usd=d["cost_usd"] + fee / WEI * usd)
-                self.sold(d, int(t["pre_qty"]) - have)
+                self.sold(d, pre - have)
             else:
                 self.s.deal(d["id"], cost_usd=d["cost_usd"] + max(fee, -wei) / WEI * usd)
             if t["kind"] == "approve":
                 self.s.deal(d["id"], approved=1)      # заранее — одна попытка; дальше разрешение проверит продажа
             if t["kind"] != "buy" and not ok:
-                self.later(d, f"{t['kind']} не прошла в сети")
-            if t["kind"] == "buy":
-                self.bought(d, max(0, have - int(t["pre_qty"])) if ok and not cancelled else 0,
+                self.later(d, f"{t['kind']} не прошла в сети", paid=True)
+            if t["kind"] == "buy" and broken and ok and not cancelled:
+                self.close(d["id"], "куплено, но контракт монеты сломан: остаток не читается")
+            elif t["kind"] == "buy":
+                self.bought(d, max(0, have - pre) if ok and not cancelled else 0,
                             "покупка не успела" if cancelled else "покупка не прошла в сети")
 
     def bought(self, d: sqlite3.Row, got: int, why: str) -> None:
@@ -713,7 +797,10 @@ class Copier:
     def lost(self, t: sqlite3.Row) -> None:
         """Нашей транзакции в сети нет, а номер занят другой. Верим кошельку."""
         d = self.s.q("SELECT * FROM deals WHERE id=?", t["deal"])[0]
-        have = self.c.balance(d["token"], self.me)
+        try:
+            have = self.c.balance(d["token"], self.me)
+        except RpcRevert:
+            have = 0
         with self.s.tx():
             self.s.db.execute("UPDATE txs SET state='lost' WHERE id=?", (t["id"],))
             if t["kind"] == "buy":
@@ -819,7 +906,7 @@ class Copier:
 
     def approve(self, d: sqlite3.Row, r: Route, amount: int) -> None:
         """Разрешение роутеру — ровно на то, что продаём."""
-        self.submit(d["id"], "approve", approve_call(d["token"], self.me, spender(r), amount), 150000, 0)
+        self.submit(d["id"], "approve", approve_call(d["token"], self.me, spender(r), amount), 500_000, 0)
 
     def sell(self, d: sqlite3.Row) -> None:
         amount, have = self.amount(d)
@@ -843,18 +930,23 @@ class Copier:
         if out < floor:                    # цена ушла, пока собирались: снова ждём без убытка
             self.s.deal(d["id"], state=OPEN, tries=0, next_try=0)
             return
-        allowed = num(self.c.rpc.call("eth_call", [{"to": d["token"], "data": call_data(
-            "allowance(address,address)", self.me, spender(r))}, "latest"]))
-        if allowed < part:
+        allowed = num(self.c.latest("eth_call", [{"to": d["token"], "data": call_data(
+            "allowance(address,address)", self.me, spender(r))}]))
+        gave = self.s.one("SELECT COUNT(*) FROM txs WHERE deal=? AND kind='approve' AND state='ok'", d["id"])
+        if allowed < part and gave < APPROVES * (1 + d["tries"]):     # монета врёт про разрешение — не платим за него вечно
             self.approve(d, r, part)
             return
         slip = min(50.0, self.s.get("sell_slippage_pct") + 5 * d["tries"])
         self.s.deal(d["id"], route=json.dumps(r), qty=str(amount), tries=d["tries"] + 1, next_try=self.clock() + 2)
         self.submit(d["id"], "sell", sell_call(r, d["token"], self.me, part, max(floor, int(out * (1 - slip / 100)))), gas * 3 // 2 + 50000, have)
 
-    def later(self, d: sqlite3.Row, why: str) -> None:
-        """Повторяем, пока не продадим: 2, 4, 8 … до 600 секунд."""
-        self.s.deal(d["id"], mark_usd=0, tries=d["tries"] + 1, next_try=self.clock() + min(600, 2 ** min(d["tries"] + 1, 10)))
+    def later(self, d: sqlite3.Row, why: str, paid: bool = False) -> None:
+        """Повторяем, пока не продадим: 2, 4, 8 … до 600 секунд. Отказы в сети стоят комиссии
+        (paid): после пятого подряд — реже, до 6 часов, иначе повторы съедят BNB остальных монет."""
+        n = d["tries"] + 1
+        fails = self.s.one("SELECT COUNT(*) FROM txs WHERE deal=? AND kind<>'buy' AND state='fail'", d["id"]) if paid else 0
+        wait = min(600, 2 ** min(n, 10)) if fails <= 5 else min(21600, 600 * 2 ** min(fails - 5, 6))
+        self.s.deal(d["id"], mark_usd=0, tries=n, next_try=self.clock() + wait)
         log(f"{d['token']}: {why}, повторим")
 
     def even(self, d: sqlite3.Row, gas: int) -> int:
@@ -884,7 +976,7 @@ class Copier:
         head = self.c.head() - 3
         bals = self.c.rpc.many([("eth_call", [bal_call(d["token"], d["leader"]), hex(head)]) for d in rows])
         for d, raw in zip(rows, bals, strict=True):
-            if isinstance(raw, RpcRevert):
+            if isinstance(raw, RpcRevert) or raw == "0x":      # контракт монеты сломан — остальные проверяем
                 continue
             now = num(raw)
             was, since = int(d["his_bal"] or -1), d["his_block"] or d["sig_block"]
@@ -919,9 +1011,17 @@ class Copier:
         i = int(self.s.meta("mark") or 0)
         d = next((x for x in rows if x["id"] > i), rows[0])
         self.s.put("mark", d["id"])
-        amount, _ = self.amount(d)
-        found = self.quote_sell(d, amount) if amount else None
+        found = None
+        with contextlib.suppress(RpcRevert):      # контракт монеты сломан — за неё ничего не дадут
+            amount, _ = self.amount(d)
+            found = self.quote_sell(d, amount) if amount else None
         self.s.deal(d["id"], mark_usd=found[1] / WEI * self.c.bnb_usd() if found else 0)
+
+    def trouble(self, d: sqlite3.Row, e: Exception) -> None:
+        """Сеть отказала на этой монете: 1, 2, 4 … 60 с паузы, проскальзывание не растёт."""
+        n = self._bad[d["id"]] = self._bad.get(d["id"], 0) + 1
+        self.s.deal(d["id"], next_try=self.clock() + min(60, 2 ** min(n - 1, 6)))
+        log(f"{d['token']}: {e}")
 
     # — один шаг —
     def step(self) -> None:
@@ -938,17 +1038,25 @@ class Copier:
             try:
                 self.sell(d)
             except (RpcError, RpcRevert) as e:       # беда с одной монетой не держит остальные
-                self.s.deal(d["id"], next_try=now + 2)
-                log(f"{d['token']}: {e}")
+                self.trouble(d, e)
+            else:
+                self._bad.pop(d["id"], None)
             if self.s.one("SELECT 1 FROM txs WHERE state='pending'"):
                 return
-        for d in self.s.q("SELECT * FROM deals WHERE state='BUYING' ORDER BY id"):
+        for d in self.s.q("SELECT * FROM deals WHERE state='BUYING' AND next_try<=? ORDER BY id", now):
             if self.s.one("SELECT 1 FROM deals WHERE token=? AND state='SELLING'", d["token"]) and self.fresh(d["sig_ts"]):
                 continue                   # сначала продать старое: иначе не разобрать, где чьё
-            self.buy(d)
+            try:
+                self.buy(d)
+            except (RpcError, RpcRevert) as e:
+                self.trouble(d, e)
+                continue
             return
-        for d in self.s.q("SELECT * FROM deals WHERE state='OPEN' AND approved=0 LIMIT 1"):
-            self.approve(d, json.loads(d["route"]), self.amount(d)[0])      # заранее: продажа — одной транзакцией
+        for d in self.s.q("SELECT * FROM deals WHERE state='OPEN' AND approved=0 AND next_try<=? LIMIT 1", now):
+            try:
+                self.approve(d, json.loads(d["route"]), self.amount(d)[0])      # заранее: продажа — одной транзакцией
+            except (RpcError, RpcRevert) as e:
+                self.trouble(d, e)
             return
         if now >= self._moved:
             self._moved = now + MOVED_SEC
@@ -971,6 +1079,14 @@ def clean_name(raw: Any) -> str:
         return ""
     b = b[64:64 + int.from_bytes(b[32:64], "big")] if len(b) > 32 else b
     return "".join(c for c in b[:200].decode("utf-8", "ignore") if c.isalnum() or c in "$_-.")[:16]
+
+
+def notify(env: dict[str, str]) -> None:
+    """«Жив» для systemd (WatchdogSec): главный цикл завис на чём угодно — служба перезапустится."""
+    path = env.get("NOTIFY_SOCKET")
+    if path:
+        with contextlib.suppress(OSError), socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as c:
+            c.sendto(b"WATCHDOG=1", "\0" + path[1:] if path[0] == "@" else path)
 
 
 class Bell(threading.Thread):
@@ -1200,7 +1316,8 @@ def serve(path: str, env: dict[str, str]) -> None:
     while key is None:                       # без ключа — ни одного запроса в сеть
         s.put("beat", time.time())
         log("ключа нет — жду (sudo bash tools/bsccopy-install.sh key)")
-        time.sleep(300)
+        notify(env)
+        time.sleep(60)
         key = load_key(env)
     chain = Chain(Rpc(SIM_URLS), LOG_URLS, FAR_URLS, SEND_URLS)
     c, ring = Copier(s, chain, key), threading.Event()
@@ -1223,6 +1340,10 @@ def serve(path: str, env: dict[str, str]) -> None:
         except (RpcError, RpcRevert) as e:
             log(f"сеть: {e}")
             time.sleep(1)
+        except Exception as e:  # noqa: BLE001 — всё решённое на диске: следующий шаг начнёт с него
+            log(f"сбой: {type(e).__name__} {traceback.extract_tb(e.__traceback__)[-1].lineno}")
+            time.sleep(5)
+        notify(env)
         ring.wait(0.3)
         ring.clear()
 
@@ -1243,5 +1364,5 @@ def main(argv: Sequence[str]) -> int:
     return 0
 
 
-if __name__ == "__main__":
+if __name__ == "__main__":  # pragma: no cover
     sys.exit(main(sys.argv[1:]))

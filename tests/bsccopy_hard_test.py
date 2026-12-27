@@ -1,0 +1,1070 @@
+#!/usr/bin/env python3
+"""Копирование спота на BSC: ревизия 27.12.2026 до уровня карточки халвинга.
+
+Враждебные монеты и узлы, мусор на входе, случайные сценарии с проверкой денег до
+цента и правила самого кода. Сеть подменена (tests/bsccopy_test.py: Node)."""
+from __future__ import annotations
+
+import ast
+import contextlib
+import io
+import json
+import os
+import queue
+import random
+import re
+import socket
+import sys
+import tempfile
+import threading
+import unittest
+from collections.abc import Iterator
+from typing import Any
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path[:0] = [os.path.join(ROOT, "tests"), os.path.join(ROOT, "tools")]
+import bsccopy_core as core  # noqa: E402
+import bsccopy_live as live  # noqa: E402
+from bsccopy_test import (  # noqa: E402
+    COIN,
+    COIN2,
+    COIN3,
+    HE,
+    HE2,
+    KEY,
+    ME,
+    POOL,
+    URL,
+    USD,
+    WEI,
+    Case,
+    Down,
+    FakeRpc,
+    Node,
+)
+
+WORK = ("tools/bsccopy_live.py", "tools/bsccopy_core.py")
+
+
+class HostileCoins(Case):
+    """Монету пишет кто угодно: одна сломанная не должна держать остальные."""
+
+    def open_two(self) -> None:
+        self.n.he_buys()
+        self.go()
+        self.n.he_buys(COIN2)
+        self.go()
+        self.assertEqual(self.deals() + self.deals(COIN2), ["OPEN", "OPEN"])
+
+    def test_balance_breaks_right_after_we_bought(self) -> None:
+        for how in ("revert", "gone"):
+            with self.subTest(how):
+                coin = {"revert": COIN, "gone": COIN2}[how]
+                self.n.he_buys(coin)
+                self.n.auto = False
+                self.go(2)
+                self.n.broken[coin] = how
+                self.n.auto = True
+                self.go()
+                self.assertEqual(self.deals(coin), ["CLOSED"])
+                self.assertIn("сломан", self.why(coin))
+        self.n.he_buys(COIN3)
+        self.go()
+        self.n.he_sells(COIN3)
+        self.go()
+        self.assertEqual(self.deals(COIN3), ["CLOSED"])
+        self.assertAlmostEqual(self.s.one("SELECT TOTAL(cost_usd) FROM deals WHERE token<>?", COIN3), 10, delta=0.1)
+
+    def test_balance_breaks_while_selling(self) -> None:
+        self.open_two()
+        self.n.he_sells()
+        self.n.auto = False
+        self.go(2)
+        self.n.broken[COIN] = "revert"
+        self.n.auto = True
+        self.n.he_sells(COIN2)
+        self.go()
+        self.assertEqual(self.deals() + self.deals(COIN2), ["CLOSED", "CLOSED"])
+
+    def test_balance_broken_before_sale_does_not_hold_others(self) -> None:
+        self.open_two()
+        self.n.broken[COIN] = "gone"
+        self.n.he_sells(COIN2)
+        self.go()
+        self.assertEqual(self.deals(COIN2), ["CLOSED"])
+
+    def test_balance_broken_before_approve(self) -> None:
+        self.n.he_buys()
+        with mock.patch.object(self.c, "approve", side_effect=core.RpcRevert("нет")):
+            self.go(20)
+        self.n.he_buys(COIN2)
+        self.go()
+        self.assertEqual(self.deals() + self.deals(COIN2), ["OPEN", "OPEN"])
+
+    def test_his_balance_unreadable_is_not_a_stop(self) -> None:
+        self.n.broken[COIN] = "revert"
+        self.n.he_buys(COIN2)
+        self.n.he_buys()
+        self.go()
+        self.assertEqual(self.deals(COIN2), ["OPEN"])
+        self.assertEqual(self.deals(), ["SKIPPED"])                    # остаток не читается — и сколько купим, не узнать
+
+    def test_liar_about_allowance_is_not_paid_forever(self) -> None:
+        self.n.liar.add(COIN)
+        self.n.he_buys()
+        self.go()
+        self.n.he_sells()
+        self.go(40)
+        self.assertEqual(self.deals(), ["CLOSED"])
+        n = self.s.one("SELECT COUNT(*) FROM txs WHERE kind='approve'")
+        self.assertLessEqual(n, live.APPROVES)
+
+    def test_trap_in_the_network_costs_little(self) -> None:
+        self.n.trap.add(COIN)                                           # проба проходит, настоящая продажа — нет
+        self.n.he_buys()
+        self.go()
+        self.n.he_sells()
+        for _ in range(24):                                              # сутки
+            self.late += 3600
+            self.go(6)
+        fails = self.s.one("SELECT COUNT(*) FROM txs WHERE kind='sell' AND state='fail'")
+        self.assertGreaterEqual(fails, 6)                                # не бросаем
+        self.assertLessEqual(fails, 16)                                  # но и BNB остальных монет не жжём
+        self.n.trap.clear()
+        self.late += 22000
+        self.go()
+        self.assertEqual(self.deals(), ["CLOSED"])
+
+    def test_buy_trouble_does_not_hold_other_buys_or_sales(self) -> None:
+        real = self.c.find_buy
+
+        def find(token: str, value: int, block: int) -> Any:
+            if token == COIN:
+                raise core.RpcError("узлы думают вечно")
+            return real(token, value, block)
+        with mock.patch.object(self.c, "find_buy", side_effect=find) as f:
+            self.n.he_buys()
+            self.n.he_buys(COIN2)
+            self.go(30, blocks=1)
+            self.assertEqual(self.deals(COIN2), ["OPEN"])
+            tries = sum(c.args[0] == COIN for c in f.call_args_list)
+            self.assertLess(tries, 8)                                    # паузы растут
+        self.late += 60
+        self.go()
+        self.assertEqual(self.deals(), ["OPEN"])                         # отказ сети — не отказ от покупки
+        self.assertEqual(self.c._bad.get(1), 5 if tries == 5 else tries)
+
+    def test_network_trouble_does_not_raise_slippage(self) -> None:
+        self.n.he_buys()
+        self.go()
+        self.n.he_sells()
+        with mock.patch.object(self.c, "quote_sell", side_effect=core.RpcError("узлы молчат")):
+            self.go(10)
+        self.assertEqual(self.s.one("SELECT tries FROM deals"), 0)
+        self.late += 60
+        self.go()
+        self.assertEqual((self.deals(), self.c._bad), (["CLOSED"], {}))
+
+    def test_gas_burner_fits_the_network_limit(self) -> None:
+        self.c.submit(1, "sell", live.approve_call(COIN, ME, POOL, 1), 10**9, 0)
+        self.assertEqual(self.s.one("SELECT gas FROM txs"), live.GAS_LIMIT)
+        self.assertLess(live.GAS_LIMIT, 2**24)
+
+
+class Recovery(Case):
+    def test_unreadable_transaction_does_not_stop_sales(self) -> None:
+        self.n.he_buys(COIN2)
+        self.go()
+        live.command(self.s, ["add", HE2])
+        self.n.he_buys(who=HE2)
+        h = next(reversed(self.n.txs))
+        self.n.receipts[h] = {**self.n.receipts[h], "logs": [{"topics": 5}]}
+        self.n.he_sells(COIN2)
+        self.go()
+        self.assertEqual(self.deals(COIN2), ["CLOSED"])
+        self.assertEqual(self.deals(), [])
+        self.go(300, blocks=0)
+        self.assertEqual(self.s.one("SELECT done FROM seen WHERE tx=?", h), 1)      # и вечно её не ждём
+
+    def test_one_leaders_network_trouble_does_not_stop_others(self) -> None:
+        self.n.he_buys(COIN2)
+        self.go()
+        live.command(self.s, ["add", HE2])
+        real = self.c.read
+        with mock.patch.object(self.c, "read", side_effect=lambda r: real(r) if r["leader"] == HE else self.fail_net()):
+            self.n.he_buys(who=HE2)
+            self.n.he_sells(COIN2)
+            self.go()
+        self.assertEqual(self.deals(COIN2), ["CLOSED"])
+        self.go()
+        self.assertEqual(self.deals(), ["OPEN"])
+
+    @staticmethod
+    def fail_net() -> None:
+        raise core.RpcError("узлы не помнят")
+
+    def test_long_outage_with_transaction_in_flight(self) -> None:
+        """Служба лежала, прошлых остатков узлы уже не помнят: сделка всё равно закрывается, сумма — верная."""
+        self.n.he_buys()
+        self.go()
+        self.n.rate[COIN] /= 2
+        self.n.he_sells()
+        with mock.patch.object(self.c, "settle", side_effect=Down), contextlib.suppress(Down):
+            self.go()
+        self.assertEqual(self.s.one("SELECT COUNT(*) FROM txs WHERE state='pending'"), 0)
+        self.c.sell(self.s.q("SELECT * FROM deals")[0])
+        self.n.tick(200)
+        self.n.memory = 128
+        self.boot()
+        self.go(2)
+        self.assertEqual(self.deals(), ["SELLING"])                      # сначала ждём узел, который помнит
+        self.late += live.HIST_SEC + 1
+        self.go()
+        self.assertEqual(self.deals(), ["CLOSED"])
+        self.assertAlmostEqual(self.s.one("SELECT got_usd FROM deals"), 10, delta=0.1)
+
+    def test_transaction_is_final_only_two_blocks_deep(self) -> None:
+        self.n.he_buys()
+        self.go(1, blocks=1)
+        while not self.n.mined:
+            self.n.tick()
+        self.c.step()
+        self.assertEqual(self.deals(), ["BUYING"])
+        self.n.tick(live.CONFIRM)
+        self.c.step()
+        self.assertEqual(self.deals(), ["OPEN"])
+
+    def test_no_bnb_for_fee_does_not_raise_the_price(self) -> None:
+        self.n.he_buys()
+        self.go()
+        self.n.auto = False
+        self.n.he_sells()
+        self.go(3)
+        self.n.st["bnb"][ME] = 1000
+        for _ in range(20):
+            self.late += 16
+            self.go(1)
+        self.assertEqual(self.s.one("SELECT gas_price FROM txs WHERE state='pending'"), self.c.gas_price())
+        self.assertIn("пополните кошелёк", self.out.getvalue())
+        self.n.st["bnb"][ME] = WEI
+        self.n.auto = True
+        self.go()
+        self.assertEqual(self.deals(), ["CLOSED"])
+
+    def test_lagging_node_after_our_transaction(self) -> None:
+        self.n.he_buys()
+        self.go()
+        self.assertGreater(self.c.c.floor, 0)
+        self.c.c.floor = self.n.block + 100
+        for ask in (lambda: self.c.c.balance(COIN, ME), lambda: self.c.c.bnb(ME), lambda: self.c.c.nonce(ME),
+                    lambda: self.c.c.simulate(ME, [[live.bal_call(COIN, ME)]], 0)):
+            with self.assertRaisesRegex(core.RpcError, "отстал"):
+                ask()
+
+    def test_outage_after_buy(self) -> None:
+        self.n.he_buys()
+        self.go(1, blocks=1)
+        self.n.tick(200)
+        self.n.memory = 128
+        self.late += live.HIST_SEC + 1
+        self.boot()
+        self.go()
+        self.assertEqual(self.deals(), ["OPEN"])
+        self.assertEqual(int(self.s.one("SELECT qty FROM deals")), self.n.bal(COIN, ME))
+        self.assertAlmostEqual(self.s.one("SELECT cost_usd FROM deals"), 5, delta=0.1)
+
+    def test_two_transactions_of_a_stuck_leader_keep_order(self) -> None:
+        self.n.he_buys()
+        self.n.he_sells()
+        with mock.patch.object(self.c, "read", side_effect=core.RpcError("нет")) as r:
+            self.c.poll()
+            r.reset_mock()
+            self.c.digest()
+        self.assertEqual(r.call_count, 1)
+        self.go()
+        self.assertEqual(self.n.bal(COIN, ME), 0)
+
+    def test_sale_heard_before_the_buy(self) -> None:
+        """WebSocket принёс продажу раньше покупки (узел отдал блоки не по порядку): не покупаем."""
+        buy, sell = self.n.he_buys(), self.n.he_sells()
+        at = {h: int(self.n.receipts[h]["blockNumber"], 16) for h in (buy, sell)}
+        self.c.enqueue([(HE, sell, at[sell], 0)])
+        self.c.digest()
+        self.c.enqueue([(HE, buy, at[buy], 0)])
+        self.c.digest()
+        self.assertEqual((self.deals(), self.why()), (["SKIPPED"], "он уже продаёт"))
+
+    def test_new_buy_waits_for_the_old_sale(self) -> None:
+        self.n.he_buys()
+        self.go()
+        self.n.he_sells(part=0.5)
+        self.n.stuck.add(COIN)
+        self.go(3)
+        self.n.he_buys()
+        self.go(3)
+        self.assertEqual(self.deals(), ["SELLING", "BUYING"])
+        self.n.stuck.clear()
+        self.late += 60
+        self.go()
+        self.assertEqual(self.deals(), ["CLOSED", "OPEN"])
+
+    def test_balance_of_our_block_is_waited_for(self) -> None:
+        self.n.he_buys()
+        self.go(1, blocks=1)
+        real = self.c.c.balance
+        with mock.patch.object(self.c.c, "balance", side_effect=lambda t, w, b=None: self.fail_net() if b else real(t, w)):
+            self.go(5)
+            self.assertEqual(self.deals(), ["BUYING"])
+        self.go()
+        self.assertEqual(self.deals(), ["OPEN"])
+
+    def test_lost_sale_is_tried_again(self) -> None:
+        self.n.he_buys()
+        self.go()
+        self.n.auto = False
+        self.n.he_sells()
+        self.go(2)
+        self.c.lost(self.s.q("SELECT * FROM txs WHERE state='pending'")[0])
+        self.assertEqual(self.deals(), ["SELLING"])
+        self.n.pool.clear()
+        self.s.db.execute("DELETE FROM txs WHERE state='lost'")              # номер в подменённой сети никто не занял
+        self.n.auto = True
+        self.late += 10
+        self.go()
+        self.assertEqual(self.deals(), ["CLOSED"])
+
+    def test_refusal_of_a_node_is_logged(self) -> None:
+        with mock.patch.object(self.c.c.sender, "at", side_effect=[core.RpcError("insufficient funds"), core.RpcError("already known")]):
+            self.c.c.send("0x", everywhere=False)
+            self.c.c.send("0x", everywhere=False)
+        self.assertEqual(self.out.getvalue().count("не принял"), 1)
+
+    def test_nonce_behind_ours(self) -> None:
+        self.n.he_buys()
+        self.go()
+        with mock.patch.object(self.c.c, "account", return_value=(0, WEI)), self.assertRaisesRegex(core.RpcError, "старый nonce"):
+            self.c.submit(1, "sell", live.approve_call(COIN, ME, POOL, 1), 1, 0)
+
+    def test_receipt_seen_only_by_a_far_node(self) -> None:
+        """Номер занят, свой узел чека не даёт: спросили все — чек нашёлся, сделка учтена, а не потеряна."""
+        self.n.he_buys()
+        self.go(1, blocks=1)
+        self.n.tick(4)
+        real = self.c.c.receipt
+        with mock.patch.object(self.c.c, "receipt", side_effect=lambda h, everywhere=False: real(h) if everywhere else None):
+            self.go(12)
+            self.late += 30
+            self.go(3)
+        self.assertEqual(self.deals(), ["OPEN"])
+        self.assertAlmostEqual(self.s.one("SELECT cost_usd FROM deals"), 5, delta=0.1)
+
+    def test_lost_buy_that_did_arrive(self) -> None:
+        self.n.he_buys()
+        self.n.auto = False
+        self.go(2)
+        t = self.s.q("SELECT * FROM txs")[0]
+        self.n.add(self.n.st, COIN, ME, 777)
+        self.c.lost(t)
+        self.assertEqual((self.deals(), self.s.one("SELECT qty FROM deals"), self.s.one("SELECT cost_usd FROM deals")), (["OPEN"], "777", 5.0))
+
+    def test_second_move_while_selling_changes_nothing(self) -> None:
+        self.n.he_buys()
+        self.go()
+        self.n.he_sells(part=0.5)
+        self.n.auto = False
+        self.go(3)
+        self.n.he_moves()
+        self.go(3)
+        self.assertEqual([tuple(r) for r in self.s.q("SELECT state,moved FROM deals")], [("SELLING", 0)])
+        self.n.auto = True
+        self.go()
+        self.assertEqual(self.deals(), ["CLOSED"])
+
+    def test_moved_coin_trouble(self) -> None:
+        self.n.he_buys()
+        self.go()
+        self.n.he_moves()
+        self.go(2)
+        self.n.broken[COIN] = "revert"
+        self.c.moved()
+        self.assertEqual(self.deals(), ["OPEN"])
+        self.assertIn("reverted", self.out.getvalue())
+
+    def test_sale_through_another_venue(self) -> None:
+        """Прежний маршрут умер, на новом два пути: берём тот, где дадут больше."""
+        self.n.portal.discard(COIN)
+        self.n.he_buys()
+        self.go()
+        d = dict(self.s.q("SELECT * FROM deals")[0])
+        d["route"] = None
+        r = self.c.quote_sell(d, self.n.bal(COIN, ME))  # type: ignore[arg-type]
+        self.assertEqual(r and r[0]["k"], "v2")
+        rows = [[{"status": "0x1", "returnData": hex(v), "gasUsed": "0x1"} for v in (0, 0, 0, out)] for out in (5, 9, 7)]
+        with mock.patch.object(live, "routes", return_value=[[{"k": "v2", "path": [live.WBNB, x]} for x in (COIN, COIN2, COIN3)]]), \
+                mock.patch.object(self.c.c, "simulate", return_value=rows):
+            r = self.c.quote_sell(d, 5)  # type: ignore[arg-type]
+        self.assertEqual(r and (r[0]["path"][1], r[1]), (COIN2, 9))
+        rows = [[{"status": "0x1", "returnData": hex(v), "gasUsed": "0x1"} for v in (1, 0, out)] for out in (5, 9, 7)]
+        with mock.patch.object(live, "routes", return_value=[[{"k": "v2", "path": [live.WBNB, x]} for x in (COIN, COIN2, COIN3)]]), \
+                mock.patch.object(self.c.c, "simulate", return_value=rows):
+            b = self.c.find_buy(COIN, 5, 1)
+        self.assertEqual(b and (b[0]["path"][1], b[1]), (COIN2, 8))
+
+    def test_status_text(self) -> None:
+        self.n.he_buys()
+        self.go()
+        text = live.command(self.s, ["status"])
+        self.assertIn(COIN + " OPEN −5.0", text)
+        self.assertIn("открыто 1", text)
+
+    def test_lost_with_broken_coin(self) -> None:
+        self.n.he_buys()
+        self.n.auto = False
+        self.go(2)
+        t = self.s.q("SELECT * FROM txs")[0]
+        self.n.broken[COIN] = "revert"
+        self.c.lost(t)
+        self.assertEqual(self.deals(), ["SKIPPED"])
+
+    def test_cancelled_after_he_sold(self) -> None:
+        self.n.he_buys()
+        self.n.auto = False
+        self.go(2)
+        self.n.he_sells()
+        self.go(1)
+        self.assertEqual(self.deals(), ["SELLING"])
+        self.late += 20
+        self.go(2)
+        self.n.auto = True
+        self.go()
+        self.assertEqual((self.deals(), self.n.bal(COIN, ME)), (["CLOSED"], 0))
+        self.assertIn("не успела", self.why())
+
+    def test_price_cap_of_fee_only_repeats(self) -> None:
+        self.n.he_buys()
+        self.go()
+        self.n.auto = False
+        self.n.he_sells()
+        self.go(2)
+        for _ in range(40):
+            self.late += 16
+            self.go(1)
+        self.assertEqual(self.s.one("SELECT gas_price FROM txs WHERE state='pending'"), int(live.GAS_MAX_GWEI * 1e9))
+        n = len(json.loads(self.s.one("SELECT raws FROM txs WHERE state='pending'")))
+        self.assertLess(n, 20)
+
+    def test_empty_wallet_and_small_paths(self) -> None:
+        self.n.he_buys()
+        self.go()
+        self.n.st["tok"][COIN, ME] = 0                                  # продали руками
+        self.n.he_sells()
+        for _ in range(8):
+            self.late += 100
+            self.go(1)
+        self.assertEqual((self.deals(), self.why()), (["CLOSED"], "монет в кошельке уже нет"))
+        self.c.watch()
+        self.c.mark()
+        self.assertIsNone(self.s.one("SELECT 1 FROM deals WHERE state='OPEN'"))
+
+    def test_watch_skips_coin_that_does_not_answer(self) -> None:
+        self.n.he_buys()
+        self.go()
+        self.n.he_buys(COIN2)
+        self.go()
+        for how in ("revert", "gone"):
+            self.n.broken[COIN] = how
+            for _ in range(6):
+                self.c.watch()
+            self.assertEqual(self.deals(), ["OPEN"])
+        self.n.nologs = True                                            # другую монету он продал, журнал молчит
+        self.n.he_sells(COIN2)
+        self.n.tick(10)
+        for _ in range(6):
+            self.c.watch()
+        self.assertEqual(self.deals(COIN2), ["SELLING"])
+
+    def test_no_price_of_his_no_buy(self) -> None:
+        self.n.tx_of_his({"from": HE, "to": POOL}, [self.n.lg(COIN2, HE, POOL, 5), self.n.lg(COIN, POOL, HE, 10**24)])
+        self.n.add(self.n.st, COIN, HE, 10**24)
+        self.n.save()
+        self.go()
+        self.assertEqual((self.deals(), self.why()), (["SKIPPED"], "не видно его цены"))
+
+
+class Money(unittest.TestCase):
+    """Случайная жизнь: покупки, продажи, переводы, сбои узлов, перезапуски, зависшие транзакции."""
+
+    with open(os.path.join(ROOT, "tests", "fixtures", "bsccopy_tab.json"), encoding="utf-8") as _f:
+        SAMPLE = json.load(_f)
+    SEEDS = int(os.environ.get("BSCCOPY_SEEDS", "25"))
+
+    def life(self, seed: int) -> None:
+        rnd = random.Random(seed)
+        w = Case()
+        w.setUp()
+        try:
+            n = w.n
+            start, coins = n.st["bnb"][ME], [COIN, COIN2, COIN3]
+            live.command(w.s, ["add", HE2])
+            for _ in range(40):
+                coin, who, act = rnd.choice(coins), rnd.choice([HE, HE2]), rnd.random()
+                held = n.bal(coin, who) > 0
+                if act < 0.35:
+                    n.he_buys(coin, rnd.choice([0.01, 0.5, 20]), who)
+                elif act < 0.6 and held:
+                    n.he_sells(coin, rnd.choice([0.1, 0.5, 1]), who)
+                elif act < 0.65 and held:
+                    n.he_moves(coin, who)
+                elif act < 0.75:
+                    n.rate[coin] *= rnd.choice([0.5, 0.9, 1.1, 2])
+                elif act < 0.8:
+                    w.boot()
+                n.auto, n.nologs, n.down = rnd.random() > 0.15, rnd.random() < 0.1, rnd.random() < 0.05
+                w.late += rnd.choice([0, 0, 1, 20])
+                w.go(rnd.randint(1, 6), rnd.randint(1, 6))
+                self.check(w)
+            n.auto, n.nologs, n.down = True, False, False
+            for coin in coins:
+                for who in (HE, HE2):
+                    if n.bal(coin, who):
+                        n.he_sells(coin, 1, who)
+            w.late += 700                                                  # пропущенные покупки устарели
+            for _ in range(12):
+                w.late += 61
+                w.go(8)
+            self.check(w)
+            left = [tuple(r) for r in w.s.q("SELECT id,state,moved,reason FROM deals WHERE state IN ('BUYING','SELLING') OR (state='OPEN' AND moved=0)")]
+            self.assertEqual(left, [], f"зерно {seed}: он вышел, а мы нет")
+            # Деньги: сколько BNB ушло из кошелька, столько и в итоге сделок.
+            row = w.s.q("SELECT TOTAL(got_usd-cost_usd) FROM deals")[0][0]
+            self.assertAlmostEqual(row, (n.st["bnb"][ME] - start) / WEI * USD, delta=0.02, msg=f"зерно {seed}")
+        finally:
+            w.doCleanups()
+
+    def same_shape(self, got: Any, want: Any, at: str) -> None:
+        """Тип в тип, как в образце вкладки: приложение отвергает ответ целиком, если хоть одно поле не то."""
+        if isinstance(want, dict):
+            self.assertEqual(set(got), set(want), at)
+            for k in want:
+                self.same_shape(got[k], want[k], f"{at}.{k}")
+        elif isinstance(want, list):
+            self.assertIsInstance(got, list, at)
+            for x in got:
+                self.same_shape(x, want[0], at + "[]")
+        elif isinstance(want, (str, bool)):
+            self.assertIs(type(got), type(want), at)
+        else:
+            self.assertIn(type(got), (int, float), at)
+
+    def check(self, w: Case) -> None:
+        snap = json.loads(json.dumps(live.snapshot(w.s), allow_nan=False))
+        for k in ("bnb", "bnb_usd", "reserve"):                          # до первого круга службы их ещё нет
+            snap[k] = 1 if snap[k] is None else snap[k]
+        self.same_shape(snap, self.SAMPLE, "ответ")
+        self.assertLessEqual(w.s.one("SELECT COUNT(*) FROM txs WHERE state='pending'"), 1)
+        self.assertEqual(w.s.q("SELECT leader,token FROM deals WHERE state IN ('BUYING','OPEN') GROUP BY leader,token HAVING COUNT(*)>1"), [])
+        spent = [int(x["value"], 16) for x in w.n.mined if x["ok"] and int(x["value"], 16)]
+        self.assertTrue(all(v == int(5 / USD * WEI) for v in spent), spent)
+        self.assertEqual(w.s.q("SELECT deal FROM txs WHERE kind='buy' AND state='ok' GROUP BY deal HAVING COUNT(*)>1"), [], "две покупки на одну сделку")
+        nonces = [x["nonce"] for x in w.n.mined]
+        self.assertEqual(nonces, sorted(set(nonces)))
+
+    def test_many_lives(self) -> None:
+        for seed in range(self.SEEDS):
+            with self.subTest(seed):
+                self.life(seed)
+
+
+class HostileNodes(unittest.TestCase):
+    JUNK: tuple[Any, ...] = (None, 0, -1, 1.5, True, "", "0x", "0xzz", "x" * 100, [], {}, [None], [[]], {"a": 1}, {"calls": 5},
+                             [{"calls": [{}]}], {"status": "0x1"}, {"logs": [1]}, "0x" + "f" * 200)
+
+    def setUp(self) -> None:
+        r = contextlib.redirect_stdout(io.StringIO())
+        r.__enter__()
+        self.addCleanup(r.__exit__, None, None, None)
+
+    def test_junk_instead_of_answers(self) -> None:
+        """Любой ответ узла — либо данные, либо RpcError/RpcRevert, и никогда другое падение."""
+        rnd = random.Random(7)
+        node = Node()
+        ch = live.Chain(FakeRpc(node, [URL], node.now), {URL: 500}, {URL: 5000}, [URL], clock=node.now)
+        ch.logs, ch.far, ch.sender = (FakeRpc(node, [URL], node.now) for _ in range(3))
+        call = live.bal_call(COIN, ME)
+        asks = [ch.bnb_usd, lambda: ch.simulate(ME, [[call]], 1), lambda: ch.balance(COIN, ME), lambda: ch.balance(COIN, ME, 5),
+                lambda: ch.bnb(ME), lambda: ch.nonce(ME), ch.head, ch.gas, lambda: ch.moves([HE], 1),
+                lambda: ch.moves([HE], 1, token=COIN, far=True)]
+        n = 0
+        for ask in asks:
+            for _ in range(150):
+                with mock.patch.object(node, "answer", side_effect=lambda _m, _p: rnd.choice(self.JUNK)):
+                    ch._usd = ch._gas = (0, -1e9)
+                    try:
+                        ask()
+                    except (core.RpcError, core.RpcRevert):
+                        n += 1
+        self.assertGreater(n, 1000)
+        with mock.patch.object(node, "answer", side_effect=lambda _m, _p: rnd.choice([{}, {"timestamp": "zz"}])):
+            for _ in range(20):
+                with self.assertRaises(core.RpcError):
+                    ch.details("0x1", 1)
+
+    def test_junk_transactions_never_break_classify(self) -> None:
+        rnd = random.Random(9)
+        words: tuple[Any, ...] = (live.T_TRANSFER, "0x" + core.word(HE), "0x" + core.word(POOL), "", None, 5, "0x")
+        seen = 0
+        for _ in range(3000):
+            logs = [{"address": rnd.choice([COIN, live.WBNB, live.USDT, HE] * 5 + [None]), "data": rnd.choice(["0x" + core.word(rnd.getrandbits(256))] * 9 + ["0x", None]),
+                     "topics": [rnd.choice(words) for _ in range(rnd.randint(0, 4))] if rnd.random() < 0.2
+                     else [live.T_TRANSFER, *rnd.sample([words[1], words[2]], 2)]} for _ in range(rnd.randint(0, 5))]
+            tx = {"from": rnd.choice([HE, ME]), "to": rnd.choice([POOL, COIN, None]), "value": rnd.choice(["0x0", hex(WEI)])}
+            try:
+                out = live.classify(tx, {"status": "0x1", "logs": logs}, HE, lambda: 500.0)
+            except core.ODD:
+                continue
+            for e in out:
+                seen += 1
+                self.assertIn(e["kind"], ("buy", "sell", "transfer"))
+                self.assertNotIn(e["token"], live.BASE)
+                if e["kind"] == "buy":
+                    self.assertTrue(tx["from"] == HE and e["got"] > 0 and (e["rate"] is None or e["rate"] > 0))
+        self.assertGreater(seen, 100)
+        self.assertEqual(live.classify({}, {"status": "0x0"}, HE, lambda: 1.0), [])
+
+    def test_portal_sale_and_stranger_pool(self) -> None:
+        sold = {"address": live.PORTAL.upper().replace("0X", "0x"), "topics": [live.T_SOLD], "data": "0x"}
+        self.assertTrue(live.is_trade({"to": POOL}, {"logs": [sold]}, COIN, HE))
+        self.assertFalse(live.is_trade({"to": POOL}, {"logs": [{**sold, "address": POOL}, {"topics": [], "address": POOL}]}, COIN, HE))
+
+    def test_simulation_shape(self) -> None:
+        node = Node()
+        ch = live.Chain(FakeRpc(node, [URL], node.now), {URL: 1}, {URL: 1}, [URL], clock=node.now)
+        good = {"status": "0x1", "returnData": "0x", "gasUsed": "0x5"}
+        real = node.answer
+        call = live.bal_call(COIN, ME)
+        for calls, ok in (([good], True), ([], False), ([good, good], False), ([{**good, "gasUsed": 5}], False), ([{**good, "returnData": None}], False),
+                          ([{**good, "status": None}], False), ([{"status": "0x1"}], False)):
+            with self.subTest(calls), mock.patch.object(node, "answer", side_effect=lambda m, p, c=calls: [{"calls": c}] if m == "eth_simulateV1" else real(m, p)):
+                if ok:
+                    self.assertEqual(ch.simulate(ME, [[call]], 1), [[good]])
+                    continue
+                with self.assertRaises(core.RpcError):
+                    ch.simulate(ME, [[call]], 1)
+
+        def revert(m: str, p: list[Any]) -> Any:
+            if m == "eth_simulateV1":
+                raise core.RpcRevert("execution reverted")
+            return real(m, p)
+        with mock.patch.object(node, "answer", side_effect=revert), self.assertRaises(core.RpcError):
+            ch.simulate(ME, [[call]], 1)
+
+    def test_dead_node_goes_last(self) -> None:
+        r = core.Rpc(["a", "b"], clock=lambda: 0.0)
+        r.tired("a")
+        self.assertEqual(r.order(), ["b", "a"])
+        with self.assertRaisesRegex(core.RpcError, "узлов нет"):
+            core.Rpc([]).call("m", [])
+
+    def test_absurd_bnb_price(self) -> None:
+        node = Node()
+        ch = live.Chain(FakeRpc(node, [URL], node.now), {URL: 1}, {URL: 1}, [URL], clock=node.now)
+        for p in (0, 5, 10**6):
+            with mock.patch.object(node, "answer", return_value="0x" + core.word(32) + core.word(2) + core.word(WEI) + core.word(p * WEI)), \
+                    self.assertRaisesRegex(core.RpcError, "не похоже"):
+                ch.bnb_usd()
+
+    def test_receipt_everywhere_and_refusals(self) -> None:
+        node = Node()
+        ch = live.Chain(FakeRpc(node, [URL, "https://b.test"], node.now), {URL: 1}, {URL: 1}, [URL], clock=node.now)
+        self.assertIsNone(ch.receipt("0x1", everywhere=True))
+        good = {"status": "0x1", "blockNumber": "0x1", "gasUsed": "0x1", "effectiveGasPrice": "0x1"}
+        for bad in ({"x": 1}, {**good, "status": "0x2"}, {**good, "gasUsed": None}, 5):
+            node.receipts["0x1"] = bad  # type: ignore[assignment]
+            for wide in (True, False):
+                with self.subTest(bad), self.assertRaises(core.RpcError):
+                    ch.receipt("0x1", everywhere=wide)
+        node.receipts["0x1"] = good
+        self.assertEqual(ch.receipt("0x1", everywhere=True), good)
+        node.down = True
+        with self.assertRaises(core.RpcError):
+            ch.receipt("0x1", everywhere=True)
+        node.down = False
+        ch.logs = FakeRpc(node, [URL], node.now)
+        with self.assertRaisesRegex(core.RpcError, "отстал"):
+            ch.moves([HE], node.block + 5)
+
+
+class Wire(unittest.TestCase):
+    """Настоящие сокеты: узел врёт, цедит, шлёт мусор."""
+
+    def http(self, *replies: bytes, slow: float = 0) -> str:
+        srv = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(srv.close)
+        stop = threading.Event()
+        self.addCleanup(stop.set)
+
+        def serve() -> None:
+            with contextlib.suppress(OSError):
+                for x in replies:
+                    c, _ = srv.accept()
+                    with c, contextlib.suppress(OSError):
+                        c.recv(65536)
+                        for i in range(0, len(x), 1 if slow else len(x)):
+                            c.sendall(x[i:i + (1 if slow else len(x))])
+                            if slow and stop.wait(slow):
+                                return
+        threading.Thread(target=serve, daemon=True).start()
+        return f"http://127.0.0.1:{srv.getsockname()[1]}/"
+
+    @staticmethod
+    def page(body: bytes) -> bytes:
+        return b"HTTP/1.1 200 OK\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body
+
+    def test_answers_that_are_not_answers(self) -> None:
+        for body in (b"<html>", b"5", b'{"id":1}', b'{"error":"busy"}', b'{"error":{"message":"limit"}}', b"[" * 100000, b"\xff"):
+            with self.subTest(body[:20]), self.assertRaises(core.RpcError):
+                core.Rpc([self.http(self.page(body))], 2).call("m", [])
+        with self.assertRaises(core.RpcRevert):
+            core.Rpc([self.http(self.page(b'{"error":{"code":3,"message":"no"}}'))], 2).call("m", [])
+        for body in (b'{"error":"no batch"}', b'{"result":1}', b"[]", b"[5]"):
+            with self.subTest(body), self.assertRaises(core.RpcError):
+                core.Rpc([self.http(self.page(body))], 2).many([("m", [])])
+
+    def test_drip_and_flood_are_cut(self) -> None:
+        with self.assertRaisesRegex(core.RpcError, "долгий"):
+            core.Rpc([self.http(self.page(b'{"result":"' + b"x" * 500 + b'"}'), slow=0.01)], 0.1).call("m", [])
+        with mock.patch.object(core, "MAX_REPLY", 100), self.assertRaisesRegex(core.RpcError, "большой"):
+            core.Rpc([self.http(self.page(b'{"result":"' + b"x" * 500 + b'"}'))], 2).call("m", [])
+
+    def test_only_https_outside(self) -> None:
+        with self.assertRaisesRegex(core.RpcError, "https"):
+            core.Rpc(["http://example.test/"]).call("m", [])
+        c = core._dial("https://example.test/x", 1)
+        ctx = getattr(c, "_context")  # noqa: B009
+        self.assertTrue(ctx.check_hostname and ctx.verify_mode)
+
+    def ws(self, *after: bytes, status: bytes = b"101") -> core.Ws:
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+
+        def serve() -> None:
+            import base64
+            import hashlib
+            k = re.search(rb"Key: (\S+)", b.recv(4096))
+            ok = base64.b64encode(hashlib.sha1((k[1] if k else b"") + core._WS_GUID.encode(), usedforsecurity=False).digest())
+            b.sendall(b"HTTP/1.1 " + status + b" X\r\nSec-WebSocket-Accept: " + ok + b"\r\n\r\n")
+            for x in after:
+                b.sendall(x)
+            if after and after[-1] == b"":
+                b.close()
+        threading.Thread(target=serve, daemon=True).start()
+        self.peer = b
+        return core.Ws("wss://x/", lambda _u: a)
+
+    def test_websocket_frames(self) -> None:
+        big = b"y" * 70000
+        w = self.ws(b"\x01\x02ab", b"\x80\x01c", b"\x81\x7e" + (300).to_bytes(2, "big") + b"z" * 300, b"\x81\x7f" + len(big).to_bytes(8, "big") + big)
+        self.assertEqual([w.recv(5), w.recv(5), w.recv(5)], ["abc", "z" * 300, big.decode()])
+        self.assertIsNone(w.recv(0.05))
+        self.peer.sendall(b"\x81\x7e\x00")                                             # кадр оборвался на длине
+        self.assertIsNone(w.recv(0.05))
+        self.peer.sendall(b"\x7e" + b"k" * 126)
+        self.assertEqual(w.recv(5), "k" * 126)
+        w.send(b"q" * 200)
+        self.assertEqual(self.peer.recv(1000)[:2], b"\x81\xfe")
+        w.close()
+
+    def test_websocket_refuses_junk(self) -> None:
+        for bad in (b"\x81\xff" + b"\0" * 12, b"\x81\x7f" + (2**40).to_bytes(8, "big"), b"\x88\x00", b""):
+            with self.subTest(bad), self.assertRaises(OSError):
+                self.ws(bad).recv(5)
+        with self.assertRaises(OSError):
+            self.ws(status=b"403")
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        threading.Thread(target=lambda: b.sendall(b"x" * 100000), daemon=True).start()
+        with self.assertRaises(OSError):
+            core.Ws("wss://x", lambda _u: a)
+        b.close()
+
+    def test_ws_dial_checks_the_certificate(self) -> None:
+        srv = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(srv.close)
+
+        def serve() -> None:
+            c, _ = srv.accept()
+            c.recv(100)
+            c.sendall(b"HTTP/1.1 400\r\n\r\n")
+            c.close()
+        threading.Thread(target=serve, daemon=True).start()
+        with self.assertRaises(OSError):
+            core.ws_dial(f"wss://127.0.0.1:{srv.getsockname()[1]}/")
+        ctx = mock.Mock()
+        with mock.patch.object(core.socket, "create_connection") as conn, mock.patch.object(core.ssl, "create_default_context", return_value=ctx):
+            self.assertIs(core.ws_dial("wss://node.test/"), ctx.wrap_socket.return_value)
+            conn.assert_called_once_with(("node.test", 443), timeout=10)
+            ctx.wrap_socket.assert_called_once_with(conn.return_value, server_hostname="node.test")
+
+    def test_bell_lives_through_everything(self) -> None:
+        q: queue.Queue[Any] = queue.Queue()
+        live.Bell("wss://x", lambda: [], q, threading.Event()).session()            # не за кем следить — и не звоним
+        bell = live.Bell("wss://x", lambda: [HE], q, threading.Event(), dial=mock.Mock(side_effect=ValueError))
+        with mock.patch.object(live.time, "sleep", side_effect=[None, Down]) as nap, contextlib.redirect_stdout(io.StringIO()), \
+                self.assertRaises(Down):
+            bell.run()
+        self.assertEqual(nap.call_count, 2)
+
+        class Quiet:
+            def __init__(self) -> None:
+                self.said: list[int] = []
+
+            def send(self, _d: bytes, op: int = 1) -> None:
+                self.said.append(op)
+
+            def recv(self, _t: float) -> str | None:
+                return None
+
+            def close(self) -> None:
+                self.said.append(-1)
+        quiet = Quiet()
+        with mock.patch.object(core, "Ws", return_value=quiet):
+            live.Bell("wss://x", lambda: [HE], q, threading.Event()).session()
+        self.assertEqual(quiet.said, [1, 1, 9, 9, 9, -1])                              # тишина — пинг, трижды — заново
+
+
+class Crypto(unittest.TestCase):
+    def test_curve_edges(self) -> None:
+        g = core._G
+        minus = (g[0], core._P - g[1])
+        self.assertIsNone(core._add(g, minus))
+        self.assertEqual((core._add(None, g), core._add(g, None)), (g, g))
+        self.assertEqual(core._mul(core.N - 1), minus)
+        self.assertEqual(core._mul(core.N + 5), core._mul(5))
+        with self.assertRaises(ValueError):
+            core._mul(core.N)
+
+    def test_point_outside_the_order_is_retried(self) -> None:
+        real, n = core._mul, 0
+
+        def mul(k: int, p: Any = core._G) -> tuple[int, int]:
+            nonlocal n
+            n += 1
+            return (core.N + 1, 2) if n == 1 else real(k, p)
+        with mock.patch.object(core, "_mul", side_effect=mul):
+            r, _, _ = KEY.sign(b"\1" * 32)
+        self.assertEqual(n, 2)
+        self.assertNotEqual(r, 1)
+
+    def test_signature_verifies_for_random_keys(self) -> None:
+        rnd = random.Random(1)
+        for _ in range(12):
+            k = core.Key(rnd.randbytes(32))
+            z = rnd.getrandbits(256)
+            r, s, odd = k.sign(z.to_bytes(32, "big"))
+            self.assertLessEqual(s, core.N // 2)
+            y = pow(pow(r, 3, core._P) + 7, (core._P + 1) // 4, core._P)              # как восстановит узел
+            point = (r, y if y & 1 == odd else core._P - y)
+            inv = pow(r, -1, core.N)
+            q = core._add(core._mul(s * inv % core.N, point), core._mul(-z * inv % core.N))
+            x, yy = q or (0, 0)
+            self.assertEqual("0x" + core.keccak(x.to_bytes(32, "big") + yy.to_bytes(32, "big"))[12:].hex(), k.address)
+
+    def test_sign_retries_a_bad_number(self) -> None:
+        real, n = core.hmac.digest, 0
+
+        def digest(k: bytes, m: bytes, h: str) -> bytes:
+            nonlocal n
+            n += 1
+            return b"\xff" * 32 if n == 5 else real(k, m, h)                            # k ≥ N — берём следующее
+        with mock.patch.object(core.hmac, "digest", side_effect=digest):
+            r, s, _ = KEY.sign(b"\1" * 32)
+        self.assertTrue(0 < r < core.N and 0 < s <= core.N // 2)
+        self.assertGreater(n, 6)
+
+
+class Service(unittest.TestCase):
+    def setUp(self) -> None:
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.d = d.name
+        self.out = io.StringIO()
+        r = contextlib.redirect_stdout(self.out)
+        r.__enter__()
+        self.addCleanup(r.__exit__, None, None, None)
+
+    @contextlib.contextmanager
+    def notified(self, name: str) -> Iterator[socket.socket]:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            s.bind(name)
+            s.settimeout(1)
+            yield s
+            s.settimeout(0)
+            self.beats = 0
+            with contextlib.suppress(OSError):
+                while s.recv(100) == b"WATCHDOG=1":
+                    self.beats += 1
+
+    def test_serve_runs_survives_and_reports(self) -> None:
+        with open(os.path.join(self.d, "wallet_key"), "w", encoding="ascii") as f:
+            f.write("11" * 32)
+        path = os.path.join(self.d, "x.db")
+        node = Node()
+        s = live.Store(path)
+        self.addCleanup(s.db.close)
+        steps = [None, None, core.RpcError("узлы молчат"), KeyError("секретное"), Down()]
+
+        def chain(*_a: Any) -> live.Chain:
+            ch = real(FakeRpc(node, [URL], node.now), {URL: 500}, {URL: 5000}, [URL], clock=node.now)
+            return ch
+        real = live.Chain
+        with self.notified(os.path.join(self.d, "n")) as n, mock.patch.object(live, "Chain", side_effect=chain), \
+                mock.patch.object(live.Bell, "start") as bells, mock.patch.object(live.time, "sleep") as nap, \
+                mock.patch.object(live.Copier, "step", side_effect=steps), self.assertRaises(Down):
+            live.serve(path, {"CREDENTIALS_DIRECTORY": self.d, "NOTIFY_SOCKET": n.getsockname()})
+        with self.subTest("итог"):
+            self.assertEqual((bells.call_count, [c.args for c in nap.call_args_list]), (2, [(1,), (5,)]))
+            self.assertEqual((s.meta("me"), float(s.meta("bnb") or 0), float(s.meta("bnb_usd") or 0)), (ME, 1.0, USD))
+            self.assertEqual(self.beats, 4)                      # сторож systemd слышит каждый круг, и удачный, и нет
+            text = self.out.getvalue()
+            self.assertIn("сеть: узлы молчат", text)
+            self.assertIn("сбой: KeyError", text)
+            self.assertNotIn("секретное", text)
+
+    def test_key_appears_later(self) -> None:
+        dials: list[Any] = []
+
+        class B:
+            def __init__(self, _u: str, leaders: Any, *_a: Any) -> None:
+                dials.append(leaders())
+
+            def start(self) -> None:
+                pass
+        with mock.patch.object(live, "load_key", side_effect=[None, KEY]), mock.patch.object(live.time, "sleep") as nap, \
+                mock.patch.object(live, "Bell", B), mock.patch.object(live.Copier, "step", side_effect=Down), self.assertRaises(Down):
+            live.serve(os.path.join(self.d, "x.db"), {})
+        nap.assert_called_once_with(60)
+        self.assertEqual(dials, [[], []])
+
+    def test_watchdog(self) -> None:
+        for name, env in ((os.path.join(self.d, "w"), os.path.join(self.d, "w")), ("\0bsccopy-test", "@bsccopy-test")):
+            with self.notified(name) as s:
+                live.notify({"NOTIFY_SOCKET": env})
+                self.assertEqual(s.recv(100), b"WATCHDOG=1")
+        live.notify({})
+        live.notify({"NOTIFY_SOCKET": "/nonexistent/x"})
+
+    def test_main(self) -> None:
+        with mock.patch.dict(os.environ, {"STATE_DIRECTORY": self.d}), mock.patch.object(os, "umask") as um:
+            self.assertEqual(live.main(["add", HE]), 0)
+            um.assert_called_with(0o077)
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(live.main(["купи"]), 1)
+            self.assertIn("команды:", err.getvalue())
+            with mock.patch.object(live, "serve", side_effect=Down) as srv, self.assertRaises(Down):
+                live.main(["serve"])
+            self.assertEqual(srv.call_args.args[0], os.path.join(self.d, "bsccopy.db"))
+            with mock.patch.object(live, "set_key") as sk:
+                self.assertEqual(live.main(["setkey", "/x"]), 0)
+            sk.assert_called_once_with("/x")
+
+    def test_store_rolls_back(self) -> None:
+        s = live.Store(os.path.join(self.d, "x.db"))
+        self.addCleanup(s.db.close)
+        with self.assertRaises(Down), s.tx():
+            s.put("a", 1)
+            raise Down
+        self.assertIsNone(s.meta("a"))
+
+    def test_text_setting(self) -> None:
+        s = live.Store(os.path.join(self.d, "x.db"))
+        self.addCleanup(s.db.close)
+        with self.assertRaises(ValueError):
+            s.set("enabled", "yes")
+        for k, (v, lo, hi, _) in live.SETTINGS.items():                                 # значения по умолчанию — внутри своих пределов
+            if not isinstance(v, bool):
+                self.assertTrue(lo <= v <= hi, k)
+
+
+class Policy(unittest.TestCase):
+    """Правила кода: их не обойти «тихой» правкой."""
+
+    @staticmethod
+    def tree(path: str) -> ast.Module:
+        with open(os.path.join(ROOT, path), encoding="utf-8") as f:
+            return ast.parse(f.read())
+
+    def test_imports_are_on_the_list(self) -> None:
+        allowed = {
+            WORK[0]: {"__future__", "contextlib", "getpass", "json", "os", "pwd", "queue", "re", "socket", "sqlite3", "struct", "sys", "tempfile",
+                      "threading", "time", "traceback", "collections.abc", "typing", "bsccopy_core"},
+            WORK[1]: {"__future__", "base64", "hashlib", "hmac", "http.client", "json", "os", "socket", "ssl", "threading", "time", "unicodedata",
+                      "collections.abc", "typing", "urllib.parse"}}
+        for path, ok in allowed.items():
+            got = {a.name for n in ast.walk(self.tree(path)) if isinstance(n, ast.Import) for a in n.names}
+            got |= {n.module or "" for n in ast.walk(self.tree(path)) if isinstance(n, ast.ImportFrom)}
+            self.assertEqual(got, ok, path)
+
+    def test_no_dangerous_calls(self) -> None:
+        for path in WORK:
+            for n in ast.walk(self.tree(path)):
+                if isinstance(n, ast.Call) and isinstance(n.func, ast.Name):
+                    self.assertNotIn(n.func.id, {"eval", "exec", "compile", "__import__", "globals", "setattr", "delattr"}, f"{path}:{n.lineno}")
+                if isinstance(n, ast.Attribute):
+                    self.assertNotIn(n.attr, {"system", "popen", "CERT_NONE", "_create_unverified_context", "check_hostname", "verify_mode"}, f"{path}:{n.lineno}")
+
+    def test_secret_is_touched_only_where_it_must_be(self) -> None:
+        where = set()
+        for path in WORK:
+            for f in ast.walk(self.tree(path)):
+                if isinstance(f, ast.FunctionDef) and any(isinstance(n, ast.Attribute) and n.attr == "_d" for n in ast.walk(f)):
+                    where.add(f.name)
+        self.assertEqual(where, {"__init__", "sign", "set_key"})
+        for n in ast.walk(self.tree(WORK[0])):                                           # в журнал — ни ключа, ни подписанной транзакции
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "log":
+                names = {x.id for x in ast.walk(n) if isinstance(x, ast.Name)} | {x.attr for x in ast.walk(n) if isinstance(x, ast.Attribute)}
+                self.assertFalse(names & {"raw", "key", "secret", "_d"} - ({"key"} if "address" in names else set()), n.lineno)
+
+    def test_every_address_is_https_and_known(self) -> None:
+        hosts = {"bsc-dataseed2.bnbchain.org", "bsc-dataseed1.ninicoin.io", "bsc-dataseed2.defibit.io", "api.zan.top", "bsc.api.pocket.network",
+                 "bsc-mainnet.gateway.tatum.io", "public-bsc-mainnet.fastnode.io", "bsc.drpc.org", "nodes.sequence.app", "bsc-rpc.publicnode.com",
+                 "bscrpc.pancakeswap.finance"}
+        got = set()
+        for path in WORK:
+            for n in ast.walk(self.tree(path)):
+                if isinstance(n, ast.Constant) and isinstance(n.value, str) and "://" in n.value and " " not in n.value:
+                    self.assertRegex(n.value, r"^(https|wss)://")
+                    got.add(n.value.split("/")[2])
+        self.assertEqual(got, hosts)
+
+    def test_money_goes_only_to_known_contracts(self) -> None:
+        """Подписывается только вызов Portal, роутеров PancakeSwap, approve им же или пустой перевод себе."""
+        for r in [x for g in live.routes(COIN) for x in g]:
+            self.assertIn(live.buy_call(r, COIN, ME, 1, 1)["to"], (live.PORTAL, live.V2_ROUTER, live.SMART_ROUTER))
+            sell = live.sell_call(r, COIN, ME, 1, 1)
+            self.assertEqual((sell["to"], sell["value"]), (live.spender(r), "0x0"))
+        signs = [f.name for f in ast.walk(self.tree(WORK[0])) if isinstance(f, ast.FunctionDef)
+                 and any(isinstance(n, ast.Attribute) and n.attr == "sign_tx" for n in ast.walk(f))]
+        self.assertEqual(signs, ["submit", "replace"])
+        callers = [ast.unparse(n.args[2]) for n in ast.walk(self.tree(WORK[0])) if isinstance(n, ast.Call)
+                   and isinstance(n.func, ast.Attribute) and n.func.attr == "submit"]
+        self.assertEqual(sorted(x.split("(")[0] for x in callers), ["approve_call", "buy_call", "sell_call"])
+        with open(os.path.join(ROOT, WORK[0]), encoding="utf-8") as f:
+            text = f.read()
+        self.assertEqual((live.PORTAL, live.V2_ROUTER, live.SMART_ROUTER), (
+            "0xe2ce6ab80874fa9fa2aae65d277dd6b8e65c9de0", "0x10ed43c718714eb63d5aa57b78b54704e256024e", "0x13f4ea83d0bd40e75c8222255bc855a974568dd4"))
+        self.assertNotIn("transfer(address,uint256)\"", text)                             # вывод монет на чужой адрес не написан вообще
+
+    def test_service_file(self) -> None:
+        with open(os.path.join(ROOT, "deploy", "whale-bsccopy.service"), encoding="utf-8") as f:
+            unit = f.read()
+        for line in ("User=whale-bsccopy", "StateDirectoryMode=0700", "LoadCredential=wallet_key:/etc/whale-bsccopy/wallet_key", "UMask=0077", "LimitCORE=0",
+                     "NoNewPrivileges=yes", "ProtectSystem=strict", "ProtectHome=yes", "CapabilityBoundingSet=", "SystemCallFilter=@system-service",
+                     "MemoryDenyWriteExecute=yes", "WatchdogSec=300", "NotifyAccess=main", "Restart=always"):
+            self.assertIn("\n" + line + "\n", unit)
+        self.assertNotRegex(unit, r"(?i)environment=.*(key|secret|token|phrase)")
+
+
+if __name__ == "__main__":
+    unittest.main()

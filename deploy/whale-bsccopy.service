@@ -22,6 +22,9 @@ Environment=PYTHONDONTWRITEBYTECODE=1
 ExecStart=/usr/bin/python3 -I /opt/whale-bsccopy/bsccopy_live.py serve
 Restart=always
 RestartSec=5
+# Главный цикл отмечается сам; завис — systemd перезапустит (всё решённое — на диске).
+NotifyAccess=main
+WatchdogSec=300
 UMask=0077
 LimitCORE=0
 NoNewPrivileges=yes
@@ -41,6 +44,10 @@ RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
 CapabilityBoundingSet=
 LockPersonality=yes
 MemoryMax=256M

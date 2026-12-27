@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Мутационная проверка копирования спота на BSC: каждая порча кода должна
-уронить tests/bsccopy_test.py. Файлы репозитория не трогаются — порча во
+уронить tests/bsccopy_test.py или tests/bsccopy_hard_test.py. Файлы репозитория не трогаются — порча во
 временной копии. Гоняет CI; одна порча: MUTATE_ONLY="часть имени"."""
 from __future__ import annotations
 
@@ -39,10 +39,10 @@ MUTANTS: list[tuple[str, str, str, str]] = [
     ("плюс сам по себе — выход", LIVE, "WHERE state='OPEN' AND moved=1", "WHERE state='OPEN'"),
     ("рассылка токенов — покупка", LIVE, 'own = net_moves(receipt, who), tx["from"].lower() == who', "own = net_moves(receipt, who), True"),
     ("неудачная его транзакция — сделка", LIVE, 'if receipt["status"] != "0x1":', "if False:"),
-    ("разрешение больше нужного", LIVE, "spender(r), amount), 150000, 0)", "spender(r), 2 * amount), 150000, 0)"),
+    ("разрешение больше нужного", LIVE, "spender(r), amount), 500_000, 0)", "spender(r), 2 * amount), 500_000, 0)"),
     ("нет предела проскальзывания покупки", LIVE, "buy_call(r, d[\"token\"], self.me, value, least)", "buy_call(r, d[\"token\"], self.me, value, 0)"),
     ("нет предела проскальзывания продажи", LIVE, "part, max(floor, int(out * (1 - slip / 100))))", "part, floor)"),
-    ("отправка раньше записи", LIVE, "        usd, price, now = self.c.bnb_usd(), self.gas_price(), self.clock()\n", "        usd, price, now = self.c.bnb_usd(), self.gas_price(), self.clock()\n        self.c.send(core.sign_tx(self.key, nonce=nonce, gas_price=price, gas=gas, to=call['to'], value=int(call['value'], 16), data=call['data'])[0], everywhere=False)\n"),
+    ("отправка раньше записи", LIVE, "        usd, price, now, gas = self.c.bnb_usd(), self.gas_price(), self.clock(), min(gas, GAS_LIMIT)\n", "        usd, price, now, gas = self.c.bnb_usd(), self.gas_price(), self.clock(), min(gas, GAS_LIMIT)\n        self.c.send(core.sign_tx(self.key, nonce=nonce, gas_price=price, gas=gas, to=call['to'], value=int(call['value'], 16), data=call['data'])[0], everywhere=False)\n"),
     ("застрявшая покупка не отменяется", LIVE, 'buy = t["kind"] == "buy"', "buy = False"),
     ("курсор без журнала", LIVE, '        b, hits = self.c.moves(ls, a, far=far)\n', '        self.s.put("cursor", self.c.head())\n        b, hits = self.c.moves(ls, a, far=far)\n'),
     ("остаток не сторожим", LIVE, 'elif d["drops"] >= 3:', "elif False:"),
@@ -50,8 +50,32 @@ MUTANTS: list[tuple[str, str, str, str]] = [
     ("частями не пробуем", LIVE, "else (1, 2, 4):", "else (1,):"),
     ("чужая доля продаётся", LIVE, '(have if total <= int(d["qty"]) else have * int(d["qty"]) // total)', "have"),
     ("одна монета держит остальные", LIVE, "except (RpcError, RpcRevert) as e:       # беда", "except ZeroDivisionError as e:       # беда"),
-    ("отставший узел годится", LIVE, "if num(head) < block:", "if False:"),
+    ("отставший узел годится", LIVE, "if num(head) < max(block, self.floor):", "if False:"),
     ("s в верхней половине", CORE, "if s > N // 2 else (r, s, odd)", "if False else (r, s, odd)"),
+    # Ревизия 27.12.2026.
+    ("сломанная монета после покупки держит всё", LIVE, 'have, broken = pre if t["kind"] == "buy" else 0, True', "raise"),
+    ("нет контракта — ошибка узла", LIVE, 'if raw == "0x":', "if False:"),
+    ("беда покупки держит остальные", LIVE, "                self.trouble(d, e)\n                continue\n", "                raise\n"),
+    ("паузы при отказах сети не растут", LIVE, "min(60, 2 ** min(n - 1, 6))", "0"),
+    ("отказ сети — отказ монеты", LIVE, "                self.trouble(d, e)\n            else:", "                self.later(d, str(e))\n            else:"),
+    ("вечные разрешения вруну", LIVE, "if allowed < part and gave < APPROVES * (1 + d[\"tries\"]):", "if allowed < part:"),
+    ("платные отказы без передышки", LIVE, "if fails <= 5 else", "if True else"),
+    ("газ сверх предела сети", LIVE, "min(gas, GAS_LIMIT)", "gas"),
+    ("чужая битая транзакция держит продажи", LIVE, "        except core.ODD as err:", "        except ZeroDivisionError as err:"),
+    ("беда одного кошелька держит других", LIVE, "except (RpcError, RpcRevert) as err:", "except ZeroDivisionError as err:"),
+    ("простой: ждём старый блок вечно", LIVE, "old = self.clock() - t[\"first\"] > HIST_SEC", "old = False"),
+    ("простой: сумма наугад сразу", LIVE, "old = self.clock() - t[\"first\"] > HIST_SEC", "old = True"),
+    ("простой: остаток до сделки не записан", LIVE, '            self.s.put("pre_bnb", had)\n', ""),
+    ("сделка без подтверждений", LIVE, 'num(rec["blockNumber"]) + CONFIRM', 'num(rec["blockNumber"])'),
+    ("нет BNB — комиссия всё выше", LIVE, 'poor = t["kind"] != "buy" and', "poor = False and"),
+    ("отставший узел после нашей сделки", LIVE, "            head, got = self.rpc.many_at(url, [(\"eth_blockNumber\", []), (method, [*params, \"latest\"])])\n            if num(head) < self.floor:", "            head, got = self.rpc.many_at(url, [(\"eth_blockNumber\", []), (method, [*params, \"latest\"])])\n            if num(head) < 0:"),
+    ("чек любой формы", LIVE, 'if r is not None and not (r["status"]', 'if False and not (r["status"]'),
+    ("симуляция любой формы", LIVE, "if len(calls) != len(b) or not", "if False and not"),
+    ("сбой шага роняет службу", LIVE, "except Exception as e:  # noqa: BLE001 — всё", "except ZeroDivisionError as e:  # noqa: BLE001 — всё"),
+    ("сторож молчит", LIVE, "        notify(env)\n        ring.wait(0.3)", "        ring.wait(0.3)"),
+    ("исчезнувшая монета глушит страховку", LIVE, 'isinstance(raw, RpcRevert) or raw == "0x":      #', "isinstance(raw, RpcRevert):      #"),
+    ("мусор узла — падение", CORE, "            except ODD as e:\n", "            except ZeroDivisionError as e:\n"),
+    ("узел цедит вечно", CORE, " or time.monotonic() > end:", ":"),
     ("вкладка: пускает любого", LIVE, "if uid != self.uid:", "if False:"),
     ("вкладка: меняет любую настройку", LIVE, "a[1] not in PANEL_SETS", "False"),
     ("вкладка: битый запрос роняет", LIVE, "except Exception as e:  # noqa: BLE001 — битый", "except ZeroDivisionError as e:  # noqa: BLE001 — битый"),
@@ -76,10 +100,11 @@ def killed(m: tuple[str, str, str, str]) -> bool:
         with open(p, "w", encoding="utf-8") as f:
             f.write(text.replace(old, new))
         try:
-            r = subprocess.run([sys.executable, "-W", "ignore", "tests/bsccopy_test.py", "-f"], cwd=d, capture_output=True, timeout=120, check=False)
+            return any(subprocess.run([sys.executable, "-W", "ignore", t, "-f"], cwd=d, capture_output=True, timeout=300, check=False,
+                                      env={**os.environ, "BSCCOPY_SEEDS": "3"}).returncode
+                       for t in ("tests/bsccopy_test.py", "tests/bsccopy_hard_test.py"))
         except subprocess.TimeoutExpired:
             return True
-        return r.returncode != 0
 
 
 def main() -> int:

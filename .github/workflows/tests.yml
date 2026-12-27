@@ -178,7 +178,7 @@ jobs:
   # строгие типы, тесты без сети и ключей на каждом Python, порчи кода.
   bsccopy:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -195,7 +195,7 @@ jobs:
           pipx run ruff==0.15.8 check --target-version py310
           --select E,F,W,B,UP,SIM,PL,RUF,S,BLE,I
           --ignore E501,PLR2004,RUF001,RUF002,RUF003,S310,S603,S607,PLR0911,PLR0912,PLR0913,PLR0915,PLR0917
-          tools/bsccopy_live.py tools/bsccopy_core.py tools/mutate-bsccopy.py tests/bsccopy_test.py
+          tools/bsccopy_live.py tools/bsccopy_core.py tools/mutate-bsccopy.py tests/bsccopy_test.py tests/bsccopy_hard_test.py
       - name: Строгие типы (mypy --strict)
         working-directory: tools
         run: pipx run mypy==1.11.2 --strict --python-version 3.10 bsccopy_live.py bsccopy_core.py
@@ -203,6 +203,19 @@ jobs:
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: python tests/bsccopy_test.py
+      - name: Враждебные монеты и узлы, случайные сценарии, правила кода
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          BSCCOPY_SEEDS: "150"
+        run: python -W ignore tests/bsccopy_hard_test.py
+      - name: Покрытие — 100 % строк и ветвлений
+        if: matrix.python == '3.13'
+        env:
+          BSCCOPY_SEEDS: "5"
+        run: |
+          pipx run coverage==7.6.1 run --branch --include='*/bsccopy_live.py,*/bsccopy_core.py' tests/bsccopy_test.py
+          pipx run coverage==7.6.1 run -a --branch --include='*/bsccopy_live.py,*/bsccopy_core.py' tests/bsccopy_hard_test.py
+          pipx run coverage==7.6.1 report -m --fail-under=100
       - name: Порчи кода — все убиты
         if: matrix.python == '3.13'
         run: python tools/mutate-bsccopy.py

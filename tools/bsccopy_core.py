@@ -231,6 +231,8 @@ class RpcRevert(Exception):
 
 
 MAX_REPLY = 32 << 20
+# Ответ не той формы: виноват узел, а не служба — спросить другой.
+ODD = (KeyError, IndexError, TypeError, ValueError, AttributeError, RecursionError)
 
 
 def _dial(url: str, timeout: float) -> http.client.HTTPConnection:
@@ -266,18 +268,26 @@ class Rpc:
             c = c or self.dial(url, self.timeout)
             try:
                 c.request("POST", path, body, {"Content-Type": "application/json", "User-Agent": "bsc-copy/1"})
-                r = c.getresponse()
-                raw = r.read(MAX_REPLY + 1)
-                if len(raw) > MAX_REPLY:
-                    raise RpcError("ответ слишком большой")
-                out = json.loads(raw)
-            except (OSError, http.client.HTTPException, ValueError) as e:
+                out = json.loads(self._read(c.getresponse()))
+            except RpcError:
+                c.close()
+                raise
+            except (OSError, http.client.HTTPException, ValueError, RecursionError) as e:
                 c.close()
                 if fresh:   # старое соединение узел мог закрыть сам — один раз заново
                     raise RpcError(f"{u.hostname}: {type(e).__name__}") from None
                 continue
             conns[url] = c
             return out
+
+    def _read(self, r: http.client.HTTPResponse) -> bytes:
+        """Тело ответа со сроком на всё: узел, цедящий по байту, службу не держит."""
+        end, raw = time.monotonic() + 3 * self.timeout, bytearray()
+        while x := r.read1(1 << 16):
+            raw += x
+            if len(raw) > MAX_REPLY or time.monotonic() > end:
+                raise RpcError("ответ слишком большой или долгий")
+        return bytes(raw)
 
     @staticmethod
     def _unwrap(r: Any) -> Any:
@@ -303,14 +313,23 @@ class Rpc:
 
     def any(self, ask: Callable[[str], Any]) -> Any:
         """Первый узел, который ответил."""
+        return self.any_of(self.order(), ask)
+
+    def any_of(self, urls: Sequence[str], ask: Callable[[str], Any]) -> Any:
         err = "узлов нет"
-        for url in self.order():
+        for url in urls:
             try:
                 return ask(url)
             except RpcError as e:
                 err = str(e)
-                self._rest[url] = self.clock() + self.REST_SEC
+            except ODD as e:
+                err = f"{urlsplit(url).hostname}: ответ не по правилам ({type(e).__name__})"
+            self.tired(url)
         raise RpcError(err)
+
+    def tired(self, url: str) -> None:
+        """Отказавший узел — в конец очереди на REST_SEC."""
+        self._rest[url] = self.clock() + self.REST_SEC
 
     def call(self, method: str, params: list[Any]) -> Any:
         return self.any(lambda u: self.at(u, method, params))

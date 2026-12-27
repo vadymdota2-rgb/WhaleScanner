@@ -79,6 +79,10 @@ class Node:
         self.names: dict[str, str] = {}                       # ответы symbol()
         self.stuck: set[str] = set()                          # не продаётся
         self.max_sell: dict[str, int] = {}
+        self.broken: dict[str, str] = {}                      # остаток монеты: "revert" или "gone" (контракта нет)
+        self.liar: set[str] = set()                           # allowance() всегда 0
+        self.trap: set[str] = set()                           # в пробе продаётся, в сети — нет
+        self.memory = 10**9                                   # сколько блоков помнят узлы
         self.portal = {COIN, COIN2, COIN3}
         self.auto, self.down, self.nologs, self.dead = True, False, False, 0
         self.calls: list[str] = []
@@ -114,6 +118,10 @@ class Node:
         s = core.selector
         if to == live.MULTICALL:
             return True, "0x" + core.word(st["bnb"].get(ad(args[0]), 0)), []
+        if sel == s("balanceOf(address)") and to in self.broken:
+            return self.broken[to] == "gone", "0x", []
+        if sel == s("allowance(address,address)") and to in self.liar:
+            return True, "0x" + core.word(0), []
         if sel == s("balanceOf(address)"):
             return True, "0x" + core.word(st["tok"].get((to, ad(args[0])), 0)), []
         if sel == s("symbol()") and to in self.names:
@@ -172,6 +180,7 @@ class Node:
             self.st["nonce"][ME] = n + 1
             trial = copy.deepcopy(self.st)
             ok, _, logs = self.run(trial, c) if c["data"] != "0x" else (True, "0x", [])
+            ok = ok and not (c["value"] == "0x0" and any(core.word(x) in c["data"] for x in self.trap) and c["to"] in (live.PORTAL, live.V2_ROUTER))
             if ok:
                 self.st = trial
             self.st["bnb"][ME] -= 100000 * price
@@ -182,7 +191,7 @@ class Node:
     def tx_of_his(self, c: dict[str, Any], logs: list[dict[str, Any]] | None = None) -> str:
         self.tick()
         h = "0x" + hashlib.sha256(f"{self.block}{len(self.txs)}".encode()).hexdigest()
-        self.st["bnb"].setdefault(c["from"], 100 * WEI)
+        self.st["bnb"].setdefault(c["from"], 10**6 * WEI)
         ok = True
         if logs is None:
             ok, _, logs = self.run(self.st, c)
@@ -198,7 +207,7 @@ class Node:
         return self.tx_of_his(live.buy_call(self.way(coin), coin, who, int(bnb * WEI), 1))
 
     def he_sells(self, coin: str = COIN, part: float = 1.0, who: str = HE) -> str:
-        r, amount = self.way(coin), int(self.bal(coin, who) * part)
+        r, amount = self.way(coin), min(self.bal(coin, who), int(self.bal(coin, who) * part))
         self.st["ok"][coin, who, live.spender(r)] = amount
         return self.tx_of_his(live.sell_call(r, coin, who, amount, 0))
 
@@ -213,7 +222,11 @@ class Node:
         self.calls.append(m)
         if self.down or (self.nologs and m == "eth_getLogs"):
             raise core.RpcError("узел лежит")
-        at = lambda x: self.st if x == "latest" else self.hist[int(x, 16)]  # noqa: E731
+        def at(x: str) -> dict[str, Any]:
+            if x != "latest" and self.block - int(x, 16) > self.memory:
+                raise core.RpcError("missing trie node")
+            got: dict[str, Any] = self.st if x == "latest" else self.hist[int(x, 16)]
+            return got
         if m == "eth_blockNumber":
             return hex(self.block)
         if m == "eth_gasPrice":
