@@ -1,0 +1,954 @@
+#!/usr/bin/env python3
+"""Проверки копирования спота на BSC (tools/bsccopy_*.py) — без сети, ключей и денег.
+Узел BSC подменён целиком (Node): блоки, остатки, обмен, очередь транзакций.
+На каждое правило владельца 27.12.2026 — тест, который без него падает."""
+from __future__ import annotations
+
+import base64
+import contextlib
+import copy
+import hashlib
+import io
+import json
+import os
+import queue
+import re
+import socket
+import stat
+import sys
+import tempfile
+import threading
+import unittest
+from typing import Any
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+import bsccopy_core as core  # noqa: E402
+import bsccopy_live as live  # noqa: E402
+
+HE, HE2 = "0x" + "a1" * 20, "0x" + "a2" * 20
+COIN, COIN2, COIN3 = "0x" + "c1" * 20, "0x" + "c2" * 20, "0x" + "c3" * 20
+POOL, URL = "0x" + "99" * 20, "https://node.test"
+KEY = core.Key(b"\x11" * 32)
+ME = KEY.address
+USD, WEI = 500.0, 10**18
+
+
+def unrlp(b: bytes) -> list[int | bytes]:
+    """Поля подписанной транзакции."""
+    def item(i: int) -> tuple[bytes, int, int]:
+        p = b[i]
+        if p < 0x80:
+            return b, i, i + 1
+        if p < 0xB8 or 0xC0 <= p < 0xF8:
+            n = p - (0x80 if p < 0xB8 else 0xC0)
+            return b, i + 1, i + 1 + n
+        k = p - (0xB7 if p < 0xC0 else 0xF7)
+        n = int.from_bytes(b[i + 1:i + 1 + k], "big")
+        return b, i + 1 + k, i + 1 + k + n
+    _, at, end = item(0)
+    out: list[int | bytes] = []
+    while at < end:
+        _, x, y = item(at)
+        out.append(b[x:y])
+        at = y
+    return out
+
+
+class Down(BaseException):
+    """Служба убита (kill -9)."""
+
+
+class Node:
+    """Сеть BSC в памяти за теми же запросами, что шлёт служба."""
+
+    def __init__(self) -> None:
+        self.block, self.t0 = 1000, 1_800_000_000
+        self.st: dict[str, Any] = {"bnb": {ME: WEI}, "tok": {}, "ok": {}, "nonce": {ME: 0}}
+        self.hist: dict[int, Any] = {}
+        self.logs: list[dict[str, Any]] = []
+        self.txs: dict[str, dict[str, Any]] = {}
+        self.receipts: dict[str, dict[str, Any]] = {}
+        self.pool: dict[int, tuple[int, str, dict[str, Any]]] = {}
+        self.sent: list[str] = []
+        self.mined: list[dict[str, Any]] = []
+        self.rate = {COIN: 1e6, COIN2: 1e6, COIN3: 1e6}      # монет за 1 BNB
+        self.tax: dict[str, float] = {}
+        self.stuck: set[str] = set()                          # не продаётся
+        self.max_sell: dict[str, int] = {}
+        self.portal = {COIN, COIN2, COIN3}
+        self.auto, self.down, self.nologs, self.dead = True, False, False, 0
+        self.calls: list[str] = []
+        self.save()
+
+    def now(self) -> float:
+        return self.t0 + self.block * 0.5
+
+    def save(self) -> None:
+        self.hist[self.block] = copy.deepcopy(self.st)
+
+    def tick(self, n: int = 1) -> None:
+        for _ in range(n):
+            self.block += 1
+            if self.auto:
+                self.mine()
+            self.save()
+
+    def bal(self, t: str, who: str) -> int:
+        return int(self.st["tok"].get((t, who), 0))
+
+    def add(self, st: Any, t: str, who: str, v: int) -> None:
+        st["tok"][t, who] = st["tok"].get((t, who), 0) + v
+
+    def lg(self, t: str, a: str, b: str, v: int) -> dict[str, Any]:
+        return {"address": t, "topics": [live.T_TRANSFER, "0x" + core.word(a), "0x" + core.word(b)], "data": "0x" + core.word(v)}
+
+    # контракты
+    def run(self, st: Any, c: dict[str, Any]) -> tuple[bool, str, list[dict[str, Any]]]:
+        me, to, value = c["from"], c["to"], int(c.get("value", "0x0"), 16)
+        sel, args = c["data"][2:10], [int(c["data"][i:i + 64], 16) for i in range(10, len(c["data"]) // 64 * 64 + 10, 64) if c["data"][i:i + 64]]
+        ad = lambda n: "0x" + f"{n:040x}"[-40:]  # noqa: E731
+        s = core.selector
+        if to == live.MULTICALL:
+            return True, "0x" + core.word(st["bnb"].get(ad(args[0]), 0)), []
+        if sel == s("balanceOf(address)"):
+            return True, "0x" + core.word(st["tok"].get((to, ad(args[0])), 0)), []
+        if sel == s("allowance(address,address)"):
+            return True, "0x" + core.word(st["ok"].get((to, ad(args[0]), ad(args[1])), 0)), []
+        if sel == s("approve(address,uint256)"):
+            st["ok"][to, me, ad(args[0])] = args[1]
+            return True, "0x" + core.word(1), []
+        if sel == s("getAmountsOut(uint256,address[])"):
+            return True, "0x" + core.word(32) + core.word(2) + core.word(WEI) + core.word(int(USD * WEI)), []
+        if to == live.PORTAL:
+            a, b, amount, least = ad(args[1]), ad(args[2]), args[3], args[4]
+            coin, buying = (b, True) if int(a, 16) == 0 else (a, False)
+            if coin not in self.portal:
+                return False, "0x", []
+        elif to == live.V2_ROUTER and sel == "b6f9de95":
+            coin, buying, amount, least = ad(args[-1]), True, value, args[0]
+        elif to == live.V2_ROUTER:
+            coin, buying, amount, least = ad(args[6]), False, args[0], args[1]
+        else:
+            return False, "0x", []
+        if to == live.V2_ROUTER and (coin in self.portal or args[5 if not buying else 4] != 2):
+            return False, "0x", []
+        keep = 1 - self.tax.get(coin, 0)
+        if buying:
+            out = int(amount * self.rate[coin] * keep)
+            if out < least or st["bnb"].get(me, 0) < value:
+                return False, "0x", []
+            st["bnb"][me] -= value
+            self.add(st, coin, me, out)
+            return True, "0x" + core.word(out), [self.lg(coin, POOL, me, out)]
+        if (coin in self.stuck or st["ok"].get((coin, me, to), 0) < amount or st["tok"].get((coin, me), 0) < amount
+                or amount > self.max_sell.get(coin, amount)):
+            return False, "0x", []
+        out = int(amount / self.rate[coin] * keep)
+        if out < least:
+            return False, "0x", []
+        st["ok"][coin, me, to] -= amount
+        self.add(st, coin, me, -amount)
+        st["bnb"][me] = st["bnb"].get(me, 0) + out
+        return True, "0x" + core.word(out), [self.lg(coin, me, POOL, amount), {"address": POOL, "topics": [sorted(live.T_TRADE)[0]], "data": "0x"}]
+
+    def put(self, h: str, c: dict[str, Any], ok: bool, logs: list[dict[str, Any]], fee: int = 0) -> str:
+        n = {"blockNumber": hex(self.block), "transactionIndex": hex(len([1 for r in self.receipts.values() if r["blockNumber"] == hex(self.block)])),
+             "transactionHash": h}
+        logs = [{**x, **n} for x in logs]
+        self.logs += logs
+        self.txs[h] = {"hash": h, "from": c["from"], "to": c["to"], "value": c.get("value", "0x0")}
+        self.receipts[h] = {**n, "status": "0x1" if ok else "0x0", "logs": logs, "gasUsed": hex(100000), "effectiveGasPrice": hex(fee // 100000)}
+        return h
+
+    def mine(self) -> None:
+        while (n := self.st["nonce"][ME]) in self.pool:
+            price, h, c = self.pool.pop(n)
+            self.st["nonce"][ME] = n + 1
+            trial = copy.deepcopy(self.st)
+            ok, _, logs = self.run(trial, c) if c["data"] != "0x" else (True, "0x", [])
+            if ok:
+                self.st = trial
+            self.st["bnb"][ME] -= 100000 * price
+            self.put(h, c, ok, logs if ok else [], 100000 * price)
+            self.mined.append({**c, "ok": ok, "hash": h, "nonce": n, "price": price})
+
+    # что делает он
+    def tx_of_his(self, c: dict[str, Any], logs: list[dict[str, Any]] | None = None) -> str:
+        self.tick()
+        h = "0x" + hashlib.sha256(f"{self.block}{len(self.txs)}".encode()).hexdigest()
+        self.st["bnb"].setdefault(c["from"], 100 * WEI)
+        ok = True
+        if logs is None:
+            ok, _, logs = self.run(self.st, c)
+            if not ok:
+                raise AssertionError("его сделка не прошла")
+        self.save()
+        return self.put(h, c, ok, logs)
+
+    def way(self, coin: str) -> dict[str, Any]:
+        return {"k": "portal"} if coin in self.portal else {"k": "v2", "path": [live.WBNB, coin]}
+
+    def he_buys(self, coin: str = COIN, bnb: float = 0.5, who: str = HE) -> str:
+        return self.tx_of_his(live.buy_call(self.way(coin), coin, who, int(bnb * WEI), 1))
+
+    def he_sells(self, coin: str = COIN, part: float = 1.0, who: str = HE) -> str:
+        r, amount = self.way(coin), int(self.bal(coin, who) * part)
+        self.st["ok"][coin, who, live.spender(r)] = amount
+        return self.tx_of_his(live.sell_call(r, coin, who, amount, 0))
+
+    def he_moves(self, coin: str = COIN, who: str = HE) -> str:
+        v = self.bal(coin, who)
+        self.add(self.st, coin, who, -v)
+        return self.tx_of_his({"from": who, "to": coin}, [self.lg(coin, who, "0x" + "55" * 20, v),
+                                                          {"address": POOL, "topics": [sorted(live.T_TRADE)[0]], "data": "0x"}])
+
+    # узел
+    def answer(self, m: str, p: list[Any]) -> Any:
+        self.calls.append(m)
+        if self.down or (self.nologs and m == "eth_getLogs"):
+            raise core.RpcError("узел лежит")
+        at = lambda x: self.st if x == "latest" else self.hist[int(x, 16)]  # noqa: E731
+        if m == "eth_blockNumber":
+            return hex(self.block)
+        if m == "eth_gasPrice":
+            return hex(10**8)
+        if m == "eth_getBalance":
+            return hex(at(p[1])["bnb"].get(p[0], 0))
+        if m == "eth_getTransactionCount":
+            return hex(self.st["nonce"][ME])
+        if m == "eth_getTransactionByHash":
+            return self.txs.get(p[0])
+        if m == "eth_getTransactionReceipt":
+            return self.receipts.get(p[0])
+        if m == "eth_getBlockByNumber":
+            return {"timestamp": hex(int(self.t0 + int(p[0], 16) * 0.5))}
+        if m == "eth_call":
+            ok, ret, _ = self.run(copy.deepcopy(at(p[1])), {"from": ME, **p[0]})
+            if not ok:
+                raise core.RpcRevert("execution reverted")
+            return ret
+        if m == "eth_simulateV1":
+            st, out = copy.deepcopy(self.st), []
+            for who, o in p[0]["blockStateCalls"][0].get("stateOverrides", {}).items():
+                st["bnb"][who] = int(o["balance"], 16)
+            for c in p[0]["blockStateCalls"][0]["calls"]:
+                t = copy.deepcopy(st)
+                ok, ret, logs = self.run(t, c)
+                st = t if ok else st
+                out.append({"status": "0x1" if ok else "0x0", "returnData": ret, "logs": logs, "gasUsed": hex(100000)})
+            return [{"number": hex(self.block + 1), "calls": out}]
+        if m == "eth_getLogs":
+            f, a, b = p[0], int(p[0]["fromBlock"], 16), int(p[0]["toBlock"], 16)
+            hits = [x for x in self.logs if a <= int(x["blockNumber"], 16) <= b and f.get("address", x["address"]) == x["address"]
+                    and len(x["topics"]) == 3 and all(w is None or x["topics"][i] in w for i, w in enumerate(f["topics"]))]
+            return hits
+        if m == "eth_sendRawTransaction":
+            f = unrlp(bytes.fromhex(p[0][2:]))
+            n, price = int.from_bytes(f[0], "big"), int.from_bytes(f[1], "big")
+            h = "0x" + core.keccak(bytes.fromhex(p[0][2:])).hex()
+            self.sent.append(h)
+            if n < self.st["nonce"][ME]:
+                raise core.RpcError("nonce too low")
+            if n not in self.pool or self.pool[n][0] < price:
+                self.pool[n] = price, h, {"from": ME, "to": "0x" + f[3].hex(), "value": hex(int.from_bytes(f[4], "big")), "data": "0x" + f[5].hex()}
+            return h
+        raise AssertionError(m)
+
+
+class FakeRpc(core.Rpc):
+    def __init__(self, node: Node, urls: Any, clock: Any) -> None:
+        super().__init__(urls, clock=clock)
+        self.node = node
+
+    def _post(self, url: str, body: bytes) -> Any:
+        def one(q: dict[str, Any]) -> dict[str, Any]:
+            try:
+                return {"id": q["id"], "result": copy.deepcopy(self.node.answer(q["method"], q["params"]))}
+            except core.RpcRevert as e:
+                return {"id": q["id"], "error": {"code": 3, "message": str(e)}}
+            except core.RpcError as e:
+                return {"id": q["id"], "error": {"code": -1, "message": str(e)}}
+        q = json.loads(body)
+        return [one(x) for x in q] if isinstance(q, list) else one(q)
+
+
+class Case(unittest.TestCase):
+    def setUp(self) -> None:
+        self.n = Node()
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.path = os.path.join(d.name, "x.db")
+        self.late = 0.0
+        self.out = io.StringIO()
+        r = contextlib.redirect_stdout(self.out)
+        r.__enter__()
+        self.addCleanup(r.__exit__, None, None, None)
+        self.boot()
+        live.command(self.s, ["add", HE])
+        live.command(self.s, ["start"])
+        self.go(1)
+
+    def clock(self) -> float:
+        return self.n.now() + self.late
+
+    def boot(self) -> None:
+        """Запуск службы: память чистая, база та же."""
+        self.s = live.Store(self.path)
+        self.addCleanup(self.s.db.close)
+        ch = live.Chain(FakeRpc(self.n, [URL], self.clock), {URL: 500}, {URL: 5000}, [URL], clock=self.clock)
+        ch.logs, ch.far, ch.sender = (FakeRpc(self.n, [URL], self.clock) for _ in range(3))
+        self.c = live.Copier(self.s, ch, KEY, clock=self.clock)
+        self.c.adopt()
+
+    def go(self, n: int = 12, blocks: int = 4) -> None:
+        for _ in range(n):
+            self.n.tick(blocks)
+            self.c._poll = 0.0
+            with contextlib.suppress(core.RpcError):
+                self.c.step()
+
+    def deals(self, coin: str = COIN) -> list[str]:
+        return [r["state"] for r in self.s.q("SELECT state FROM deals WHERE token=? ORDER BY id", coin)]
+
+    def why(self, coin: str = COIN) -> str:
+        return str(self.s.one("SELECT reason FROM deals WHERE token=? ORDER BY id DESC", coin))
+
+    def buys(self) -> list[dict[str, Any]]:
+        return [x for x in self.n.mined if int(x["value"], 16) > 0]
+
+    def put(self, k: str, v: str) -> None:
+        live.command(self.s, ["set", k, v])
+
+
+class Rules(Case):
+    def test_buys_five_dollars_whatever_his_size(self) -> None:
+        self.n.he_buys(bnb=0.5)
+        self.go()
+        self.n.he_buys(COIN2, bnb=30)
+        self.go()
+        self.assertEqual([int(x["value"], 16) / WEI * USD for x in self.buys()], [5.0, 5.0])
+        self.assertEqual(self.deals() + self.deals(COIN2), ["OPEN", "OPEN"])
+
+    def test_part_sold_we_sell_all_and_ignore_the_rest(self) -> None:
+        self.n.he_buys()
+        self.go()
+        self.assertGreater(self.n.bal(COIN, ME), 0)
+        self.n.he_sells(part=0.05)
+        self.go()
+        self.assertEqual((self.n.bal(COIN, ME), self.deals()), (0, ["CLOSED"]))
+        n = len(self.n.mined)
+        self.n.he_sells(part=0.5)
+        self.go()
+        self.n.he_sells()
+        self.go()
+        self.assertEqual((len(self.n.mined), self.deals()), (n, ["CLOSED"]))
+
+    def test_buys_again_after_close(self) -> None:
+        self.n.he_buys()
+        self.go()
+        self.n.he_sells(part=0.5)
+        self.go()
+        self.n.he_buys()
+        self.go()
+        self.assertEqual((self.deals(), len(self.buys())), (["CLOSED", "OPEN"], 2))
+
+    def test_reentry_only_after_full_exit_is_a_setting(self) -> None:
+        self.put("reentry_after_full_exit", "1")
+        self.n.he_buys()
+        self.go()
+        self.n.he_sells(part=0.5)
+        self.go()
+        self.n.he_buys()
+        self.go()
+        self.assertEqual((self.deals(), len(self.buys())), (["CLOSED", "SKIPPED"], 1))
+        self.n.he_sells()
+        self.go()
+        self.n.he_buys()
+        self.go()
+        self.assertEqual(self.deals(), ["CLOSED", "CLOSED", "OPEN"])
+
+    def test_rebuy_while_we_still_sell(self) -> None:
+        self.n.he_buys()
+        self.go()
+        self.n.he_sells(part=0.5)
+        self.n.he_buys()
+        self.go(20)
+        self.assertEqual(self.deals(), ["CLOSED", "OPEN"])
+
+    def test_holds_forever(self) -> None:
+        self.n.he_buys()
+        self.go()
+        self.n.rate[COIN] *= 1000
+        self.late += 400 * 86400
+        self.go(20)
+        self.assertEqual((self.deals(), len(self.n.mined)), (["OPEN"], 2))      # покупка и разрешение
+
+    def test_more_of_open_coin_is_not_repeated(self) -> None:
+        self.n.he_buys()
+        self.go()
+        self.n.he_buys()
+        self.go()
+        self.assertEqual((self.deals(), len(self.buys())), (["OPEN"], 1))
+
+    def test_no_money_waits_and_does_not_catch_up(self) -> None:
+        self.n.he_buys()
+        self.go()
+        kept = self.n.st["bnb"][ME]
+        self.n.st["bnb"][ME] = int(0.012 * WEI)                    # 6 $: на покупку хватит, на запас — нет
+        self.n.he_buys(COIN2)
+        self.go()
+        self.assertEqual((self.deals(COIN2), len(self.buys())), (["SKIPPED"], 1))
+        self.assertIn("нет денег", self.why(COIN2))
+        self.n.he_sells()                                           # продажа открытой идёт и без денег на покупки
+        self.go()
+        self.assertEqual(self.deals(), ["CLOSED"])
+        self.n.st["bnb"][ME] = kept
+        self.n.he_buys(COIN2)                                       # докупка пропущенной — не догоняем
+        self.go()
+        self.assertEqual(self.deals(COIN2), ["SKIPPED"])
+        self.n.he_buys(COIN3)                                       # новая — снова по 5 $
+        self.go()
+        self.assertEqual(self.deals(COIN3), ["OPEN"])
+
+    def test_reserve_grows_with_open_coins(self) -> None:
+        self.put("gas_gwei", "5")
+        one = self.c.reserve()
+        self.n.he_buys()
+        self.go()
+        self.assertGreater(self.c.reserve(), one)
+
+    def test_price_limit(self) -> None:
+        for coin, k, want in ((COIN, 1.35, "SKIPPED"), (COIN2, 1.25, "OPEN")):
+            self.n.he_buys(coin)
+            self.n.rate[coin] /= k
+            self.go()
+            self.assertEqual(self.deals(coin), [want])
+        self.assertIn("выше его цены", self.why())
+        self.put("max_above_pct", "0")
+        self.n.he_buys(COIN3)
+        self.n.rate[COIN3] /= 3
+        self.go()
+        self.assertEqual(self.deals(COIN3), ["OPEN"])
+
+    def test_least_amount_is_in_the_transaction(self) -> None:
+        self.n.he_buys()
+        self.go()
+        least = int(self.buys()[0]["data"][10 + 64 * 4:10 + 64 * 5], 16)
+        self.assertAlmostEqual(least / (0.01 * WEI * 1e6), 0.9, 3)
+        self.n.he_sells()
+        self.go()
+        sell = self.n.mined[-1]
+        self.assertAlmostEqual(int(sell["data"][10 + 64 * 4:10 + 64 * 5], 16) / (0.01 * WEI), 0.9, 3)
+
+    def test_tax_and_honeypot(self) -> None:
+        self.n.tax[COIN] = 0.12
+        self.n.stuck.add(COIN2)
+        self.n.tax[COIN3] = 0.08
+        for c in (COIN, COIN2, COIN3):
+            self.n.he_buys(c)
+            self.go()
+        self.assertEqual((self.deals(), self.deals(COIN2), self.deals(COIN3)), (["SKIPPED"], ["SKIPPED"], ["OPEN"]))
+        self.assertIn("налог", self.why())
+        self.assertIn("пробная продажа", self.why(COIN2))
+
+    def test_daily_limit(self) -> None:
+        self.put("max_buys_day", "1")
+        self.n.he_buys()
+        self.go()
+        self.n.he_buys(COIN2)
+        self.go()
+        self.assertEqual(self.deals(COIN2), ["SKIPPED"])
+        self.n.t0 += 86400
+        self.n.he_buys(COIN3)
+        self.go()
+        self.assertEqual(self.deals(COIN3), ["OPEN"])
+
+    def test_loss_limit_counts_what_we_hold_at_todays_price(self) -> None:
+        self.put("max_loss_usd", "4")
+        self.n.he_buys()
+        self.go()
+        self.n.rate[COIN] *= 100                                    # упала в 100 раз, он не продаёт
+        self.n.t0 += 60
+        self.go()
+        self.assertGreater(self.c.loss(), 4)
+        self.n.he_buys(COIN2)
+        self.go()
+        self.assertEqual((self.deals(), self.deals(COIN2)), (["OPEN"], ["SKIPPED"]))
+        self.n.he_sells()
+        self.go()
+        self.assertEqual(self.deals(), ["CLOSED"])
+
+    def test_stop_keeps_selling(self) -> None:
+        self.n.he_buys()
+        self.go()
+        live.command(self.s, ["stop"])
+        self.n.he_buys(COIN2)
+        self.go()
+        self.n.he_sells()
+        self.go()
+        self.assertEqual((self.deals(COIN2), self.deals(), self.n.bal(COIN, ME)), (["SKIPPED"], ["CLOSED"], 0))
+
+    def test_off_by_default(self) -> None:
+        self.assertFalse(live.SETTINGS["enabled"][0])
+
+    def test_transfer_is_not_a_sale(self) -> None:
+        self.n.he_buys()
+        self.go()
+        self.n.he_moves()
+        self.go()
+        self.n.t0 += 300
+        self.go(20)
+        self.assertEqual(self.deals(), ["OPEN"])
+        self.assertIn("это не продажа", self.out.getvalue())
+        self.put("on_transfer", "sell")
+        self.n.he_buys(COIN2)
+        self.go()
+        self.n.he_moves(COIN2)
+        self.go()
+        self.assertEqual(self.deals(COIN2), ["CLOSED"])
+
+    def test_coin_he_had_before_is_not_new(self) -> None:
+        self.n.add(self.n.st, COIN, HE, 10**30)
+        self.n.save()
+        self.n.he_buys()
+        self.go()
+        self.assertEqual(self.deals(), ["SKIPPED"])
+        self.assertIn("до начала", self.why())
+
+    def test_late_signal_is_not_bought(self) -> None:
+        self.n.he_buys()
+        self.late += 90
+        self.go()
+        self.assertEqual(self.deals(), ["SKIPPED"])
+
+    def test_sold_before_we_bought(self) -> None:
+        self.n.he_buys()
+        self.n.he_sells()
+        self.go()
+        self.assertEqual((self.deals(), self.buys()), (["CLOSED"], []))
+
+    def test_removed_wallet(self) -> None:
+        self.n.he_buys()
+        self.go()
+        live.command(self.s, ["remove", HE])
+        self.n.he_buys(COIN2)
+        self.go()
+        self.n.he_sells()
+        self.go()
+        self.assertEqual((self.deals(), self.deals(COIN2)), (["CLOSED"], ["SKIPPED"]))
+
+    def test_two_wallets_same_coin(self) -> None:
+        live.command(self.s, ["add", HE2])
+        self.go(2)
+        self.n.he_buys()
+        self.go()
+        self.n.he_buys(who=HE2)
+        self.go()
+        both = self.n.bal(COIN, ME)
+        self.n.he_sells()
+        self.go()
+        self.assertEqual(self.deals(), ["CLOSED", "OPEN"])
+        self.assertAlmostEqual(self.n.bal(COIN, ME) / both, 0.5, 3)
+        self.n.he_sells(who=HE2)
+        self.go()
+        self.assertEqual((self.deals(), self.n.bal(COIN, ME)), (["CLOSED", "CLOSED"], 0))
+
+    def test_plain_dex_coin(self) -> None:
+        self.n.portal.discard(COIN)
+        self.n.he_buys()
+        self.go()
+        self.n.he_sells(part=0.3)
+        self.go()
+        self.assertEqual((self.deals(), {x["to"] for x in self.n.mined} - {COIN}), (["CLOSED"], {live.V2_ROUTER}))
+
+    def test_moved_from_curve_to_dex_while_open(self) -> None:
+        self.n.he_buys()
+        self.go()
+        self.n.portal.discard(COIN)
+        self.n.he_sells()
+        self.go(16)
+        self.assertEqual((self.deals(), self.n.bal(COIN, ME)), (["CLOSED"], 0))
+
+
+class Safety(Case):
+    def test_approve_is_exact(self) -> None:
+        self.n.he_buys()
+        self.go()
+        self.assertEqual(self.n.st["ok"][COIN, ME, live.PORTAL], self.n.bal(COIN, ME))
+
+    def test_same_trade_heard_twice(self) -> None:
+        h = self.n.he_buys()
+        for _ in range(3):
+            self.c.bell.put((HE, h, self.n.block, 0))
+        self.go()
+        self.c.bell.put((HE, h, self.n.block, 0))
+        self.s.db.execute("UPDATE seen SET done=0")
+        self.go()
+        self.assertEqual((self.deals(), len(self.buys())), (["OPEN"], 1))
+
+    def test_killed_before_and_after_sending(self) -> None:
+        for lost in (True, False):
+            self.setUp()
+            real = self.c.c.send
+
+            def die(raw: str, everywhere: bool, lost: bool = lost, real: Any = real) -> None:
+                if not lost:
+                    real(raw, everywhere)
+                raise Down
+            self.n.auto = False
+            self.n.he_buys()
+            self.c.c.send = die     # type: ignore[method-assign]
+            with self.assertRaises(Down):
+                self.go()
+            if not lost:                                  # пока служба лежала, покупка прошла
+                self.n.auto = True
+                self.n.tick(3)
+            self.boot()                                   # перезапуск
+            self.go(3)
+            self.n.auto = True
+            self.go()
+            self.assertEqual((self.deals(), len(self.buys())), (["OPEN"], 1))
+            self.assertEqual(len({x["nonce"] for x in self.n.mined}), len(self.n.mined))
+
+    def test_stuck_buy_is_cancelled_with_same_nonce(self) -> None:
+        self.n.auto = False
+        self.n.he_buys()
+        self.go(12)
+        self.n.auto = True
+        self.go(12)
+        self.assertEqual((self.deals(), self.buys()), (["SKIPPED"], []))
+        self.assertEqual((self.n.mined[0]["nonce"], self.n.mined[0]["to"], len(self.n.mined)), (0, ME, 1))
+
+    def test_stuck_sell_is_replaced_not_doubled(self) -> None:
+        self.n.he_buys()
+        self.go()
+        self.n.auto = False
+        self.n.he_sells()
+        self.go(12)
+        self.n.auto = True
+        self.go()
+        sells = self.n.mined[2:]
+        self.assertEqual((self.deals(), len(sells)), (["CLOSED"], 1))
+        self.assertGreater(sells[0]["price"], self.n.mined[0]["price"])
+
+    def test_one_transaction_in_flight(self) -> None:
+        self.n.auto = False
+        self.n.he_buys()
+        self.n.he_buys(COIN2)
+        self.go(3)
+        self.assertEqual(len(self.n.pool), 1)
+
+    def test_wallet_used_by_hand(self) -> None:
+        """Наш nonce заняла чужая транзакция: сверка с кошельком, без второй покупки."""
+        self.n.auto = False
+        self.n.he_buys()
+        self.go(2)
+        self.n.pool.clear()
+        self.n.st["nonce"][ME] += 1
+        self.go(20)
+        self.assertEqual((self.deals(), len(self.n.pool)), (["SKIPPED"], 0))
+
+    def test_buy_reverted_is_retried_once(self) -> None:
+        self.n.auto = False
+        self.n.he_buys()
+        self.go(1)
+        self.n.rate[COIN] /= 1.2                                    # цена ушла за 10 % проскальзывания
+        self.n.auto = True
+        self.go()
+        self.assertEqual([x["ok"] for x in self.buys()], [False, True])
+        self.assertEqual(self.deals(), ["OPEN"])
+
+    def test_restart_catches_up_missed_sale(self) -> None:
+        self.n.he_buys()
+        self.go()
+        self.n.he_sells(part=0.1)
+        self.n.tick(9000)                                           # служба лежала больше часа
+        self.boot()
+        self.go(20)
+        self.assertEqual((self.deals(), self.n.bal(COIN, ME)), (["CLOSED"], 0))
+
+    def test_cursor_waits_for_logs(self) -> None:
+        cur = self.s.meta("cursor")
+        self.n.nologs = True
+        self.n.he_buys()
+        self.go(3)
+        self.assertEqual(self.s.meta("cursor"), cur)
+        self.n.nologs = False
+        self.go()
+        self.assertEqual(self.deals(), ["OPEN"])
+
+    def test_balance_drop_without_logs_is_a_sale(self) -> None:
+        self.n.he_buys()
+        self.go()
+        self.n.nologs = True
+        self.n.he_sells(part=0.5)
+        self.n.logs.clear()                                         # узлы продажу так и не показали
+        self.n.nologs = False
+        for _ in range(8):
+            self.late += 30
+            self.go(3)
+        self.assertEqual(self.deals(), ["CLOSED"])
+        self.assertIn("остаток упал", self.why())
+
+    def test_sale_retries_until_done(self) -> None:
+        self.n.he_buys()
+        self.go()
+        self.n.he_sells()
+        self.n.stuck.add(COIN)
+        self.go()
+        self.assertEqual(self.deals(), ["SELLING"])
+        self.n.stuck.clear()
+        self.late += 700
+        self.go()
+        self.assertEqual(self.deals(), ["CLOSED"])
+
+    def test_sells_in_parts_when_all_is_refused(self) -> None:
+        self.n.he_buys()
+        self.go()
+        self.n.he_sells()
+        self.n.max_sell[COIN] = self.n.bal(COIN, ME) // 3
+        for _ in range(20):
+            self.late += 700
+            self.go(3)
+        self.assertEqual(self.deals(), ["CLOSED"])
+        self.assertLess(self.n.bal(COIN, ME), 0.01 * WEI * 1e6 / 99)
+
+    def test_money_is_counted_from_the_wallet(self) -> None:
+        start = self.n.st["bnb"][ME]
+        self.n.tax[COIN] = 0.05
+        self.n.he_buys()
+        self.go()
+        self.n.he_sells()
+        self.go()
+        self.assertAlmostEqual(self.c.loss(), (start - self.n.st["bnb"][ME]) / WEI * USD, 6)
+
+    def test_new_wallet_key(self) -> None:
+        self.n.he_buys()
+        self.go()
+        self.s.put("me", HE2)
+        self.boot()
+        self.assertEqual(self.deals(), ["CLOSED"])
+        self.assertIn(HE2, self.why())
+
+    def test_node_behind_is_not_trusted(self) -> None:
+        with self.assertRaises(core.RpcError):
+            self.c.c.simulate(ME, [[live.bnb_call(ME)]], self.n.block + 5)
+
+    def test_reorged_transaction_does_not_block_forever(self) -> None:
+        self.c.bell.put((HE, "0x" + "ee" * 32, 1, 0))
+        self.go(3)
+        self.n.he_buys()
+        self.s.db.execute("UPDATE seen SET tries=400")
+        self.go()
+        self.assertEqual(self.deals(), ["OPEN"])
+
+    def test_key_never_in_log_or_base(self) -> None:
+        self.n.he_buys()
+        self.go()
+        with open(self.path, "rb") as f:
+            blob = f.read() + self.out.getvalue().encode() + repr(KEY).encode()
+        self.assertNotIn(("11" * 32).encode(), blob)
+        self.assertNotIn(b"\x11" * 32, blob)
+        with self.assertRaises(TypeError):
+            copy.copy(KEY)
+
+
+class RealTransactions(unittest.TestCase):
+    """Настоящие транзакции кошелька владельца (BSC, декабрь 2026)."""
+
+    WHO = "0xd0a5eff0d988997bbef7aa3f58f5c2d46513b8a6"
+
+    def test_all(self) -> None:
+        with open(os.path.join(ROOT, "tests/fixtures/bsccopy_txs.json"), encoding="utf-8") as f:
+            fx = json.load(f)
+        want = {"buy_portal": ["buy"], "buy_v2": ["buy"], "sell_portal": ["sell"], "sell_dex": ["sell"], "sell_v2": ["sell"],
+                "sell_dex_tax": ["sell"], "transfer_tax": ["transfer"], "spam": [], "incoming_transfer": []}
+        got = {k: live.classify(v["tx"], v["receipt"], self.WHO, lambda: 470.0) for k, v in fx.items()}
+        self.assertEqual({k: [e["kind"] for e in v] for k, v in got.items()}, want)
+        self.assertAlmostEqual(got["buy_v2"][0]["rate"] * 0.3659, 2730264, delta=1500)
+        fx["buy_v2"]["receipt"]["status"] = "0x0"
+        self.assertEqual(live.classify(fx["buy_v2"]["tx"], fx["buy_v2"]["receipt"], self.WHO, lambda: 470.0), [])
+
+    def test_paid_with_stable(self) -> None:
+        n = Node()
+        tx = {"from": HE, "to": live.SMART_ROUTER, "value": "0x0"}
+        r = {"status": "0x1", "logs": [n.lg(live.USDT, HE, POOL, 100 * WEI), n.lg(COIN, POOL, HE, 4000 * WEI)]}
+        e = live.classify(tx, r, HE, lambda: 500.0)
+        self.assertEqual((e[0]["kind"], round(e[0]["rate"])), ("buy", 20000))
+        r["logs"][0] = n.lg(COIN2, HE, POOL, 5)
+        r["logs"].append({"address": POOL, "topics": [sorted(live.T_TRADE)[0]], "data": "0x"})
+        self.assertEqual([(x["kind"], x["rate"]) for x in live.classify(tx, r, HE, lambda: 500.0)], [("sell", None), ("buy", None)])
+
+
+class Core(unittest.TestCase):
+    def test_vectors(self) -> None:
+        self.assertEqual(core.keccak(b"").hex(), "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470")
+        for n in (135, 136, 137):        # границы блока: два слоя сборки не сходятся случайно
+            self.assertEqual(len(core.keccak(b"a" * n)), 32)
+        self.assertEqual(core.selector("transfer(address,uint256)"), "a9059cbb")
+        self.assertEqual(live.T_TRANSFER, live.topic("Transfer(address,address,uint256)"))
+        self.assertEqual(core.Key(core.key_from_phrase("Test  test test test test test test test test test test junk\n")).address,
+                         "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266")
+        raw, _ = core.sign_tx(core.Key(b"\x46" * 32), nonce=9, gas_price=20 * 10**9, gas=21000, to="0x" + "35" * 20, value=WEI, data="0x", chain_id=1)
+        self.assertEqual(raw, "0xf86c098504a817c800825208943535353535353535353535353535353535353535880de0b6b3a76400008025a0"  # EIP-155
+                              "28ef61340bd939bc2195fe537567866003e1a15d3c71ff63e1590620aa636276a067cbe9d8997f761aecb703304b3800ccf555c9f3dc64214b297fb1966a3b6d83")
+        self.assertEqual(core.hd_key(bytes(range(16)), [2**31, 1]).hex(), "3c6cb8d0f6a264c91ea8b5030fadaa8e538b020f0a387421a12de9319dc93368")  # BIP-32
+
+    def test_signature_is_low_s(self) -> None:
+        """Сеть не берёт s из верхней половины; без проверки так вышла бы каждая вторая подпись."""
+        for i in range(12):
+            self.assertLessEqual(KEY.sign(bytes([i]) * 32)[1], core.N // 2)
+
+    def test_long_data_tx(self) -> None:
+        raw, _ = core.sign_tx(KEY, nonce=0, gas_price=1, gas=2, to=COIN, value=0, data="0x" + "ab" * 300)
+        self.assertEqual(unrlp(bytes.fromhex(raw[2:]))[5], b"\xab" * 300)
+
+    def test_bad_secrets(self) -> None:
+        for bad in (b"", b"\0" * 32, b"\xff" * 32):
+            with self.assertRaises(ValueError):
+                core.Key(bad)
+        with self.assertRaises(ValueError):
+            core.key_from_phrase("one two three")
+        for w in (-1, 1 << 256):
+            with self.assertRaises(ValueError):
+                core.word(w)
+
+    def test_v3_calls(self) -> None:
+        r = {"k": "v3", "path": [live.WBNB, COIN], "fees": [2500]}
+        b, s = live.buy_call(r, COIN, ME, 5, 1)["data"], live.sell_call(r, COIN, ME, 7, 3)["data"]
+        self.assertIn(live.WBNB[2:] + "0009c4" + COIN[2:], b)
+        self.assertIn(COIN[2:] + "0009c4" + live.WBNB[2:], s)
+        self.assertEqual(s[2:10], "ac9650d8")
+        self.assertIn("49404b7c" + core.word(3) + core.word(ME), s)      # предел и получатель — в unwrapWETH9
+
+    def test_rpc_falls_back_and_rests(self) -> None:
+        asked: list[str] = []
+
+        class R(core.Rpc):
+            def _post(self, url: str, body: bytes) -> Any:
+                asked.append(url)
+                return {"error": {"code": -32005, "message": "limit exceeded"}} if url == "a" else {"result": "0x1"}
+        r = R(["a", "b"], clock=lambda: 100.0)
+        self.assertEqual([r.call("m", []), r.call("m", [])], ["0x1", "0x1"])
+        self.assertEqual(asked, ["a", "b", "b"])
+        with self.assertRaises(core.RpcRevert):
+            r._unwrap({"error": {"code": 3, "message": "x"}})
+        for bad in (None, {}, {"error": "no"}):
+            with self.assertRaises(core.RpcError):
+                r._unwrap(bad)
+        with self.assertRaises(core.RpcError):
+            core._dial("http://example.com", 1)
+        with self.assertRaises(core.RpcError):
+            live.num("0x")
+
+    def test_rpc_over_http(self) -> None:
+        srv = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(srv.close)
+
+        def serve() -> None:
+            for reply in (b'{"result":"0x2a"}', b'[{"id":0,"result":"0x1"},{"id":1,"error":{"code":3,"message":"no"}}]'):
+                c, _ = srv.accept()                       # соединение закрывается: второй запрос — заново
+                c.recv(65536)
+                c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: " + str(len(reply)).encode() + b"\r\n\r\n" + reply)
+                c.close()
+        threading.Thread(target=serve, daemon=True).start()
+        r = core.Rpc([f"http://127.0.0.1:{srv.getsockname()[1]}/x?y=1"], 5)
+        self.assertEqual(r.call("m", []), "0x2a")
+        a, b = r.many([("m", []), ("m", [])])
+        self.assertEqual((a, type(b)), ("0x1", core.RpcRevert))
+
+    def test_websocket_bell(self) -> None:
+        a, b = socket.socketpair()
+        lg = {"topics": [live.T_TRANSFER, "0x" + core.word(POOL), "0x" + core.word(HE)], "transactionHash": "0xabc",
+              "blockNumber": "0x5", "transactionIndex": "0x1"}
+
+        def frame(op: int, d: bytes) -> bytes:
+            return bytes([0x80 | op]) + (bytes([len(d)]) if len(d) < 126 else b"\x7e" + len(d).to_bytes(2, "big")) + d
+
+        def serve() -> None:
+            req = b.recv(4096).decode()
+            k = re.search(r"Key: (\S+)", req)
+            ok = base64.b64encode(hashlib.sha1((k[1] if k else "").encode() + core._WS_GUID.encode(), usedforsecurity=False).digest())
+            b.sendall(b"HTTP/1.1 101 X\r\nSec-WebSocket-Accept: " + ok + b"\r\n\r\n" + frame(9, b"\xff")
+                      + frame(1, json.dumps({"params": {"result": lg}}).encode())
+                      + frame(1, json.dumps({"params": {"result": {**lg, "removed": True}}}).encode()) + frame(8, b""))
+        threading.Thread(target=serve, daemon=True).start()
+        q: queue.Queue[Any] = queue.Queue()
+        ring = threading.Event()
+        bell = live.Bell("wss://x/", lambda: [HE], q, ring, dial=lambda _u: a)
+        with self.assertRaises(OSError):
+            bell.session()
+        self.assertEqual((q.get_nowait(), q.qsize(), ring.is_set()), ((HE, "0xabc", 5, 1), 0, True))
+        with self.assertRaises(OSError):
+            bell.take({"error": "x"}, [HE])
+        b.close()
+
+
+class Owner(unittest.TestCase):
+    def setUp(self) -> None:
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.d = d.name
+
+    def test_settings(self) -> None:
+        s = live.Store(os.path.join(self.d, "x.db"))
+        self.addCleanup(s.db.close)
+        self.assertEqual(s.get("amount_usd"), 5.0)
+        for k, v in (("amount_usd", "500"), ("amount_usd", "nan"), ("enabled", "да"), ("on_transfer", "x"), ("нет", "1"), ("max_buys_day", "x")):
+            with self.assertRaises(ValueError):
+                live.command(s, ["set", k, v])
+        self.assertEqual(live.command(s, ["set", "amount_usd", "7"]), "amount_usd = 7.0")
+        for bad in (["add", "0x12"], ["remove", HE], [], ["купи"]):
+            with self.assertRaises(ValueError):
+                live.command(s, bad)
+        live.command(s, ["add", HE.upper().replace("0X", "0x")])
+        self.assertEqual(s.leaders(), [HE])
+        self.assertIn(HE, live.command(s, ["status"]))
+
+    def test_key_file(self) -> None:
+        path = os.path.join(self.d, "wallet_key")
+        phrase = "test test test test test test test test test test test junk"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            with self.assertRaises(SystemExit):
+                live.set_key(path, lambda _p: phrase, lambda _p: "нет")
+            self.assertEqual(os.listdir(self.d), [])
+            addr = live.set_key(path, lambda _p: phrase, lambda _p: "да")
+            with self.assertRaises(SystemExit):
+                live.set_key(path, lambda _p: "0x" + "22" * 32, lambda _p: "нет")
+            with self.assertRaises(SystemExit) as e:
+                live.set_key(path, lambda _p: "секрет " * 5, lambda _p: "да")
+        self.assertNotIn("секрет", str(e.exception))
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        with open(path, encoding="ascii") as f:
+            saved = f.read()
+        self.assertNotIn("junk", saved)                                  # на диске — ключ одного адреса, не фраза
+        self.assertNotIn(saved.strip(), out.getvalue())
+        key = live.load_key({"CREDENTIALS_DIRECTORY": self.d})
+        self.assertEqual(key and key.address, addr)
+        self.assertIsNone(live.load_key({}))
+        with open(path, "w", encoding="ascii") as f:
+            f.write("мусор".encode().hex())
+        self.assertIsNone(live.load_key({"CREDENTIALS_DIRECTORY": self.d}))
+
+    def test_no_key_no_network(self) -> None:
+        with mock.patch.object(live.time, "sleep", side_effect=Down), mock.patch.object(core, "_dial", side_effect=AssertionError), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(Down):
+            live.serve(os.path.join(self.d, "x.db"), {})
+
+    def test_separate_from_autotrade_and_bot(self) -> None:
+        for name in ("tools/bsccopy_live.py", "tools/bsccopy_core.py", "deploy/whale-bsccopy.service", "tools/bsccopy-install.sh"):
+            with open(os.path.join(ROOT, name), encoding="utf-8") as f:
+                text = f.read()
+            for bad in ("import autotrade", "autotrade_data", "whale-autotrade.env", "BOT_TOKEN", "OKX_API", "hyperliquid.db"):
+                self.assertNotIn(bad, text, name)
+        with open(os.path.join(ROOT, "chains.cpp"), encoding="utf-8") as f:
+            bot = f.read()
+        for u in (*live.SIM_URLS, *live.LOG_URLS):                       # лимиты узлов бота не занимаем
+            self.assertNotIn(f'"{u}"', bot)
+
+
+if __name__ == "__main__":
+    unittest.main()

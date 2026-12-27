@@ -1,0 +1,1117 @@
+#!/usr/bin/env python3
+"""Копирование спотовых покупок кошельков на BSC DEX — реальные деньги.
+
+Отдельная служба (deploy/whale-bsccopy.service): свой пользователь, своя база,
+свой кошелёк. С автоторговлей OKX/Bitget и ботом ничего общего нет.
+Устройство, настройки и команды — docs/bsccopy.md.
+
+Правила владельца 27.12.2026 — в коде с пометкой «правило N»:
+ 1 кошельки добавляются вручную        2 купил новую монету — покупаем на 5 $
+ 3 продал любую часть — продаём всё    4 дальнейшие его продажи не важны
+ 5 купил снова после закрытия — новая сделка
+ 6 не продаёт — держим, выхода по времени нет
+ 7 нет денег — не покупаем и ждём      8 цена — любая в пределах разумного
+ 9 только спот, только BSC DEX"""
+from __future__ import annotations
+
+import contextlib
+import getpass
+import json
+import os
+import queue
+import re
+import sqlite3
+import sys
+import tempfile
+import threading
+import time
+from collections.abc import Callable, Sequence
+from typing import Any
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import bsccopy_core as core
+from bsccopy_core import Key, Rpc, RpcError, RpcRevert, abi_bytes, call_data, word
+
+WEI = 10**18
+Z = "0x" + "0" * 40
+WBNB = "0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c"
+USDT = "0x55d398326f99059ff775485246999027b3197955"
+USDC = "0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d"
+USD1 = "0x8d0d000ee44948fc98c9b98a4fa4921476f08b0d"
+USDS = (USDT, USDC, USD1)            # стейблы BSC, у всех 18 знаков
+# Деньги, а не «монета»: их покупка — не сделка, ими платят.
+BASE = {WBNB, *USDS, "0xe9e7cea3dedca5984780bafc599bd69add087d56", "0xc5f0f7b66764f6ec8c8dff7ba683102295e16409",
+        "0x7130d2a12b9bcbfae4f2634d864a1ee1ce3ead9c", "0x2170ed0880ac9a755fd29b2688956bd959f933f8"}
+# Flap Portal (кривая) — docs.flap.sh → Deployed Contract Addresses, BNB Chain, v5.29.1; сверено в сети 27.12.2026:
+# сам ведёт и монеты на кривой, и вышедшие на DEX, берёт и отдаёт BNB.
+PORTAL = "0xe2ce6ab80874fa9fa2aae65d277dd6b8e65c9de0"
+V2_ROUTER = "0x10ed43c718714eb63d5aa57b78b54704e256024e"      # PancakeSwap Router v2
+SMART_ROUTER = "0x13f4ea83d0bd40e75c8222255bc855a974568dd4"   # PancakeSwap SmartRouter (v3)
+MULTICALL = "0xca11bde05977b3631167028862be2a173976ca11"      # Multicall3: getEthBalance
+
+T_TRANSFER = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+
+
+def topic(sig: str) -> str:
+    return "0x" + core.keccak(sig.encode()).hex()
+
+
+T_SOLD = topic("TokenSold(uint256,address,address,uint256,uint256,uint256,uint256)")   # Flap Portal
+T_TRADE = {                                                                            # обмен в пуле DEX
+    topic("Swap(address,uint256,uint256,uint256,uint256,address)"),                    # Uniswap/Pancake v2
+    topic("Swap(address,address,int256,int256,uint160,uint128,int24)"),                # Uniswap v3
+    topic("Swap(address,address,int256,int256,uint160,uint128,int24,uint128,uint128)"),  # Pancake v3
+    topic("Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24)"),         # Uniswap v4
+    topic("Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24,uint16)"),  # Pancake Infinity
+    topic("Withdrawal(address,uint256)"),                                              # WBNB → BNB
+}
+S_TRANSFER = ("0xa9059cbb", "0x23b872dd")    # transfer, transferFrom
+
+# Узлы. Опрос и симуляция — не те адреса, что в списке бота (chains.cpp), чтобы не
+# занимать его лимиты; zan и pocket помнят старые блоки (dataseed — около минуты).
+# sequence.app — только догнать большой пропуск после простоя.
+SIM_URLS = ("https://bsc-dataseed2.bnbchain.org", "https://bsc-dataseed1.ninicoin.io",
+            "https://bsc-dataseed2.defibit.io", "https://api.zan.top/bsc-mainnet", "https://bsc.api.pocket.network")
+LOG_URLS = {"https://bsc-mainnet.gateway.tatum.io": 100, "https://public-bsc-mainnet.fastnode.io": 100,
+            "https://bsc.drpc.org": 100}
+FAR_URLS = {"https://nodes.sequence.app/bsc": 5000, "https://bsc-mainnet.gateway.tatum.io": 100}
+WS_URLS = ("wss://bsc-rpc.publicnode.com", "wss://bsc.drpc.org")
+SEND_URLS = ("https://bscrpc.pancakeswap.finance",)          # MEV Guard PancakeSwap: мимо общей очереди
+
+# Настройки: значение по умолчанию, от, до, что это.
+SETTINGS: dict[str, tuple[Any, Any, Any, str]] = {
+    "enabled": (False, None, None, "покупать новые монеты (start/stop); продажи идут всегда"),
+    "amount_usd": (5.0, 1.0, 50.0, "сколько долларов на монету — правило 2"),
+    # Ниже — предложено, владельцем ещё не подтверждено (27.12.2026).
+    "max_above_pct": (30.0, 0.0, 1000.0, "не входить, если цена выше его цены на столько %; 0 — не проверять"),
+    "max_tax_pct": (10.0, 0.0, 50.0, "не покупать, если налог с комиссией больше стольких % на сторону"),
+    "max_buys_day": (10, 0, 1000, "покупок за 24 часа, не больше"),
+    "max_loss_usd": (200.0, 0.0, 100000.0, "общие потери, после которых покупок больше нет"),
+    "reentry_after_full_exit": (False, None, None, "новая сделка — только если он до этого продал всё до конца"),
+    "on_transfer": ("hold", ("hold", "sell"), None, "он перевёл монету на другой адрес: hold — держим, sell — продаём"),
+    # Техника.
+    "max_age_sec": (60, 5, 3600, "сигнал старше — не покупаем"),
+    "buy_slippage_pct": (10.0, 0.5, 50.0, "проскальзывание покупки"),
+    "sell_slippage_pct": (10.0, 0.5, 50.0, "проскальзывание продажи (с повторами растёт до 50)"),
+    "reserve_bnb": (0.005, 0.0005, 1.0, "BNB, которые не тратятся на покупки: комиссия продаж"),
+    "gas_gwei": (0.125, 0.05, 5.0, "цена газа"),
+}
+BUYING, OPEN, SELLING, CLOSED, SKIPPED = "BUYING", "OPEN", "SELLING", "CLOSED", "SKIPPED"
+LIVE = (BUYING, OPEN, SELLING)
+
+POLL_SEC, WATCH_SEC, MARK_SEC = 5.0, 20.0, 20.0
+RESEND_SEC, REPLACE_SEC, LOST_CHECKS = 3.0, 15.0, 8
+GAS_MAX_GWEI = 5.0
+OVERLAP = 20               # блоков назад при каждом опросе: узел мог отдать блок без журнала
+DUST = 100                 # остаток меньше 1/100 — пыль
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS leaders(addr TEXT PRIMARY KEY, active INTEGER NOT NULL, added INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS seen(leader TEXT, tx TEXT, block INTEGER NOT NULL, idx INTEGER NOT NULL,
+  done INTEGER NOT NULL DEFAULT 0, tries INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(leader, tx));
+CREATE INDEX IF NOT EXISTS seen_new ON seen(done, block, idx);
+CREATE TABLE IF NOT EXISTS events(leader TEXT, token TEXT, tx TEXT, kind TEXT NOT NULL, block INTEGER NOT NULL,
+  idx INTEGER NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY(leader, token, tx));
+CREATE TABLE IF NOT EXISTS deals(id INTEGER PRIMARY KEY, leader TEXT NOT NULL, token TEXT NOT NULL,
+  state TEXT NOT NULL, sig_tx TEXT NOT NULL, sig_block INTEGER NOT NULL, sig_ts INTEGER NOT NULL,
+  rate REAL, qty TEXT NOT NULL DEFAULT '0', full TEXT NOT NULL DEFAULT '0', route TEXT, reason TEXT NOT NULL DEFAULT '',
+  cost_usd REAL NOT NULL DEFAULT 0, got_usd REAL NOT NULL DEFAULT 0, mark_usd REAL NOT NULL DEFAULT 0,
+  bought INTEGER, closed INTEGER, tries INTEGER NOT NULL DEFAULT 0, next_try REAL NOT NULL DEFAULT 0,
+  his_bal TEXT, his_block INTEGER, drops INTEGER NOT NULL DEFAULT 0, approved INTEGER NOT NULL DEFAULT 0,
+  UNIQUE(leader, token, sig_tx));
+CREATE TABLE IF NOT EXISTS txs(id INTEGER PRIMARY KEY, wallet TEXT NOT NULL, deal INTEGER NOT NULL, kind TEXT NOT NULL,
+  nonce INTEGER NOT NULL, dst TEXT NOT NULL, data TEXT NOT NULL, value TEXT NOT NULL, gas INTEGER NOT NULL,
+  gas_price INTEGER NOT NULL, pre_qty TEXT NOT NULL, bnb_usd REAL NOT NULL, state TEXT NOT NULL,
+  hashes TEXT NOT NULL, raws TEXT NOT NULL, sent REAL NOT NULL, first REAL NOT NULL, checks INTEGER NOT NULL DEFAULT 0);
+CREATE UNIQUE INDEX IF NOT EXISTS one_in_flight ON txs(state) WHERE state='pending';
+"""
+
+
+def log(s: str) -> None:
+    print(f"[BSC-COPY] {s}", flush=True)
+
+
+def is_addr(s: str) -> bool:
+    return re.fullmatch(r"0x[0-9a-f]{40}", s) is not None
+
+
+def short(a: str) -> str:
+    return a[:8] + "…" + a[-4:]
+
+
+# ── база ────────────────────────────────────────────────────────────────────
+class Store:
+    """Своя база SQLite. Всё, что решено, записано до того, как сделано."""
+
+    def __init__(self, path: str) -> None:
+        self.db = sqlite3.connect(path, timeout=10, isolation_level=None)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=FULL")
+        self.db.executescript(SCHEMA)
+
+    def q(self, sql: str, *a: Any) -> list[sqlite3.Row]:
+        return self.db.execute(sql, a).fetchall()
+
+    def one(self, sql: str, *a: Any) -> Any:
+        r = self.db.execute(sql, a).fetchone()
+        return r[0] if r else None
+
+    @contextlib.contextmanager
+    def tx(self) -> Any:
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
+        self.db.execute("COMMIT")
+
+    def meta(self, k: str) -> str | None:
+        v: str | None = self.one("SELECT v FROM meta WHERE k=?", k)
+        return v
+
+    def put(self, k: str, v: object) -> None:
+        self.db.execute("INSERT INTO meta VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, str(v)))
+
+    def get(self, name: str) -> Any:
+        v = self.meta("set:" + name)
+        return SETTINGS[name][0] if v is None else json.loads(v)
+
+    def set(self, name: str, raw: str) -> Any:
+        """Настройка из строки; чужое имя или значение вне пределов — ValueError."""
+        if name not in SETTINGS:
+            raise ValueError(f"нет такой настройки: {name}")
+        default, lo, hi, _ = SETTINGS[name]
+        v: Any
+        if isinstance(default, bool):
+            if raw not in ("0", "1"):
+                raise ValueError("нужно 0 или 1")
+            v = raw == "1"
+        elif isinstance(default, str):
+            if raw not in lo:
+                raise ValueError("нужно одно из: " + ", ".join(lo))
+            v = raw
+        else:
+            v = type(default)(raw)
+            if not lo <= v <= hi:      # nan сюда тоже не проходит
+                raise ValueError(f"нужно от {lo} до {hi}")
+        self.put("set:" + name, json.dumps(v))
+        return v
+
+    def deal(self, i: int, **kv: Any) -> None:
+        self.db.execute("UPDATE deals SET " + ",".join(k + "=?" for k in kv) + " WHERE id=?", (*kv.values(), i))  # noqa: S608 — имена полей из кода
+
+    def leaders(self) -> list[str]:
+        """За кем следим: активные и те, по чьим сделкам у нас ещё есть монеты."""
+        return [r[0] for r in self.q("SELECT addr FROM leaders WHERE active=1 UNION "
+                                     "SELECT leader FROM deals WHERE state IN ('BUYING','OPEN','SELLING')")]
+
+
+# ── разбор его транзакции ───────────────────────────────────────────────────
+def net_moves(receipt: dict[str, Any], who: str) -> dict[str, int]:
+    """Монета → сколько пришло (+) или ушло (−) у who за транзакцию."""
+    net: dict[str, int] = {}
+    for lg in receipt["logs"]:
+        t = lg["topics"]
+        if len(t) == 3 and t[0] == T_TRANSFER and len(lg["data"]) == 66:
+            v, a = int(lg["data"], 16), lg["address"].lower()
+            net[a] = net.get(a, 0) + v * (("0x" + t[2][-40:] == who) - ("0x" + t[1][-40:] == who))
+    return {a: v for a, v in net.items() if v}
+
+
+def is_trade(tx: dict[str, Any], receipt: dict[str, Any], token: str, who: str) -> bool:
+    """Обмен, а не перевод: вызван не сам токен (transfer монеты с налогом тоже
+    задевает пул — её же налог продаётся), и в журнале — обмен в пуле, продажа
+    через Portal или деньги, пришедшие кошельку."""
+    if (tx["to"] or "").lower() == token:
+        return False
+    if any(v > 0 for a, v in net_moves(receipt, who).items() if a in BASE):
+        return True
+    for lg in receipt["logs"]:
+        if lg["topics"] and lg["topics"][0] in T_TRADE:
+            return True
+        if lg["topics"] and lg["topics"][0] == T_SOLD and lg["address"].lower() == PORTAL:
+            return True
+    return False
+
+
+def classify(tx: dict[str, Any], receipt: dict[str, Any], who: str, bnb_usd: Callable[[], float]) -> list[dict[str, Any]]:
+    """События кошелька who: buy (монет за 1 BNB — rate), sell, transfer.
+    Покупка — только им самим подписанная и оплаченная: чужие рассылки токенов — не покупка."""
+    if receipt["status"] != "0x1":
+        return []
+    net, own = net_moves(receipt, who), tx["from"].lower() == who
+    paid = int(tx["value"], 16) if own else 0
+    out: list[dict[str, Any]] = []
+    for a, v in net.items():
+        if a in BASE:
+            continue
+        if v < 0:
+            out.append({"token": a, "kind": "sell" if is_trade(tx, receipt, a, who) else "transfer", "rate": None})
+        elif own and (paid or any(x < 0 for x in net.values())) and (tx["to"] or "").lower() != a:
+            bnb = paid - net.get(WBNB, 0)
+            usd = -sum(net.get(u, 0) for u in USDS)
+            if usd > 0:
+                bnb += int(usd / bnb_usd())
+            out.append({"token": a, "kind": "buy", "got": v, "rate": v / bnb if bnb > 0 else None})
+    return sorted(out, key=lambda e: e["kind"] == "buy")    # обмен монеты на монету: сначала продажа
+
+
+# ── маршруты: Portal, PancakeSwap v2 и v3 ───────────────────────────────────
+Route = dict[str, Any]
+NEVER = 2**40
+
+
+def routes(token: str) -> list[list[Route]]:
+    """Группы маршрутов: вторая — если в первой ничего не вышло."""
+    r: list[Route] = [{"k": "v2", "path": [WBNB, token]}]
+    r += [{"k": "v2", "path": [WBNB, u, token]} for u in USDS]
+    for fee in (100, 500, 2500, 10000):
+        r += [{"k": "v3", "path": [WBNB, token], "fees": [fee]}, {"k": "v3", "path": [WBNB, USDT, token], "fees": [100, fee]}]
+    return [[{"k": "portal"}], r]
+
+
+def spender(r: Route) -> str:
+    return {"portal": PORTAL, "v2": V2_ROUTER, "v3": SMART_ROUTER}[r["k"]]
+
+
+def _portal(a: str, b: str, amount: int, least: int) -> str:
+    return call_data("swapExactInput((address,address,uint256,uint256,bytes))", 32, a, b, amount, least, 160, 0)
+
+
+def _v3(tokens: Sequence[str], fees: Sequence[int], to: str, amount: int, least: int) -> str:
+    p = tokens[0][2:] + "".join(f"{f:06x}{t[2:]}" for f, t in zip(fees, tokens[1:], strict=True))
+    return call_data("exactInput((bytes,address,uint256,uint256))", 32, 128, to, amount, least) + abi_bytes(p)
+
+
+def buy_call(r: Route, token: str, me: str, value: int, least: int) -> dict[str, str]:
+    if r["k"] == "portal":
+        d = _portal(Z, token, value, least)
+    elif r["k"] == "v2":
+        d = call_data("swapExactETHForTokensSupportingFeeOnTransferTokens(uint256,address[],address,uint256)",
+                      least, 128, me, NEVER, len(r["path"]), *r["path"])
+    else:
+        d = _v3(r["path"], r["fees"], me, value, least)
+    return {"from": me, "to": spender(r), "value": hex(value), "data": d}
+
+
+def sell_call(r: Route, token: str, me: str, amount: int, least: int) -> dict[str, str]:
+    if r["k"] == "portal":
+        d = _portal(token, Z, amount, least)
+    elif r["k"] == "v2":
+        d = call_data("swapExactTokensForETHSupportingFeeOnTransferTokens(uint256,uint256,address[],address,uint256)",
+                      amount, least, 160, me, NEVER, len(r["path"]), *r["path"][::-1])
+    else:   # v3 отдаёт WBNB: обмен на адрес роутера и сразу BNB нам
+        a = _v3(r["path"][::-1], r["fees"][::-1], "0x" + "0" * 39 + "2", amount, 0)[2:]
+        b = call_data("unwrapWETH9(uint256,address)", least, me)[2:]
+        parts = [abi_bytes(a), abi_bytes(b)]
+        d = call_data("multicall(bytes[])", 32, 2, 64, 64 + len(parts[0]) // 2) + "".join(parts)
+    return {"from": me, "to": spender(r), "value": "0x0", "data": d}
+
+
+def approve_call(token: str, me: str, who: str, amount: int) -> dict[str, str]:
+    return {"from": me, "to": token, "value": "0x0", "data": call_data("approve(address,uint256)", who, amount)}
+
+
+def bal_call(token: str, who: str) -> dict[str, str]:
+    return {"from": who, "to": token, "data": call_data("balanceOf(address)", who)}
+
+
+def bnb_call(who: str) -> dict[str, str]:
+    return {"from": who, "to": MULTICALL, "data": call_data("getEthBalance(address)", who)}
+
+
+def num(h: Any) -> int:
+    """Число из ответа контракта; пусто — ошибка узла, а не ноль."""
+    if not isinstance(h, str) or not re.fullmatch(r"0x[0-9a-fA-F]{1,64}", h[:66]):
+        raise RpcError("ответ — не число")
+    return int(h[:66], 16)
+
+
+class Chain:
+    """Всё, что нужно от сети."""
+
+    def __init__(self, sim: Rpc, logs: dict[str, int], far: dict[str, int], send: Sequence[str],
+                 clock: Callable[[], float] = time.time) -> None:
+        self.rpc, self.send_first, self.clock = sim, list(send), clock
+        self.logs, self.far = Rpc(list(logs), 8, sim.dial), Rpc(list(far), 15, sim.dial)
+        self.span = {**far, **logs}
+        self.far_span = far
+        self.sender = Rpc([*send, *sim.urls], 5, sim.dial)
+        self._usd, self._gas = (0.0, 0.0), (0, 0.0)
+        self._turn = 0
+
+    def bnb_usd(self) -> float:
+        """Цена BNB: пул WBNB/USDT на PancakeSwap v2, раз в минуту."""
+        if self.clock() - self._usd[1] > 60:
+            r = self.rpc.call("eth_call", [{"to": V2_ROUTER, "data": call_data(
+                "getAmountsOut(uint256,address[])", WEI, 64, 2, WBNB, USDT)}, "latest"])
+            p = num("0x" + r[2 + 64 * 3:2 + 64 * 4]) / WEI
+            if not 10 < p < 100000:
+                raise RpcError(f"цена BNB {p} — не похоже на правду")
+            self._usd = (p, self.clock())
+        return self._usd[0]
+
+    def simulate(self, me: str, batches: Sequence[Sequence[dict[str, str]]], block: int,
+                 extra: int = 0) -> list[list[dict[str, Any]]]:
+        """Каждая пачка вызовов — подряд от нашего адреса на последнем блоке, ничего не
+        отправляя. Узел, не видевший block, не годится. extra — BNB сверх нашего остатка."""
+        over = {"stateOverrides": {me: {"balance": hex(extra)}}} if extra else {}
+        ask: list[tuple[str, list[Any]]] = [("eth_blockNumber", [])]
+        ask += [("eth_simulateV1", [{"blockStateCalls": [{**over, "calls": list(b)}]}, "latest"]) for b in batches]
+
+        def fresh(url: str) -> list[list[dict[str, Any]]]:
+            head, *sims = self.rpc.many_at(url, ask)
+            if num(head) < block:
+                raise RpcError("узел отстал")
+            for r in sims:
+                if isinstance(r, RpcRevert):
+                    raise RpcError(str(r))
+            return [r[0]["calls"] for r in sims]
+        got: list[list[dict[str, Any]]] = self.rpc.any(fresh)
+        return got
+
+    def balance(self, token: str, who: str, block: int | None = None) -> int:
+        at = hex(block) if block else "latest"
+        return num(self.rpc.call("eth_call", [bal_call(token, who), at]))
+
+    def bnb(self, who: str, block: int | None = None) -> int:
+        return num(self.rpc.call("eth_getBalance", [who, hex(block) if block else "latest"]))
+
+    def head(self) -> int:
+        return num(self.rpc.call("eth_blockNumber", []))
+
+    def gas(self) -> int:
+        """Цена газа сети, раз в 5 секунд."""
+        if self.clock() - self._gas[1] > 5:
+            self._gas = (num(self.rpc.call("eth_gasPrice", [])), self.clock())
+        return self._gas[0]
+
+    def details(self, tx: str, block: int) -> tuple[dict[str, Any], dict[str, Any], int] | None:
+        """(транзакция, её чек, время блока); ни один узел её не видит — None."""
+        dead = 0
+        for url in self.rpc.order():
+            try:
+                t, r, b = self.rpc.many_at(url, [("eth_getTransactionByHash", [tx]), ("eth_getTransactionReceipt", [tx]),
+                                                 ("eth_getBlockByNumber", [hex(block), False])])
+            except RpcError:
+                dead += 1
+                continue
+            if isinstance(t, dict) and isinstance(r, dict) and isinstance(b, dict):
+                return t, r, int(b["timestamp"], 16)
+        if dead == len(self.rpc.urls):
+            raise RpcError("ни один узел не ответил про транзакцию")
+        return None
+
+    def receipt(self, h: str, everywhere: bool = False) -> dict[str, Any] | None:
+        got: dict[str, Any] | None = None
+        if not everywhere:
+            got = self.rpc.call("eth_getTransactionReceipt", [h])
+            return got
+        for url in self.rpc.urls:        # отказ любого узла — RpcError: «нет» должны сказать все
+            got = got or self.rpc.at(url, "eth_getTransactionReceipt", [h])
+        return got
+
+    def moves(self, leaders: Sequence[str], a: int, token: str | None = None, far: bool = False) -> tuple[int, list[tuple[str, str, int, int]]]:
+        """Движения токенов у кошельков с блока a: (по какой блок включительно, [(кошелёк, tx, блок, номер)]).
+        Узел сам говорит свой последний блок: журнал дальше него не спрашиваем."""
+        pads = ["0x" + word(x) for x in leaders]
+        spans = self.far_span if far else self.span
+        rpc = self.far if far else self.logs
+        if not far:                       # опрос — по кругу, чтобы не занимать один узел
+            self._turn += 1
+            rpc.urls = rpc.urls[1:] + rpc.urls[:1]
+
+        def ask(url: str) -> tuple[int, list[tuple[str, str, int, int]]]:
+            b = min(num(rpc.at(url, "eth_blockNumber", [])), a + spans[url] - 1)
+            if b < a:
+                raise RpcError("узел отстал")
+            got = []
+            for side in ([[T_TRANSFER], pads], [[T_TRANSFER], None, pads]):
+                if token and side[1] is None:
+                    continue              # по одной монете ищем только то, что ушло
+                f: dict[str, Any] = {"fromBlock": hex(a), "toBlock": hex(b), "topics": side}
+                if token:
+                    f["address"] = token
+                for lg in rpc.at(url, "eth_getLogs", [f]):
+                    got.append(hit(lg, 2 if side[1] is None else 1))
+            return b, got
+        out: tuple[int, list[tuple[str, str, int, int]]] = rpc.any(ask)
+        return out
+
+    def send(self, raw: str, everywhere: bool) -> None:
+        """Отправка. Одна и та же подписанная транзакция сколько угодно раз — одна сделка."""
+        for u in self.sender.urls if everywhere else self.send_first:
+            try:
+                self.sender.at(u, "eth_sendRawTransaction", [raw])
+            except (RpcError, RpcRevert) as e:
+                if "known" not in str(e) and "nonce too low" not in str(e):
+                    log(f"узел не принял транзакцию: {e}")
+
+
+def hit(lg: dict[str, Any], side: int) -> tuple[str, str, int, int]:
+    return ("0x" + lg["topics"][side][-40:], lg["transactionHash"], int(lg["blockNumber"], 16),
+            int(lg["transactionIndex"], 16))
+
+
+# ── служба ──────────────────────────────────────────────────────────────────
+class Copier:
+    def __init__(self, store: Store, chain: Chain, key: Key, clock: Callable[[], float] = time.time) -> None:
+        self.s, self.c, self.key, self.clock = store, chain, key, clock
+        self.me = key.address
+        self.bell: queue.Queue[tuple[str, str, int, int]] = queue.Queue()
+        self._poll = self._watch = self._mark = self._resent = 0.0
+
+    def adopt(self) -> None:
+        """Кошелёк сменили — сделки старого кошелька этой службе уже не продать."""
+        old = self.s.meta("me")
+        if old and old != self.me:
+            with self.s.tx():
+                self.s.db.execute("UPDATE txs SET state='lost' WHERE state='pending'")
+                for d in self.s.q("SELECT id FROM deals WHERE state IN ('BUYING','OPEN','SELLING')"):
+                    self.close(d["id"], f"кошелёк сменён, монеты остались на {old}")
+        self.s.put("me", self.me)
+
+    # — сигналы —
+    def hear(self) -> None:
+        """Звонки WebSocket — в очередь на диске."""
+        while True:
+            try:
+                h = self.bell.get_nowait()
+            except queue.Empty:
+                return
+            self.enqueue([h])
+
+    def enqueue(self, hits: Sequence[tuple[str, str, int, int]]) -> None:
+        for h in hits:
+            self.s.db.execute("INSERT OR IGNORE INTO seen(leader,tx,block,idx) VALUES(?,?,?,?)", h)
+
+    def poll(self) -> None:
+        """Опрос журнала с последнего просмотренного блока: после обрыва связи или
+        перезапуска догоняет всё. Курсор двигается, только когда журнал получен."""
+        ls = self.s.leaders()
+        cur = self.s.meta("cursor")
+        if cur is None or not ls:
+            self.s.put("cursor", self.c.head())
+            return
+        a = max(1, int(cur) - OVERLAP + 1)
+        far = self.c.head() - int(cur) > 1000
+        b, hits = self.c.moves(ls, a, far=far)
+        with self.s.tx():
+            self.enqueue(hits)
+            self.s.put("cursor", max(b, int(cur)))
+        if b > int(cur) + 50:
+            self._poll = 0.0               # отстаём — следующий кусок сразу
+
+    def digest(self) -> None:
+        """Разбор очереди строго по порядку блоков: не разобрана одна транзакция
+        кошелька — следующие его транзакции ждут."""
+        stuck: set[str] = set()
+        for r in self.s.q("SELECT * FROM seen WHERE done=0 ORDER BY block, idx LIMIT 200"):
+            if r["leader"] in stuck:
+                continue
+            d = self.c.details(r["tx"], r["block"])
+            if d is None:
+                # Блок отброшен сетью — транзакции нет ни у кого; через минуты перестаём ждать.
+                stuck.add(r["leader"])
+                self.s.db.execute("UPDATE seen SET tries=tries+1, done=(tries>=300) WHERE leader=? AND tx=?", (r["leader"], r["tx"]))
+                continue
+            tx, rec, ts = d
+            evs = classify(tx, rec, r["leader"], self.c.bnb_usd)
+            for e in evs:                  # остаток до покупки: узнать до записи в базу
+                if e["kind"] == "buy" and self.fresh(ts) and self.known(r["leader"], e["token"]) in (None, CLOSED):
+                    e["had"] = max(0, self.c.balance(e["token"], r["leader"], r["block"]) - e["got"])
+            with self.s.tx():
+                for e in evs:
+                    self.on_event(r, e, ts)
+                self.s.db.execute("UPDATE seen SET done=1 WHERE leader=? AND tx=?", (r["leader"], r["tx"]))
+
+    def fresh(self, ts: int) -> bool:
+        return self.clock() - ts <= float(self.s.get("max_age_sec"))
+
+    def known(self, leader: str, token: str) -> str | None:
+        r = self.last(leader, token)
+        return r["state"] if r else None
+
+    def last(self, leader: str, token: str) -> sqlite3.Row | None:
+        r = self.s.q("SELECT * FROM deals WHERE leader=? AND token=? ORDER BY sig_block DESC, id DESC LIMIT 1", leader, token)
+        return r[0] if r else None
+
+    def on_event(self, r: sqlite3.Row, e: dict[str, Any], ts: int) -> None:
+        """Правила владельца 27.12.2026 — здесь; только запись решений, без сети."""
+        leader, token, kind = r["leader"], e["token"], e["kind"]
+        new = self.s.db.execute("INSERT OR IGNORE INTO events VALUES(?,?,?,?,?,?,?)",
+                                (leader, token, r["tx"], kind, r["block"], r["idx"], ts)).rowcount
+        if not new:
+            return
+        d = self.last(leader, token)
+        if kind == "transfer":
+            if d and d["state"] in LIVE:
+                log(f"{short(leader)} перевёл {token} на другой адрес — это не продажа, on_transfer={self.s.get('on_transfer')}")
+                if self.s.get("on_transfer") == "sell":
+                    self.exit(d, "он перевёл монету")
+            return
+        if kind == "sell":
+            # правило владельца 27.12.2026: «продал любую часть — продаём всё своё»;
+            # «дальнейшие продажи остатка этой старой сделки игнорируем» (CLOSED — ничего).
+            if d and d["state"] in (BUYING, OPEN, SKIPPED):
+                self.exit(d, "он продал")
+            return
+        # Покупка. Правило владельца 27.12.2026: «купил новую монету — покупаем её на 5 $»;
+        # открытая монета второй раз не покупается; пропущенная — не догоняется, пока он не продаст.
+        if d and d["state"] in (BUYING, OPEN, SKIPPED):
+            return
+        why = ""
+        if self.s.one("SELECT 1 FROM leaders WHERE addr=? AND active=1", leader) is None:
+            why = "кошелёк снят с копирования"
+        elif not self.s.get("enabled"):
+            why = "покупки выключены"
+        elif not self.fresh(ts):
+            why = "сигнал устарел"
+        elif self.s.one("SELECT 1 FROM events WHERE leader=? AND token=? AND kind='sell' AND (block>? OR (block=? AND idx>?))",
+                        leader, token, r["block"], r["block"], r["idx"]):
+            why = "он уже продаёт"
+        elif e.get("had", 0) * DUST > e["got"]:
+            # правило владельца 27.12.2026: «купил ту же монету снова после закрытия — новая сделка»
+            if d is None:
+                why = "монета была у него до начала копирования"
+            elif self.s.get("reentry_after_full_exit"):
+                why = "он ещё не продал всё от прошлой сделки"
+        his = str(e["had"] + e["got"]) if "had" in e else None
+        self.s.db.execute("INSERT INTO deals(leader,token,state,sig_tx,sig_block,sig_ts,rate,reason,his_bal,his_block) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                          (leader, token, SKIPPED if why else BUYING, r["tx"], r["block"], ts, e["rate"], why, his, r["block"]))
+        log(f"{short(leader)} купил {token}: " + (f"пропуск — {why}" if why else "покупаем"))
+
+    def exit(self, d: sqlite3.Row, why: str) -> None:
+        """Сделка на выход; покупка, которой ещё нет ни в сети, ни в кошельке, просто отменяется."""
+        flying = self.s.one("SELECT 1 FROM txs WHERE deal=? AND kind='buy' AND state='pending'", d["id"])
+        if d["state"] == SKIPPED or (d["state"] == BUYING and not flying):
+            self.close(d["id"], d["reason"] or why + " раньше, чем мы купили")
+        else:
+            self.s.deal(d["id"], state=SELLING, reason=why, tries=0, next_try=0)
+            log(f"продаём {d['token']}: {why}")
+
+    def close(self, i: int, why: str) -> None:
+        self.s.deal(i, state=CLOSED, reason=why, closed=int(self.clock()), mark_usd=0)
+
+    def skip(self, d: sqlite3.Row, why: str) -> None:
+        self.s.deal(d["id"], state=SKIPPED, reason=why, mark_usd=0)
+        log(f"не купили {d['token']}: {why}")
+
+    # — наша транзакция: в полёте всегда не больше одной —
+    def submit(self, deal: int, kind: str, call: dict[str, str], gas: int, pre: int) -> None:
+        """Подписать, записать на диск и только потом отправить. Перезапуск между
+        записью и отправкой не страшен: settle() пошлёт ту же самую транзакцию."""
+        nonce = num(self.c.rpc.call("eth_getTransactionCount", [self.me, "latest"]))
+        done = self.s.one("SELECT MAX(nonce) FROM txs WHERE wallet=?", self.me)
+        if done is not None and nonce <= done:
+            raise RpcError("узел отстал: старый nonce")
+        usd, price, now = self.c.bnb_usd(), self.gas_price(), self.clock()
+        raw, h = core.sign_tx(self.key, nonce=nonce, gas_price=price, gas=gas, to=call["to"],
+                              value=int(call["value"], 16), data=call["data"])
+        self.s.db.execute("INSERT INTO txs(wallet,deal,kind,nonce,dst,data,value,gas,gas_price,pre_qty,bnb_usd,state,hashes,raws,sent,first)"
+                          " VALUES(?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?,?)",
+                          (self.me, deal, kind, nonce, call["to"], call["data"], str(int(call["value"], 16)), gas, price, str(pre), usd,
+                           json.dumps([h]), json.dumps([raw]), now, now))
+        log(f"{kind}: сделка {deal}, nonce {nonce}, {h}")
+        self.c.send(raw, everywhere=False)
+
+    def gas_price(self) -> int:
+        return int(min(max(self.c.gas(), self.s.get("gas_gwei") * 1e9), GAS_MAX_GWEI * 1e9))
+
+    def settle(self) -> bool:
+        """Довести нашу транзакцию до ответа сети. → свободны ли мы для следующей."""
+        rows = self.s.q("SELECT * FROM txs WHERE state='pending'")
+        if not rows:
+            return True
+        t, now = rows[0], self.clock()
+        for i, h in enumerate(json.loads(t["hashes"])):
+            rec = self.c.receipt(h)
+            if rec:
+                self.finish(t, rec, i)
+                return True
+        if num(self.c.rpc.call("eth_getTransactionCount", [self.me, "latest"])) > t["nonce"]:
+            # Номер занят, а чека нет: узел отстал или кошельком пользовались вручную.
+            self.s.db.execute("UPDATE txs SET checks=checks+1 WHERE id=?", (t["id"],))
+            if t["checks"] + 1 >= LOST_CHECKS and now - t["first"] > 20:
+                for i, h in enumerate(json.loads(t["hashes"])):
+                    rec = self.c.receipt(h, everywhere=True)
+                    if rec:
+                        self.finish(t, rec, i)
+                        return True
+                self.lost(t)
+                return True
+            return False
+        if now - t["sent"] > REPLACE_SEC:
+            self.replace(t, now)
+        elif now - max(t["first"], self._resent) > RESEND_SEC:
+            self._resent = now
+            self.c.send(json.loads(t["raws"])[-1], everywhere=True)
+        return False
+
+    def replace(self, t: sqlite3.Row, now: float) -> None:
+        """Застряла: тот же nonce, комиссия выше — в сеть попадёт только одна. Покупка,
+        не прошедшая вовремя, заменяется пустым переводом себе: цена уже ушла."""
+        cap = int(GAS_MAX_GWEI * 1e9)
+        price = min(max(t["gas_price"] * 13 // 10, self.gas_price()), cap)
+        if price <= t["gas_price"]:
+            self.c.send(json.loads(t["raws"])[-1], everywhere=True)
+            self.s.db.execute("UPDATE txs SET sent=? WHERE id=?", (now, t["id"]))
+            return
+        buy = t["kind"] == "buy"
+        raw, h = core.sign_tx(self.key, nonce=t["nonce"], gas_price=price, gas=21000 if buy else t["gas"],
+                              to=self.me if buy else t["dst"], value=0 if buy else int(t["value"]), data="0x" if buy else t["data"])
+        self.s.db.execute("UPDATE txs SET hashes=?, raws=?, gas_price=?, sent=? WHERE id=?",
+                          (json.dumps([*json.loads(t["hashes"]), h]), json.dumps([*json.loads(t["raws"]), raw]), price, now, t["id"]))
+        log(f"{t['kind']} застряла — замена с комиссией {price / 1e9:.3f} gwei: {h}")
+        self.c.send(raw, everywhere=True)
+
+    def finish(self, t: sqlite3.Row, rec: dict[str, Any], which: int) -> None:
+        """Итог по факту: монеты и BNB — из остатков кошелька на блоке чека, а не из расчёта."""
+        d = self.s.q("SELECT * FROM deals WHERE id=?", t["deal"])[0]
+        ok, block = rec["status"] == "0x1", int(rec["blockNumber"], 16)
+        cancelled = t["kind"] == "buy" and which > 0
+        fee = int(rec["gasUsed"], 16) * int(rec["effectiveGasPrice"], 16)
+        usd, wei = t["bnb_usd"], self.c.bnb(self.me, block) - self.c.bnb(self.me, block - 1)
+        have = self.c.balance(d["token"], self.me, block)
+        with self.s.tx():
+            self.s.db.execute("UPDATE txs SET state=? WHERE id=?", ("ok" if ok else "fail", t["id"]))
+            if t["kind"] == "sell" and ok:
+                self.s.deal(d["id"], got_usd=d["got_usd"] + max(0, wei + fee) / WEI * usd, cost_usd=d["cost_usd"] + fee / WEI * usd)
+                self.sold(d, int(t["pre_qty"]) - have)
+            else:
+                self.s.deal(d["id"], cost_usd=d["cost_usd"] + max(fee, -wei) / WEI * usd)
+            if t["kind"] == "approve":
+                self.s.deal(d["id"], approved=1)      # заранее — одна попытка; дальше разрешение проверит продажа
+            if t["kind"] != "buy" and not ok:
+                self.later(d, f"{t['kind']} не прошла в сети")
+            if t["kind"] == "buy":
+                self.bought(d, max(0, have - int(t["pre_qty"])) if ok and not cancelled else 0,
+                            "покупка не успела" if cancelled else "покупка не прошла в сети")
+
+    def bought(self, d: sqlite3.Row, got: int, why: str) -> None:
+        if got:
+            self.s.deal(d["id"], qty=str(got), full=str(got), bought=int(self.clock()), tries=0, next_try=0,
+                        state=SELLING if d["state"] == SELLING else OPEN)
+            log(f"куплено {d['token']}: {got / WEI:.6g}")
+        elif d["state"] == SELLING:
+            self.close(d["id"], why)
+        elif why == "покупка не прошла в сети" and d["tries"] < 1 and self.fresh(d["sig_ts"]):
+            self.s.deal(d["id"], tries=d["tries"] + 1)      # цена ушла за предел проскальзывания — ещё одна попытка
+        else:
+            self.skip(d, why)
+
+    def sold(self, d: sqlite3.Row, gone: int) -> None:
+        left = max(0, int(d["qty"]) - gone)
+        if left * DUST <= int(d["full"]):
+            self.close(d["id"], d["reason"])
+            log(f"продано {d['token']}, сделка {d['id']} закрыта")
+        else:
+            self.s.deal(d["id"], qty=str(left), next_try=0)
+
+    def lost(self, t: sqlite3.Row) -> None:
+        """Нашей транзакции в сети нет, а номер занят другой. Верим кошельку."""
+        d = self.s.q("SELECT * FROM deals WHERE id=?", t["deal"])[0]
+        have = self.c.balance(d["token"], self.me)
+        with self.s.tx():
+            self.s.db.execute("UPDATE txs SET state='lost' WHERE id=?", (t["id"],))
+            if t["kind"] == "buy":
+                got = max(0, have - int(t["pre_qty"]))
+                if got:
+                    self.s.deal(d["id"], cost_usd=d["cost_usd"] + int(t["value"]) / WEI * t["bnb_usd"])
+                self.bought(d, got, "покупка вытеснена другой транзакцией кошелька")
+        log(f"{t['kind']} сделки {d['id']}: номер занят другой транзакцией — сверились с кошельком")
+
+    # — покупка —
+    def risk(self) -> str:
+        """Предложенные пределы: число покупок и общие потери."""
+        n = self.s.one("SELECT COUNT(*) FROM txs WHERE kind='buy' AND state IN ('ok','pending') AND first>?", self.clock() - 86400)
+        if n >= self.s.get("max_buys_day"):
+            return f"уже {n} покупок за 24 часа"
+        if self.loss() >= self.s.get("max_loss_usd"):
+            return f"общие потери {self.loss():.0f} $ — предел"
+        return ""
+
+    def loss(self) -> float:
+        """Потери: потрачено с комиссиями − получено − сколько дадут сейчас за то, что держим."""
+        return float(self.s.one("SELECT COALESCE(SUM(cost_usd-got_usd-mark_usd),0) FROM deals"))
+
+    def reserve(self) -> int:
+        """BNB, которых хватит на разрешение и продажу каждой открытой монеты с двойным запасом."""
+        n = self.s.one("SELECT COUNT(*) FROM deals WHERE state IN ('BUYING','OPEN','SELLING')") + 1
+        return int(max(self.s.get("reserve_bnb") * WEI, 2 * n * 1_200_000 * self.gas_price()))
+
+    def buy(self, d: sqlite3.Row) -> None:
+        why = "" if self.s.get("enabled") else "покупки выключены"
+        why = why or ("" if self.fresh(d["sig_ts"]) else "сигнал устарел") or self.risk()
+        if why:
+            self.skip(d, why)
+            return
+        usd = self.c.bnb_usd()
+        value = int(self.s.get("amount_usd") / usd * WEI)      # правило 2: «на 5 $. Никаких пропорций»
+        if self.c.bnb(self.me) < value + self.reserve():
+            # правило владельца 27.12.2026: «нет денег — ничего не покупаем и ждём его продажи или пополнения»
+            self.skip(d, "нет денег на покупку и запас на комиссию")
+            return
+        found = self.find_buy(d["token"], value, d["sig_block"])
+        if found is None:
+            self.skip(d, "нет пути покупки за BNB (Portal, PancakeSwap v2/v3)")
+            return
+        r, got, gas, pre = found
+        cap = self.s.get("max_above_pct")
+        least = int(got * (1 - self.s.get("buy_slippage_pct") / 100))
+        if cap:
+            if not d["rate"]:
+                self.skip(d, "не видно его цены")
+                return
+            above = (d["rate"] * value / got - 1) * 100
+            if above > cap:
+                self.skip(d, f"цена уже на {above:.0f} % выше его цены")
+                return
+            least = max(least, int(d["rate"] * value / (1 + cap / 100)))
+        back = self.trial(d["token"], r, value, got, d["sig_block"])
+        if back is None:
+            self.skip(d, "пробная продажа не проходит")
+            return
+        side = (1 - (back / value) ** 0.5) * 100
+        if side > self.s.get("max_tax_pct"):
+            self.skip(d, f"налог с комиссией {side:.0f} % на сторону")
+            return
+        self.s.deal(d["id"], route=json.dumps(r), mark_usd=back / WEI * usd)
+        self.submit(d["id"], "buy", buy_call(r, d["token"], self.me, value, least), gas * 3 // 2 + 50000, pre)
+
+    def find_buy(self, token: str, value: int, block: int) -> tuple[Route, int, int, int] | None:
+        for group in routes(token):
+            sims = self.c.simulate(self.me, [[bal_call(token, self.me), buy_call(r, token, self.me, value, 1),
+                                              bal_call(token, self.me)] for r in group], block, extra=value + WEI)
+            best: tuple[Route, int, int, int] | None = None
+            for r, (a, b, c) in zip(group, sims, strict=True):
+                if a["status"] == b["status"] == c["status"] == "0x1":
+                    got = num(c["returnData"]) - num(a["returnData"])
+                    if got > (best[1] if best else 0):
+                        best = r, got, int(b["gasUsed"], 16), num(a["returnData"])
+            if best:
+                return best
+        return None
+
+    def trial(self, token: str, r: Route, value: int, got: int, block: int) -> int | None:
+        """Пробная сделка целиком — купить, разрешить, продать: сколько BNB вернётся."""
+        a = self.c.simulate(self.me, [[buy_call(r, token, self.me, value, 1), approve_call(token, self.me, spender(r), got),
+                                       bnb_call(self.me), sell_call(r, token, self.me, got, 0), bnb_call(self.me)]],
+                            block, extra=value + WEI)[0]
+        if any(x["status"] != "0x1" for x in a):
+            return None
+        return max(0, num(a[4]["returnData"]) - num(a[2]["returnData"]))
+
+    # — продажа —
+    def amount(self, d: sqlite3.Row) -> tuple[int, int]:
+        """(сколько продавать, сколько в кошельке): всё; если монету держат и другие сделки — долю этой."""
+        have = self.c.balance(d["token"], self.me)
+        total = sum(int(x["qty"]) for x in self.s.q("SELECT qty FROM deals WHERE token=? AND state IN ('OPEN','SELLING')", d["token"]))
+        return (have if total <= int(d["qty"]) else have * int(d["qty"]) // total), have
+
+    def quote_sell(self, d: sqlite3.Row, amount: int) -> tuple[Route, int, int] | None:
+        """Лучший маршрут продажи сейчас: монета могла уйти с кривой на DEX."""
+        token = d["token"]
+        mine = [json.loads(d["route"])] if d["route"] else []
+        for group in [mine, *routes(token)]:
+            if not group:
+                continue
+            sims = self.c.simulate(self.me, [[approve_call(token, self.me, spender(r), amount), bnb_call(self.me),
+                                              sell_call(r, token, self.me, amount, 0), bnb_call(self.me)] for r in group], 0, extra=WEI)
+            best: tuple[Route, int, int] | None = None
+            for r, s in zip(group, sims, strict=True):
+                if all(x["status"] == "0x1" for x in s):
+                    out = num(s[3]["returnData"]) - num(s[1]["returnData"])
+                    if out > (best[1] if best else 0):
+                        best = r, out, int(s[2]["gasUsed"], 16)
+            if best:
+                return best
+        return None
+
+    def approve(self, d: sqlite3.Row, r: Route, amount: int) -> None:
+        """Разрешение роутеру — ровно на то, что продаём."""
+        self.submit(d["id"], "approve", approve_call(d["token"], self.me, spender(r), amount), 150000, 0)
+
+    def sell(self, d: sqlite3.Row) -> None:
+        amount, have = self.amount(d)
+        if amount == 0:
+            if d["tries"] < 5:              # один отставший узел — ещё не пустой кошелёк
+                self.later(d, "монет в кошельке не видно")
+            else:
+                self.close(d["id"], "монет в кошельке уже нет")
+            return
+        part, found = amount, None
+        for k in (1,) if d["tries"] < 3 else (1, 2, 4):      # не берёт всё сразу — пробуем частями
+            part = max(1, amount // k)
+            found = self.quote_sell(d, part)
+            if found:
+                break
+        if found is None:
+            self.later(d, "продажа сейчас не проходит")
+            return
+        r, out, gas = found
+        allowed = num(self.c.rpc.call("eth_call", [{"to": d["token"], "data": call_data(
+            "allowance(address,address)", self.me, spender(r))}, "latest"]))
+        if allowed < part:
+            self.approve(d, r, part)
+            return
+        slip = min(50.0, self.s.get("sell_slippage_pct") + 5 * d["tries"])
+        self.s.deal(d["id"], route=json.dumps(r), qty=str(amount), tries=d["tries"] + 1, next_try=self.clock() + 2)
+        self.submit(d["id"], "sell", sell_call(r, d["token"], self.me, part, int(out * (1 - slip / 100))), gas * 3 // 2 + 50000, have)
+
+    def later(self, d: sqlite3.Row, why: str) -> None:
+        """Повторяем, пока не продадим: 2, 4, 8 … до 600 секунд."""
+        self.s.deal(d["id"], mark_usd=0, tries=d["tries"] + 1, next_try=self.clock() + min(600, 2 ** min(d["tries"] + 1, 10)))
+        log(f"{d['token']}: {why}, повторим")
+
+    # — страховка —
+    def watch(self) -> None:
+        """Остатки его монет по нашим открытым сделкам: упал, а продажи в журнале нет —
+        ищем её по самой монете; не нашли за три проверки — считаем продажей."""
+        last = int(self.s.meta("watch") or 0)
+        rows = self.s.q("SELECT * FROM deals WHERE state='OPEN' ORDER BY id<=?, id LIMIT 20", last)
+        if not rows:
+            return
+        self.s.put("watch", rows[-1]["id"])
+        head = self.c.head() - 3
+        bals = self.c.rpc.many([("eth_call", [bal_call(d["token"], d["leader"]), hex(head)]) for d in rows])
+        for d, raw in zip(rows, bals, strict=True):
+            if isinstance(raw, RpcRevert):
+                continue
+            now = num(raw)
+            was, since = int(d["his_bal"] or -1), d["his_block"] or d["sig_block"]
+            if was < 0 or now * 1000 >= was * 999:
+                self.s.deal(d["id"], his_bal=str(max(now, was)), his_block=head, drops=0)
+            elif self.s.one("SELECT 1 FROM events WHERE leader=? AND token=? AND kind='transfer' AND block>=?",
+                            d["leader"], d["token"], since):
+                self.s.deal(d["id"], his_bal=str(now), his_block=head, drops=0)
+            elif d["drops"] >= 3:
+                self.exit(d, "его остаток упал, продажу в журнале узлы не показали")
+            else:
+                self.s.deal(d["id"], drops=d["drops"] + 1)
+                with contextlib.suppress(RpcError):
+                    a = max(1, since - OVERLAP)
+                    while a <= head:
+                        b, hits = self.c.moves([d["leader"]], a, token=d["token"], far=True)
+                        self.enqueue(hits)
+                        a = b + 1
+
+    def mark(self) -> None:
+        """Сколько дадут за одну из открытых монет — по кругу, для предела потерь."""
+        rows = self.s.q("SELECT * FROM deals WHERE state='OPEN' ORDER BY id")
+        if not rows:
+            return
+        i = int(self.s.meta("mark") or 0)
+        d = next((x for x in rows if x["id"] > i), rows[0])
+        self.s.put("mark", d["id"])
+        amount, _ = self.amount(d)
+        found = self.quote_sell(d, amount) if amount else None
+        self.s.deal(d["id"], mark_usd=found[1] / WEI * self.c.bnb_usd() if found else 0)
+
+    # — один шаг —
+    def step(self) -> None:
+        now = self.clock()
+        self.hear()
+        self.digest()
+        if now >= self._poll:
+            self._poll = now + POLL_SEC
+            self.poll()
+            self.digest()
+        if not self.settle():
+            return
+        for d in self.s.q("SELECT * FROM deals WHERE state='SELLING' AND next_try<=? ORDER BY next_try, id", now):
+            self.sell(d)
+            if self.s.one("SELECT 1 FROM txs WHERE state='pending'"):
+                return
+        for d in self.s.q("SELECT * FROM deals WHERE state='BUYING' ORDER BY id"):
+            if self.s.one("SELECT 1 FROM deals WHERE token=? AND state='SELLING'", d["token"]) and self.fresh(d["sig_ts"]):
+                continue                   # сначала продать старое: иначе не разобрать, где чьё
+            self.buy(d)
+            return
+        for d in self.s.q("SELECT * FROM deals WHERE state='OPEN' AND approved=0 LIMIT 1"):
+            self.approve(d, json.loads(d["route"]), self.amount(d)[0])      # заранее: продажа — одной транзакцией
+            return
+        if now >= self._watch:
+            self._watch = now + WATCH_SEC
+            self.watch()
+        elif now >= self._mark:
+            self._mark = now + MARK_SEC
+            self.mark()
+
+
+class Bell(threading.Thread):
+    """Звонок: журнал переводов кошельков по WebSocket. Молчит или оборвался —
+    соединение заново; пропущенное догоняет опрос (Copier.poll)."""
+
+    def __init__(self, url: str, leaders: Callable[[], list[str]], out: queue.Queue[tuple[str, str, int, int]],
+                 ring: threading.Event, dial: Callable[[str], Any] = core.ws_dial) -> None:
+        super().__init__(daemon=True)
+        self.url, self.leaders, self.out, self.ring, self.dial = url, leaders, out, ring, dial
+
+    def session(self) -> None:
+        want = self.leaders()
+        if not want:
+            return
+        pads = ["0x" + word(x) for x in want]
+        ws = core.Ws(self.url, self.dial)
+        try:
+            for i, topics in enumerate(([[T_TRANSFER], pads], [[T_TRANSFER], None, pads])):
+                ws.send(json.dumps({"jsonrpc": "2.0", "id": i, "method": "eth_subscribe", "params": ["logs", {"topics": topics}]}).encode())
+            quiet = 0
+            while quiet < 3 and self.leaders() == want:
+                m = ws.recv(20)
+                if m is None:
+                    quiet += 1
+                    ws.send(b"", 9)
+                    continue
+                quiet = 0
+                if m:
+                    self.take(json.loads(m), want)
+        finally:
+            ws.close()
+
+    def take(self, m: dict[str, Any], want: list[str]) -> None:
+        if "error" in m:
+            raise OSError("узел отказал в подписке")
+        lg = m.get("params", {}).get("result")
+        if isinstance(lg, dict) and not lg.get("removed"):
+            for side in (1, 2):
+                h = hit(lg, side)
+                if h[0] in want:
+                    self.out.put(h)
+                    self.ring.set()
+
+    def run(self) -> None:
+        while True:
+            try:
+                self.session()
+            except Exception as e:  # noqa: BLE001 — обрыв любой природы: просто заново
+                log(f"звонок {self.url}: {type(e).__name__}, заново")
+            time.sleep(5)
+
+
+# ── команды владельца ───────────────────────────────────────────────────────
+def load_key(env: dict[str, str]) -> Key | None:
+    """Ключ — файл, который systemd показывает только службе (LoadCredential)."""
+    d = env.get("CREDENTIALS_DIRECTORY") or "/nonexistent"
+    try:
+        with open(os.path.join(d, "wallet_key"), encoding="ascii") as f:
+            h = f.read().strip()
+    except OSError:
+        return None
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", h):
+        return None
+    return Key(bytes.fromhex(h))
+
+
+def set_key(path: str, ask: Callable[[str], str] = getpass.getpass, say: Callable[[str], str] = input) -> str:
+    """Фраза или ключ — скрытым вводом; на диск идёт только ключ первого адреса, права 600."""
+    if os.path.exists(path) and say("Ключ уже есть. Заменить? Старый кошелёк служба продавать перестанет (да/нет): ").strip().lower() != "да":
+        raise SystemExit("оставлен прежний ключ")
+    s = ask("Фраза НОВОГО кошелька (12 слов) или приватный ключ — ввод не виден: ").strip()
+    try:
+        key = Key(bytes.fromhex(s.removeprefix("0x")) if re.fullmatch(r"(0x)?[0-9a-fA-F]{64}", s) else core.key_from_phrase(s))
+    except ValueError as e:
+        raise SystemExit(f"не принято: {e}") from None
+    print("Адрес кошелька: " + key.address)
+    if say("Это тот же адрес BNB Smart Chain, что в Trust Wallet? (да/нет): ").strip().lower() != "да":
+        raise SystemExit("не записано: проверьте слова")
+    d = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(dir=d)          # mkstemp: права 600 сразу
+    with os.fdopen(fd, "w") as f:
+        f.write(f"{key._d:064x}\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    return key.address
+
+
+def status(s: Store) -> str:
+    n = {r[0]: r[1] for r in s.q("SELECT state, COUNT(*) FROM deals GROUP BY state")}
+    c, g, m = (s.one(f"SELECT TOTAL({k}) FROM deals") for k in ("cost_usd", "got_usd", "mark_usd"))  # noqa: S608
+    beat = int(time.time() - float(s.meta("beat") or 0))
+    who = ", ".join(s.leaders()) or "никого"
+    out = [f"покупки: {'ВКЛЮЧЕНЫ' if s.get('enabled') else 'выключены'}; служба: "
+           + (f"жива ({beat} с назад)" if beat < 60 else "НЕ РАБОТАЕТ"),
+           f"кошелёк: {s.meta('me') or 'ключа нет'}; BNB: {s.meta('bnb') or '?'}",
+           "следим за: " + who,
+           f"открыто {n.get(OPEN, 0)}, продаём {n.get(SELLING, 0)}, покупаем {n.get(BUYING, 0)}, закрыто {n.get(CLOSED, 0)}, пропущено {n.get(SKIPPED, 0)}",
+           f"потрачено {c:.2f} $, получено {g:.2f} $, за открытые сейчас дадут {m:.2f} $, итог {g + m - c:+.2f} $"]
+    for d in s.q("SELECT * FROM deals ORDER BY id DESC LIMIT 15"):
+        out.append(f"  #{d['id']} {d['token']} {d['state']} −{d['cost_usd']:.2f} +{d['got_usd']:.2f} {d['reason']}")
+    out += ["настройки:"] + [f"  {k} = {s.get(k)} — {v[3]}" for k, v in SETTINGS.items()]
+    return "\n".join(out)
+
+
+def command(s: Store, a: Sequence[str]) -> str:
+    match list(a):
+        case ["status"]:
+            return status(s)
+        case ["start"]:
+            s.set("enabled", "1")
+            return "покупки включены"
+        case ["stop"]:
+            s.set("enabled", "0")
+            return "покупки остановлены; купленное продаётся вслед за ним, как раньше"
+        case ["set", k, v]:
+            return f"{k} = {s.set(k, v)}"
+        case ["add", x] if is_addr(x.lower()):      # правило 1: кошельки — только вручную
+            s.db.execute("INSERT INTO leaders VALUES(?,1,?) ON CONFLICT(addr) DO UPDATE SET active=1", (x.lower(), int(time.time())))
+            return "копируем " + x.lower()
+        case ["remove", x] if s.db.execute("UPDATE leaders SET active=0 WHERE addr=?", (x.lower(),)).rowcount:
+            return "новых покупок за ним не будет; открытые сделки продадим вслед за ним"
+    raise ValueError("команды: status | start | stop | add АДРЕС | remove АДРЕС | set ИМЯ ЗНАЧЕНИЕ")
+
+
+def serve(path: str, env: dict[str, str]) -> None:
+    s, key = Store(path), load_key(env)
+    while key is None:                       # без ключа — ни одного запроса в сеть
+        s.put("beat", time.time())
+        log("ключа нет — жду (sudo bash tools/bsccopy-install.sh key)")
+        time.sleep(300)
+        key = load_key(env)
+    chain = Chain(Rpc(SIM_URLS), LOG_URLS, FAR_URLS, SEND_URLS)
+    c, ring = Copier(s, chain, key), threading.Event()
+    c.adopt()
+    log(f"кошелёк {key.address}, покупки {'включены' if s.get('enabled') else 'выключены'}")
+    now: list[list[str]] = [s.leaders()]
+    for u in WS_URLS:
+        Bell(u, lambda: now[0], c.bell, ring).start()
+    beat = 0.0
+    while True:
+        try:
+            c.step()
+            if time.time() - beat > 20:
+                beat = time.time()
+                now[0] = s.leaders()
+                chain.bnb_usd()              # цена заранее: покупке ждать нечего
+                s.put("bnb", f"{chain.bnb(key.address) / WEI:.5f}")
+                s.put("beat", beat)
+        except (RpcError, RpcRevert) as e:
+            log(f"сеть: {e}")
+            time.sleep(1)
+        ring.wait(0.3)
+        ring.clear()
+
+
+def main(argv: Sequence[str]) -> int:
+    os.umask(0o077)
+    path = os.path.join(os.environ.get("STATE_DIRECTORY", "/var/lib/whale-bsccopy"), "bsccopy.db")
+    if list(argv) == ["serve"]:
+        serve(path, dict(os.environ))
+    if len(argv) == 2 and argv[0] == "setkey":
+        set_key(argv[1])
+        return 0
+    try:
+        print(command(Store(path), argv))
+    except ValueError as e:
+        print(e, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,45 @@
+# Копирование спотовых покупок кошельков на BSC DEX (docs/bsccopy.md) — реальные деньги.
+# Отдельно от бота и автоторговли: свой пользователь, своя база, код — копия в
+# /opt/whale-bsccopy (автовыкат её не трогает, обновляет владелец: tools/bsccopy-install.sh).
+# Ключ — /etc/whale-bsccopy/wallet_key (root, 600): systemd показывает его только этой службе.
+[Unit]
+Description=Whale BSC spot copy (owner only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=whale-bsccopy
+Group=whale-bsccopy
+StateDirectory=whale-bsccopy
+StateDirectoryMode=0700
+LoadCredential=wallet_key:/etc/whale-bsccopy/wallet_key
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 -I /opt/whale-bsccopy/bsccopy_live.py serve
+Restart=always
+RestartSec=5
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+PrivateDevices=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+LockPersonality=yes
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target
