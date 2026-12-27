@@ -912,14 +912,18 @@ class Copier:
             self.skip(d, "нет денег на покупку и запас на комиссию")
             return
         found = self.find_buy(routes(d["token"]), d["token"], value, d["sig_block"])
-        if found is None:                      # редкая пара (просьба владельца 27.12.2026): повторяем его цепочку обменов
-            found = self.find_buy(chains(d["token"], self.pools(d)), d["token"], value, d["sig_block"])
+        cap = self.s.get("max_above_pct")
+        if found is None or (cap and d["rate"] and d["rate"] * value > found[1] * (1 + cap / 100)):
+            # Редкая пара (просьба владельца 27.12.2026): повторяем его цепочку обменов. И когда прямой
+            # пул есть, но дорог: рядом с редкой парой бывает почти пустой.
+            other = self.find_buy(chains(d["token"], self.pools(d)), d["token"], value, d["sig_block"])
+            if other and (found is None or other[1] > found[1]):
+                found = other
         if found is None:
             self.skip(d, "нет пути покупки за BNB")
             return
         r, got, gas, pre = found
         # правило владельца 27.12.2026: «если ушло выше на 30% то не покупаем»
-        cap = self.s.get("max_above_pct")
         least = int(got * (1 - self.s.get("buy_slippage_pct") / 100))
         if cap:
             if not d["rate"]:

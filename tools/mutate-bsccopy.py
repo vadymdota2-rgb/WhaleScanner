@@ -67,7 +67,9 @@ MUTANTS: list[tuple[str, str, str, str]] = [
     ("простой: сумма наугад сразу", LIVE, "old = self.clock() - t[\"first\"] > HIST_SEC", "old = True"),
     ("простой: остаток до сделки не записан", LIVE, '            self.s.put("pre_bnb", had)\n', ""),
     # Редкие пары (просьба владельца 27.12.2026).
-    ("редкая пара не покупается", LIVE, "        if found is None:                      # редкая пара", "        if False:                      # редкая пара"),
+    ("редкая пара не покупается", LIVE, "        if found is None or (cap", "        if False and (cap"),
+    ("пустой прямой пул заслоняет редкую пару", LIVE, "if found is None or (cap and d[\"rate\"]", "if found is None or (False and d[\"rate\"]"),
+    ("из двух путей — любой", LIVE, "if other and (found is None or other[1] > found[1]):", "if found is None and other:"),
     ("Settler: сотая доля вместо всего", LIVE, "token, 1_000_000, to, at, 160)", "token, 10_000, to, at, 160)"),
     ("редкая пара: покупка без предела", LIVE, "d = _settle(me, token, least, [", "d = _settle(me, token, 0, ["),
     ("редкая пара: продажа без предела", LIVE, "x = _settle(me, ETH, least, [", "x = _settle(me, ETH, 0, ["),

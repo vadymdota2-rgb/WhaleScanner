@@ -657,6 +657,24 @@ class RarePairs(Case):
         with mock.patch.object(self.c.c, "details", return_value=None):
             self.assertEqual(self.c.pools(self.s.q("SELECT * FROM deals")[0]), [])
 
+    def test_poor_direct_pool_next_to_the_rare_pair(self) -> None:
+        """Прямой пул есть, но почти пустой: сравниваем с его цепочкой и берём, где монет больше."""
+        real = self.c.find_buy
+        for got, kind in ((10**21, "via"), (9 * 10**21, "v2")):
+            with self.subTest(kind):
+                coin = {"via": COIN, "v2": COIN2}[kind]
+                self.n.pair(coin, self.HIS)
+                direct = {"k": "v2", "path": [live.WBNB, coin]}
+
+                def find(groups: Any, token: str, value: int, block: int, got: int = got, direct: Any = direct) -> Any:
+                    return real(groups, token, value, block) if groups[0][0]["k"] == "via" else (direct, got, 100000, 0)
+                with mock.patch.object(self.c, "find_buy", side_effect=find) as f, mock.patch.object(self.c, "trial", return_value=None):
+                    self.n.he_buys(coin)
+                    self.go(3)
+                    self.assertEqual(any(c.args[0][0][0]["k"] == "via" for c in f.call_args_list), kind == "via")
+                self.assertEqual(json.loads(self.s.one("SELECT route FROM deals WHERE token=?", coin))["k"], kind)
+                self.go()
+
     def test_ordinary_coin_never_asks_for_pools(self) -> None:
         with mock.patch.object(self.c, "pools", side_effect=AssertionError) as p:
             self.n.he_buys()
