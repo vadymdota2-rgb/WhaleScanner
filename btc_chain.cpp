@@ -9,6 +9,9 @@
  *      них не понять, откуда пришли монеты. Узлы — свой (WHALE_BTC_RPC) и
  *      открытые публичные; не ответил один — спрашиваем следующий. Как на
  *      BSC: данные — сама цепочка, без чужих сервисов и чужой разметки.
+ *      Своего узла нет (открытые полный блок с 08.12.2026 не отдают) — блок
+ *      одним ответом с blockchain.info (rawblock), а не он — страницами с
+ *      обозревателя Esplora (blockstream.info, mempool.space), под их лимитом.
  *   3. Разбираем транзакции: с биржи на частный адрес — вывод (покупка),
  *      с частного на биржу — завод (продажа). Всё, что крупнее порога, —
  *      строкой в btc_moves; потоки любого размера — суммой по блоку и бирже
@@ -82,6 +85,8 @@ struct BtcStats {
     std::atomic<long long> addrAsked{0}, addrFailed{0};
     // Блоки с обозревателя (Esplora), когда узлы не отдали: блоков, страниц, сбоев.
     std::atomic<long long> esBlocks{0}, esPages{0}, esFails{0};
+    // Блоки с blockchain.info (весь блок одним ответом): блоков, сбоев.
+    std::atomic<long long> bciBlocks{0}, bciFails{0};
     // Алерты старых блоков (догонка простоя), которые не ушли.
     std::atomic<long long> alertsOld{0};
     // Разбор транзакций: куда отнесена каждая.
@@ -402,28 +407,51 @@ bool btcRpc(const std::string& method, const json& params, long timeout, const s
 // ── обозреватель Esplora (blockstream.info, mempool.space) ──────────────
 
 // Тот же API у обоих; запросы — по кругу (esOrder). Не ответил или ответ не
-// годится — десять минут его не спрашиваем (последним, а не никогда).
+// годится — десять минут его не спрашиваем вовсе.
 const char* const ES_HOSTS[] = {"https://blockstream.info/api", "https://mempool.space/api"};
 constexpr size_t ES_N = sizeof ES_HOSTS / sizeof ES_HOSTS[0];
 constexpr long long ES_REST_SEC = 600;
 std::atomic<long long> g_esRest[ES_N] = {0, 0};
+// Не чаще запроса в 6 секунд каждому — 600 в час, под лимитом blockstream
+// (700 в час с адреса без ключа). Проверка сервера 28.12.2026: страницы шли
+// через четверть секунды — ~4 500 запросов в час каждому, оба отвечали 429,
+// и сканер стоял полтора суток. Блок с обозревателя теперь — минуты (~140
+// страниц), поэтому обозреватель — запасной, первым — blockchain.info.
+constexpr long long ES_GAP_MS = 6000;
+std::atomic<long long> g_esLast[ES_N] = {0, 0};
+
+long long steadyMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// Сколько ещё ждать до следующего запроса сервису: прошлый был в last (мс),
+// между запросами — не меньше gap.
+long long gapLeft(long long last, long long now, long long gap) {
+    if (last <= 0 || now - last >= gap) return 0;
+    return gap - (now - last);
+}
+
+// Выждать паузу сервиса и отметить запрос. false — бот останавливается.
+bool waitGap(std::atomic<long long>& last, long long gap) {
+    for (long long left = gapLeft(last.load(), steadyMs(), gap); left > 0;
+         left = gapLeft(last.load(), steadyMs(), gap)) {
+        if (!running.load(std::memory_order_relaxed) || !g_btcRunning.load()) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(std::min(left, 100LL)));
+    }
+    last = steadyMs();
+    return true;
+}
 
 // Кого спрашивать и в каком порядке: неотдыхающие — по кругу, начиная с
-// start (запросы делятся между сервисами поровну), отдыхающие — последними.
-//
-// По кругу, а не всё первому: blockstream без ключа даёт 700 запросов в час
-// и 500 000 в месяц с адреса, а блок — около 140 страниц, 144 блока в сутки
-// (~840 запросов в час). Всё одному — 429 каждые десять минут (проверка
-// сервера 19.12.2026); поровну — около 420 в час каждому.
+// start (запросы делятся между сервисами поровну). Отдыхающих не спрашиваем
+// совсем: раньше их спрашивали «последними», и при двух отказавших каждый
+// запрос всё равно уходил обоим — лимит не успевал сброситься (28.12.2026).
 std::vector<size_t> esOrder(size_t start, long long now) {
     std::vector<size_t> order;
     for (size_t k = 0; k < ES_N; ++k) {
         const size_t i = (start + k) % ES_N;
         if (g_esRest[i].load() <= now) order.push_back(i);
-    }
-    for (size_t k = 0; k < ES_N; ++k) {
-        const size_t i = (start + k) % ES_N;
-        if (g_esRest[i].load() > now) order.push_back(i);
     }
     return order;
 }
@@ -433,7 +461,7 @@ std::atomic<size_t> g_esNext{0};
 bool esGet(const std::string& path, long timeout, const std::function<bool(const std::string&)>& take) {
     const std::vector<size_t> order = esOrder(g_esNext.fetch_add(1), nowSec());
     for (size_t i : order) {
-        if (!running.load(std::memory_order_relaxed) || !g_btcRunning.load()) return false;
+        if (!waitGap(g_esLast[i], ES_GAP_MS)) return false;
         long code = 0;
         const std::string body = fetch(ES_HOSTS[i] + path, timeout, &code);
         if (!body.empty() && take(body)) return true;
@@ -727,51 +755,158 @@ bool parseEsTxs(const json& page, std::vector<BTx>& out) {
     return true;
 }
 
-bool loadFromEsplora(Block& b) {
-    Block h;
-    h.height = b.height;
-    h.hash = b.hash;
-    long long n = 0;
-    if (!esGet("/block/" + b.hash, 15, [&h, &n](const std::string& s) {
-            return parseEsHeader(json::parse(s, nullptr, false), h, n);
-        }))
-        return false;
-    if (!esGet("/block/" + b.hash + "/status", 15, [](const std::string& s) {
-            const json j = json::parse(s, nullptr, false);
-            return j.is_object() && j.contains("in_best_chain") && j["in_best_chain"].is_boolean() &&
-                   j["in_best_chain"].get<bool>();
-        }))
-        return false;
+// Недокачанный блок: заголовок и страницы, что уже пришли. Страница не
+// пришла — блок не начинается заново, а продолжается с неё, когда сканер
+// вернётся к тому же хэшу (раньше одна неудачная страница выбрасывала все
+// ~140: «не загрузилось 3 308» за девять дней, 28.12.2026). Другой хэш на
+// той же высоте (перестройка) — начинаем с нуля. Только поток сканера.
+struct EsPartial {
+    std::string hash;
+    long long n = 0, ts = 0;
+    std::string prev;
     std::vector<BTx> txs;
-    txs.reserve(static_cast<size_t>(n));
-    for (long long from = 0; from < n; from += ES_PAGE) {
-        const size_t want = static_cast<size_t>(std::min(ES_PAGE, n - from));
-        if (!esGet("/block/" + b.hash + "/txs/" + std::to_string(from), 20, [&txs, want](const std::string& s) {
+};
+EsPartial g_esPart;
+
+bool loadFromEsplora(Block& b) {
+    EsPartial& p = g_esPart;
+    if (p.hash != b.hash) {
+        Block h;
+        h.height = b.height;
+        h.hash = b.hash;
+        long long n = 0;
+        if (!esGet("/block/" + b.hash, 15, [&h, &n](const std::string& s) {
+                return parseEsHeader(json::parse(s, nullptr, false), h, n);
+            }))
+            return false;
+        if (!esGet("/block/" + b.hash + "/status", 15, [](const std::string& s) {
+                const json j = json::parse(s, nullptr, false);
+                return j.is_object() && j.contains("in_best_chain") && j["in_best_chain"].is_boolean() &&
+                       j["in_best_chain"].get<bool>();
+            }))
+            return false;
+        // В главной цепочке — один раз, в начале: дальше хэш высоты сканер
+        // спрашивает перед каждой попыткой (hashAt), и другой хэш — с нуля.
+        p = EsPartial{b.hash, n, h.ts, h.prev, {}};
+        p.txs.reserve(static_cast<size_t>(n));
+    }
+    // Страницы приходят целиком (по ES_PAGE), поэтому следующая — с txs.size().
+    for (auto from = static_cast<long long>(p.txs.size()); from < p.n; from += ES_PAGE) {
+        const size_t want = static_cast<size_t>(std::min(ES_PAGE, p.n - from));
+        if (!esGet("/block/" + b.hash + "/txs/" + std::to_string(from), 20, [want](const std::string& s) {
                 std::vector<BTx> page;
                 if (!parseEsTxs(json::parse(s, nullptr, false), page) || page.size() != want) return false;
-                for (auto& x : page) txs.push_back(std::move(x));
+                for (auto& x : page) g_esPart.txs.push_back(std::move(x));
                 return true;
             }))
             return false;
         bump(g_bs.esPages);
-        // Четверть секунды между страницами: обозреватель общий, не забиваем
-        // его (блок — около минуты, а блоки идут раз в десять).
-        std::this_thread::sleep_for(std::chrono::milliseconds(250));
     }
-    // Первая транзакция блока — всегда coinbase; иначе страницы перепутаны.
-    if (txs.empty() || !txs.front().coinbase) return false;
-    b.ts = h.ts;
-    b.prev = h.prev;
-    b.txs = std::move(txs);
+    // Первая транзакция блока — всегда coinbase; иначе страницы перепутаны —
+    // недокачанное выбрасываем, следующая попытка — с начала.
+    if (p.txs.empty() || !p.txs.front().coinbase) {
+        p = EsPartial{};
+        return false;
+    }
+    b.ts = p.ts;
+    b.prev = p.prev;
+    b.txs = std::move(p.txs);
+    p = EsPartial{};
     bump(g_bs.esBlocks);
     return true;
 }
 
-// Блок целиком с первого узла, который отдаст его правильным (90 секунд:
-// 3 МБ сжатого JSON на медленном узле); ни один не отдал — с обозревателя.
+// ── блок с blockchain.info ───────────────────────────────────────────────
+//
+// /rawblock/<hash>: весь блок одним ответом (~8 МБ JSON, ~2 МБ сжатым), у
+// входов prev_out — адрес и сумма в сатоши. Один запрос на блок вместо ~140
+// страниц Esplora (28.12.2026: сканер стоял полтора суток на лимитах
+// обозревателей). Сверено с blockstream на блоке 981 743: 88 транзакций из
+// начала, середины и конца — адреса и суммы совпали. Просят не чаще раза в
+// 10 секунд; сканеру — 144 в сутки. Не ответил — десять минут не спрашиваем.
+const char* const BCI_HOST = "https://blockchain.info";
+constexpr long long BCI_GAP_MS = 10000;
+constexpr long long BCI_REST_SEC = 600;
+std::atomic<long long> g_bciRest{0};
+std::atomic<long long> g_bciLast{0};
+
+// Блок проверяем, как у узла: тот хэш и высота, в главной цепочке, все
+// транзакции на месте, первая — coinbase (единственный вход без прошлого
+// выхода: n = 0xFFFFFFFF), у остальных у каждого входа есть prev_out с суммой.
+bool parseBciBlock(const json& j, Block& b) {
+    if (!j.is_object() || jstr(j, "hash") != b.hash || jll(j, "height") != b.height) return false;
+    if (!j.contains("main_chain") || !j["main_chain"].is_boolean() || !j["main_chain"].get<bool>()) return false;
+    if (!j.contains("tx") || !j["tx"].is_array() || j["tx"].empty()) return false;
+    const auto& txs = j["tx"];
+    if (txs.size() > static_cast<size_t>(ES_TX_MAX) || jll(j, "n_tx") != static_cast<long long>(txs.size())) return false;
+    const long long ts = jll(j, "time");
+    const std::string prev = jstr(j, "prev_block");
+    if (ts <= 0 || ts > nowSec() + 7200 || (b.height > 0 && !isHash(prev))) return false;
+    std::vector<BTx> out;
+    out.reserve(txs.size());
+    for (const auto& t : txs) {
+        if (!t.is_object() || !t.contains("inputs") || !t["inputs"].is_array() || t["inputs"].empty() ||
+            !t.contains("out") || !t["out"].is_array())
+            return false;
+        BTx x;
+        x.txid = jstr(t, "hash");
+        if (!isHash(x.txid)) return false;
+        const bool first = out.empty();
+        for (const auto& i : t["inputs"]) {
+            if (!i.is_object() || !i.contains("prev_out") || !i["prev_out"].is_object()) return false;
+            const json& po = i["prev_out"];
+            if (first) {
+                // coinbase: один вход, ссылки на прошлый выход нет.
+                if (t["inputs"].size() != 1 || jll(po, "n") != 0xFFFFFFFFLL) return false;
+                x.coinbase = true;
+                continue;
+            }
+            const long long sats = esSats(po.value("value", json()));
+            if (sats < 0) return false;
+            x.in.push_back({jstr(po, "addr"), sats});
+        }
+        for (const auto& o : t["out"]) {
+            const long long sats = o.is_object() ? esSats(o.value("value", json())) : -1;
+            if (sats < 0) return false;
+            x.out.push_back({jstr(o, "addr"), sats});
+        }
+        out.push_back(std::move(x));
+    }
+    b.ts = ts;
+    b.prev = prev;
+    b.txs = std::move(out);
+    return true;
+}
+
+bool loadFromBci(Block& b) {
+    if (g_bciRest.load() > nowSec()) return false;
+    if (!waitGap(g_bciLast, BCI_GAP_MS)) return false;
+    long code = 0;
+    // 90 секунд: ~2 МБ сжатого JSON; на сервере блок приходит за 5–10 с.
+    const std::string body = fetch(std::string(BCI_HOST) + "/rawblock/" + b.hash + "?format=json", 90, &code);
+    Block got;
+    got.height = b.height;
+    got.hash = b.hash;
+    if (!body.empty() && parseBciBlock(json::parse(body, nullptr, false), got)) {
+        b.ts = got.ts;
+        b.prev = got.prev;
+        b.txs = std::move(got.txs);
+        bump(g_bs.bciBlocks);
+        return true;
+    }
+    g_bciRest = nowSec() + BCI_REST_SEC;
+    bump(g_bs.bciFails);
+    std::cerr << "[BTC] " << BCI_HOST << " не отдал блок " << b.height << " (код " << code << ") — "
+              << BCI_REST_SEC / 60 << " мин без него" << std::endl;
+    return false;
+}
+
+// Блок целиком: свой узел (90 секунд: 3 МБ сжатого JSON на медленном узле),
+// не отдал — blockchain.info одним запросом, и он нет — обозреватель
+// страницами (запасной: под лимитами блок — минуты).
 bool loadFromRpc(Block& b) {
     return btcRpc("getblock", json::array({b.hash, 3}), 90, [&b](json& r) { return parseRpcBlock(r, b); }) ||
-           loadFromEsplora(b);
+           loadFromBci(b) || loadFromEsplora(b);
 }
 
 // ── метки ────────────────────────────────────────────────────────────────
@@ -2598,6 +2733,11 @@ std::string btcStatsLine() {
                    " ок " + num(st.ok) + " · сбоев " + num(st.fail);
             if (st.ok) out += " · " + secs(st.ms / st.ok);
         }
+    }
+    {
+        const long long rest = g_bciRest.load() - now;
+        out += "\n🧱 blockchain.info: блоков " + num(g_bs.bciBlocks.load()) + " · сбоев " + num(g_bs.bciFails.load()) +
+               " — " + (rest > 0 ? "💤 отдыхает ещё " + ago(rest) : std::string("✅"));
     }
     out += "\n📚 С обозревателя: блоков " + num(g_bs.esBlocks.load()) + " · страниц " + num(g_bs.esPages.load()) +
            " · сбоев " + num(g_bs.esFails.load());
