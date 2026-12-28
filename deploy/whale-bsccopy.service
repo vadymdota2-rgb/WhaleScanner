@@ -16,6 +16,8 @@ StateDirectoryMode=0700
 # Закрытая вкладка в приложении: сокет /run/whale-bsccopy/panel.sock, пускает только пользователя API.
 RuntimeDirectory=whale-bsccopy
 RuntimeDirectoryMode=0755
+# Служба остановлена — каталог остаётся: вкладка покажет «не отвечает», а не потеряет кошелёк.
+RuntimeDirectoryPreserve=yes
 Environment=BSCCOPY_PANEL_USER=vadymdota2
 LoadCredential=wallet_key:/etc/whale-bsccopy/wallet_key
 Environment=PYTHONDONTWRITEBYTECODE=1

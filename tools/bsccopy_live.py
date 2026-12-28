@@ -1275,15 +1275,29 @@ class Bell(threading.Thread):
 # ── команды владельца ───────────────────────────────────────────────────────
 def load_key(env: dict[str, str]) -> Key | None:
     """Ключ — файл, который systemd показывает только службе (LoadCredential)."""
-    d = env.get("CREDENTIALS_DIRECTORY") or "/nonexistent"
+    return read_key(os.path.join(env.get("CREDENTIALS_DIRECTORY") or "/nonexistent", "wallet_key"))
+
+
+def read_key(path: str) -> Key | None:
     try:
-        with open(os.path.join(d, "wallet_key"), encoding="ascii") as f:
+        with open(path, encoding="ascii") as f:
             h = f.read().strip()
     except OSError:
         return None
     if not re.fullmatch(r"[0-9a-fA-F]{64}", h):
         return None
     return Key(bytes.fromhex(h))
+
+
+def like(s: Store, path: str) -> str:
+    """Новый свой кошелёк повторяет за теми же, что и первый, с теми же настройками; покупки включает владелец."""
+    if s.one("SELECT 1 FROM leaders") is None:
+        first = Store(path)
+        for a in first.q("SELECT addr FROM leaders WHERE active=1"):
+            command(s, ["add", a["addr"]])
+        for r in first.q("SELECT k, v FROM meta WHERE k LIKE 'set:%' AND k<>'set:enabled'"):
+            s.put(r["k"], r["v"])
+    return "кошелёк повторяет за: " + (", ".join(s.leaders()) or "никем — добавьте адрес во вкладке")
 
 
 def set_key(path: str, ask: Callable[[str], str] = getpass.getpass, say: Callable[[str], str] = input) -> str:
@@ -1296,9 +1310,13 @@ def set_key(path: str, ask: Callable[[str], str] = getpass.getpass, say: Callabl
     except ValueError as e:
         raise SystemExit(f"не принято: {e}") from None
     print("Адрес кошелька: " + key.address)
+    d = os.path.dirname(path)
+    for name in os.listdir(d):                  # один ключ в двух службах: они спорили бы за номера транзакций
+        other = read_key(os.path.join(d, name)) if name != os.path.basename(path) else None
+        if other and other.address == key.address:
+            raise SystemExit("не записано: этот кошелёк уже торгует, для второго нужен другой")
     if say("Это тот же адрес BNB Smart Chain, что в Trust Wallet? (да/нет): ").strip().lower() != "да":
         raise SystemExit("не записано: проверьте слова")
-    d = os.path.dirname(path)
     fd, tmp = tempfile.mkstemp(dir=d)          # mkstemp: права 600 сразу
     with os.fdopen(fd, "w") as f:
         f.write(f"{key._d:064x}\n")
@@ -1487,6 +1505,9 @@ def main(argv: Sequence[str]) -> int:
         serve(path, dict(os.environ))
     if len(argv) == 2 and argv[0] == "setkey":
         set_key(argv[1])
+        return 0
+    if len(argv) == 2 and argv[0] == "like":
+        print(like(Store(path), argv[1]))
         return 0
     try:
         print(command(Store(path), argv))

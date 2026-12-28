@@ -17,6 +17,7 @@ import queue
 import random
 import re
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -1351,6 +1352,17 @@ class Policy(unittest.TestCase):
                      "MemoryDenyWriteExecute=yes", "WatchdogSec=300", "NotifyAccess=main", "Restart=always"):
             self.assertIn("\n" + line + "\n", unit)
         self.assertNotRegex(unit, r"(?i)environment=.*(key|secret|token|phrase)")
+
+    def test_second_wallet_service_differs_only_in_its_own_places(self) -> None:
+        with open(os.path.join(ROOT, "tools", "bsccopy-install.sh"), encoding="utf-8") as f:
+            sh = f.read()
+        rules = re.findall(r"-e '([^']+)'", sh)
+        path = os.path.join(ROOT, "deploy", "whale-bsccopy.service")
+        out = subprocess.run(["sed", *(x for r in rules for x in ("-e", r)), path], capture_output=True, text=True, check=True).stdout
+        with open(path, encoding="utf-8") as f:
+            pairs = [(a, b) for a, b in zip(f.read().splitlines(), out.splitlines(), strict=True) if a != b]
+        self.assertEqual([b for _, b in pairs], ["Description=Whale BSC spot copy (owner only), wallet %i", "StateDirectory=whale-bsccopy-%i",
+                                                 "RuntimeDirectory=whale-bsccopy-%i", "LoadCredential=wallet_key:/etc/whale-bsccopy/wallet_key-%i"])
 
 
 if __name__ == "__main__":

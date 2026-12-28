@@ -1219,6 +1219,33 @@ class Owner(unittest.TestCase):
             f.write("мусор".encode().hex())
         self.assertIsNone(live.load_key({"CREDENTIALS_DIRECTORY": self.d}))
 
+    def test_second_own_wallet(self) -> None:
+        """Просьба владельца 28.12.2026: второй свой кошелёк повторяет за теми же; ключ у каждого свой."""
+        one, two = os.path.join(self.d, "wallet_key"), os.path.join(self.d, "wallet_key-2")
+        with contextlib.redirect_stdout(io.StringIO()):
+            live.set_key(one, lambda _p: "11" * 32, lambda _p: "да")
+            with self.assertRaisesRegex(SystemExit, "уже торгует"):              # тот же ключ в двух службах — спор за номера транзакций
+                live.set_key(two, lambda _p: "0x" + "11" * 32, lambda _p: "да")
+            self.assertEqual(os.listdir(self.d), ["wallet_key"])
+            live.set_key(two, lambda _p: "22" * 32, lambda _p: "да")
+            live.set_key(two, lambda _p: "22" * 32, lambda _p: "да")            # тот же ключ на своё место — можно
+            with self.assertRaisesRegex(SystemExit, "уже торгует"):
+                live.set_key(one, lambda _p: "22" * 32, lambda _p: "да")
+        src = os.path.join(self.d, "1.db")
+        a, b = live.Store(src), live.Store(":memory:")
+        self.assertIn("никем", live.like(b, src))
+        for c in (["add", HE], ["add", HE2], ["remove", HE2], ["start"], ["set", "amount_usd", "7"]):
+            live.command(a, c)
+        self.assertIn(HE, live.like(b, src))
+        self.assertEqual((b.leaders(), b.get("amount_usd"), b.get("enabled")), ([HE], 7.0, False))      # включает владелец сам
+        live.command(a, ["add", HE2])
+        live.command(a, ["set", "amount_usd", "9"])
+        live.like(b, src)                                                        # повторная установка ключа своих настроек не трогает
+        self.assertEqual((b.leaders(), b.get("amount_usd")), ([HE], 7.0))
+        with mock.patch.dict(os.environ, {"STATE_DIRECTORY": self.d}), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(live.main(["like", src]), 0)
+        self.assertIn(HE2, out.getvalue())
+
     def test_no_key_no_network(self) -> None:
         with mock.patch.object(live.time, "sleep", side_effect=Down), mock.patch.object(core, "_dial", side_effect=AssertionError), \
                 contextlib.redirect_stdout(io.StringIO()), self.assertRaises(Down):

@@ -78,6 +78,9 @@ MUTANTS: list[tuple[str, str, str, str]] = [
     ("продажа за голый BNB — перевод", LIVE, 'e["kind"] = "sell"\n        for e', 'pass\n        for e'),
     ("перевод с комиссией — продажа", LIVE, ' * int(rec["effectiveGasPrice"], 16) > was:', ' * int(rec["effectiveGasPrice"], 16) >= was:'),
     ("комиссия его продажи не учтена", LIVE, 'int(rec["gasUsed"], 16) * int(rec["effectiveGasPrice"], 16) > was', '0 > was'),
+    ("один ключ в двух службах", LIVE, "if other and other.address == key.address:", "if False:"),
+    ("второй кошелёк сразу покупает", LIVE, " AND k<>'set:enabled'", ""),
+    ("повтор установки стирает настройки", LIVE, 'if s.one("SELECT 1 FROM leaders") is None:', "if True:"),
     # Редкие пары (просьба владельца 27.12.2026).
     ("редкая пара не покупается", LIVE, "        if found is None or (cap", "        if False and (cap"),
     ("пустой прямой пул заслоняет редкую пару", LIVE, "if found is None or (cap and d[\"rate\"]", "if found is None or (False and d[\"rate\"]"),
