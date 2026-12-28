@@ -612,6 +612,7 @@ class Rules(Case):
         self.n.rate[COIN] /= 2
         self.go()
         self.assertEqual(self.deals(), ["OPEN"])                    # сам по себе плюс — не выход (правило 6)
+        self.c._moved = float("inf")                                # очередная сверка цены ещё не скоро: в плюсе продаём сразу
         self.n.he_moves()
         self.go()
         self.assertEqual(self.deals(), ["CLOSED"])
