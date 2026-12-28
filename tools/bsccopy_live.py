@@ -680,6 +680,13 @@ class Copier:
             return None
         tx, rec, ts = d
         evs = classify(tx, rec, r["leader"], self.c.bnb_usd)
+        if any(e["kind"] == "transfer" and (tx["to"] or "").lower() != e["token"] for e in evs) and tx["from"].lower() == r["leader"]:
+            # Площадка могла заплатить голым BNB, которого в журнале не видно (Four.meme): прибавилось BNB — это продажа.
+            was, now = self.c.bnb(r["leader"], r["block"] - 1), self.c.bnb(r["leader"], r["block"])
+            if now + int(tx["value"], 16) + int(rec["gasUsed"], 16) * int(rec["effectiveGasPrice"], 16) > was:
+                for e in evs:
+                    if e["kind"] == "transfer":
+                        e["kind"] = "sell"
         for e in evs:                  # остаток до покупки: узнать до записи в базу
             if e["kind"] == "buy" and self.fresh(ts) and self.known(r["leader"], e["token"]) in (None, CLOSED):
                 with contextlib.suppress(RpcRevert):      # монета не говорит остаток — считаем новой

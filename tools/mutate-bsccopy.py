@@ -75,6 +75,9 @@ MUTANTS: list[tuple[str, str, str, str]] = [
     ("нет сети — сигнал теряется", LIVE, "                    self.c.head()\n                    self.unread(r)", "                    self.unread(r)"),
     ("застрявший кошелёк заслоняет других", LIVE, "PARTITION BY leader ORDER", "ORDER"),
     ("непредвиденный сбой одной монеты держит всё", LIVE, "TROUBLE = (RpcError, RpcRevert, ArithmeticError, *core.ODD)", "TROUBLE = (RpcError, RpcRevert)"),
+    ("продажа за голый BNB — перевод", LIVE, 'e["kind"] = "sell"\n        for e', 'pass\n        for e'),
+    ("перевод с комиссией — продажа", LIVE, ' * int(rec["effectiveGasPrice"], 16) > was:', ' * int(rec["effectiveGasPrice"], 16) >= was:'),
+    ("комиссия его продажи не учтена", LIVE, 'int(rec["gasUsed"], 16) * int(rec["effectiveGasPrice"], 16) > was', '0 > was'),
     # Редкие пары (просьба владельца 27.12.2026).
     ("редкая пара не покупается", LIVE, "        if found is None or (cap", "        if False and (cap"),
     ("пустой прямой пул заслоняет редкую пару", LIVE, "if found is None or (cap and d[\"rate\"]", "if found is None or (False and d[\"rate\"]"),

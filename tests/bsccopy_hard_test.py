@@ -827,6 +827,22 @@ class SecondRevision(Case):
         self.go(30)
         self.assertEqual(self.deals(COIN), ["CLOSED", "OPEN"])
 
+    def test_sale_paid_in_bare_bnb_is_a_sale(self) -> None:
+        """Его продажи 0xc3e8b904… и 0x18ff29ce…: Four.meme платит BNB без следа в журнале — это продажа, а не перевод."""
+        fee = 10**14
+        for coin, to, sender, change, kind in ((COIN, POOL, HE, WEI // 10 - fee, "sell"), (COIN2, POOL, HE, -fee, "transfer"),
+                                               (COIN3, COIN3, HE, WEI, "transfer"), (RARE, POOL, HE2, WEI, "transfer"),
+                                               (RARE2, POOL, HE, -fee // 2, "sell")):         # выручка меньше комиссии — тоже продажа
+            with self.subTest(coin):
+                self.n.st["bnb"].setdefault(HE, WEI)
+                self.n.tick()
+                self.n.save()
+                self.n.st["bnb"][HE] += change
+                h = self.n.tx_of_his({"from": sender, "to": to}, [self.n.lg(coin, HE, POOL, 10**20)])
+                self.n.receipts[h] |= {"gasUsed": hex(10**5), "effectiveGasPrice": hex(fee // 10**5)}
+                self.go(2)
+                self.assertEqual(self.s.one("SELECT kind FROM events WHERE tx=?", h), kind)
+
     def test_long_stuck_queue_does_not_hide_other_wallets(self) -> None:
         other = "0x" + "77" * 20
         self.c.enqueue([(other, f"0x{i:064x}", 1, i) for i in range(250)])
