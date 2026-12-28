@@ -30,7 +30,7 @@ cat >/usr/local/bin/bsccopy <<'W'
 # Команды владельца: sudo bsccopy [2…10] status | start | stop | add | remove | set
 d=/var/lib/whale-bsccopy
 case "${1:-}" in [2-9] | 10) d=$d-$1; shift ;; esac
-[ -d "$d" ] || { echo "такого кошелька нет: sudo bash tools/bsccopy-install.sh key 2"; exit 1; }
+[ -d "$d" ] || { echo "такого кошелька нет: добавить — bsccopy-install.sh key НОМЕР"; exit 1; }
 cd / && exec runuser -u whale-bsccopy -- env PYTHONDONTWRITEBYTECODE=1 STATE_DIRECTORY="$d" /usr/bin/python3 -I /opt/whale-bsccopy/bsccopy_live.py "$@"
 W
 chmod 755 /usr/local/bin/bsccopy
@@ -45,7 +45,7 @@ if [ "${1:-}" = key ]; then
         bsccopy "$N" like "/var/lib/$NAME/bsccopy.db"
     fi
 fi
-[ -f "$ETC/wallet_key" ] || echo "Код поставлен. Дальше — ключ: sudo bash tools/bsccopy-install.sh key"
+[ -f "$ETC/wallet_key" ] || echo "Код поставлен. Дальше — ключ: sudo bash $SRC/tools/bsccopy-install.sh key"
 for i in 1 2 3 4 5 6 7 8 9 10; do
     F=$ETC/wallet_key U=$NAME
     [ "$i" = 1 ] || F=$F-$i U=$NAME@$i

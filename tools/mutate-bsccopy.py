@@ -119,6 +119,11 @@ MUTANTS: list[tuple[str, str, str, str]] = [
     ("вкладка: имя монеты с разметкой", LIVE, 'if c.isalnum() or c in "$_-.")', "if c)"),
     ("вкладка: имя держит оценку", LIVE, "with contextlib.suppress(RpcError):      # имя", "with contextlib.suppress(ZeroDivisionError):      # имя"),
     ("вкладка: пропущенные среди закрытых", LIVE, """deals("state='CLOSED' AND cost_usd>0 ORDER""", """deals("state IN ('CLOSED','SKIPPED') ORDER"""),
+    # Ревизия 28.12.2026, построчно.
+    ("старая продажа закрывает новую сделку", LIVE, 'if kind != "buy" and d and self.s.one(', 'if False and self.s.one('),
+    ("паузы покупки держат продажу", LIVE, '            self._bad.pop(d["id"], None)        # паузы', '            # паузы'),
+    ("странный перевод рвёт звонок", LIVE, 'range(1, min(3, len(lg["topics"])))', "(1, 2)"),
+    ("свой кошелёк рвёт установку", LIVE, "with contextlib.suppress(ValueError):      # среди", "with contextlib.suppress(ZeroDivisionError):      # среди"),
     ("ключ с правами для всех", LIVE, "    os.replace(tmp, path)\n", "    os.chmod(tmp, 0o644)\n    os.replace(tmp, path)\n"),
 ]
 

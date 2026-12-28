@@ -83,7 +83,6 @@ T_TRADE = {                                                                     
     topic("Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24,uint16)"),  # Pancake Infinity
     topic("Withdrawal(address,uint256)"),                                              # WBNB → BNB
 }
-S_TRANSFER = ("0xa9059cbb", "0x23b872dd")    # transfer, transferFrom
 
 # Узлы. Опрос и симуляция — не те адреса, что в списке бота (chains.cpp), чтобы не
 # занимать его лимиты; zan и pocket помнят старые блоки (dataseed — около минуты).
@@ -726,6 +725,9 @@ class Copier:
         if not new:
             return
         d = self.last(leader, token)
+        if kind != "buy" and d and self.s.one("SELECT 1 FROM events WHERE leader=? AND token=? AND tx=? AND (block>? OR (block=? AND idx>?))",
+                                              leader, token, d["sig_tx"], r["block"], r["block"], r["idx"]):
+            return                         # узел показал с опозданием: это было до покупки, по которой открыта сделка
         if kind == "transfer":
             if d and d["state"] in LIVE:
                 # правило владельца 27.12.2026: «если он перевел монету и мы в плюсе то продаем
@@ -769,6 +771,7 @@ class Copier:
         if d["state"] == SKIPPED or (d["state"] == BUYING and not flying):
             self.close(d["id"], d["reason"] or why + " раньше, чем мы купили")
         else:
+            self._bad.pop(d["id"], None)        # паузы за отказы при покупке продажу не держат
             self.s.deal(d["id"], state=SELLING, moved=moved, reason="; ".join(x for x in (why, d["reason"]) if x), tries=0, next_try=0)
             log(f"продаём {d['token']}: {why}")
 
@@ -1276,7 +1279,7 @@ class Bell(threading.Thread):
             raise OSError("узел отказал в подписке")
         lg = m.get("params", {}).get("result")
         if isinstance(lg, dict) and not lg.get("removed"):
-            for side in (1, 2):
+            for side in range(1, min(3, len(lg["topics"]))):      # чужая монета пишет Transfer и без получателя
                 h = hit(lg, side)
                 if h[0] in want:
                     self.out.put(h)
@@ -1313,7 +1316,8 @@ def like(s: Store, path: str) -> str:
     if s.one("SELECT 1 FROM leaders") is None:
         first = Store(path)
         for a in first.q("SELECT addr FROM leaders WHERE active=1"):
-            command(s, ["add", a["addr"]])
+            with contextlib.suppress(ValueError):      # среди них свой же кошелёк — без него
+                command(s, ["add", a["addr"]])
         for r in first.q("SELECT k, v FROM meta WHERE k LIKE 'set:%' AND k<>'set:enabled'"):
             s.put(r["k"], r["v"])
     return "кошелёк повторяет за: " + (", ".join(s.leaders()) or "никем — добавьте адрес во вкладке")
@@ -1392,14 +1396,14 @@ def snapshot(s: Store) -> dict[str, Any]:
                 for d in s.q("SELECT d.*, m.v AS sym FROM deals d LEFT JOIN meta m ON m.k='sym:' || d.token WHERE "  # noqa: S608 — условия из кода
                              + where + " LIMIT ?", limit)]
 
-    def total(who: str | None = None) -> dict[str, Any]:
+    def total(who: str = "") -> dict[str, Any]:
         r = s.q("""SELECT TOTAL(cost_usd) cost, TOTAL(got_usd) got, TOTAL(CASE WHEN state IN ('OPEN','SELLING') THEN mark_usd END) mark,
                    COUNT(CASE WHEN state IN ('BUYING','OPEN','SELLING') THEN 1 END) live,
                    COUNT(CASE WHEN state='CLOSED' AND cost_usd>0 THEN 1 END) closed,
                    COUNT(CASE WHEN state='CLOSED' AND cost_usd>0 AND got_usd>cost_usd THEN 1 END) wins,
                    TOTAL(CASE WHEN state='CLOSED' THEN got_usd-cost_usd END) closed_net,
                    COUNT(CASE WHEN state='SKIPPED' OR (state='CLOSED' AND cost_usd=0) THEN 1 END) skipped
-                   FROM deals WHERE ? IN (leader, '')""", who or "")[0]
+                   FROM deals WHERE ? IN (leader, '')""", who)[0]
         return dict(r)
 
     def real(k: str) -> float | None:

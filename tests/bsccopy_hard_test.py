@@ -885,6 +885,50 @@ class SecondRevision(Case):
             self.c.digest()
         self.assertEqual(self.deals(), ["BUYING"])
 
+    def test_late_old_sale_does_not_close_the_new_deal(self) -> None:
+        """Ревизия 28.12.2026: узел с опозданием показал его продажу, что была до новой покупки, — она о прошлой сделке."""
+        self.n.he_buys()
+        self.go()
+        self.n.he_sells(part=0.5)
+        self.go()
+        for late in (self.n.he_sells, self.n.he_moves):
+            old = late()
+            buy = self.n.he_buys()
+            with mock.patch.object(self.c, "poll"):
+                for h in (buy, old):
+                    r = self.n.receipts[h]
+                    self.c.enqueue([(HE, h, int(r["blockNumber"], 16), int(r["transactionIndex"], 16))])
+                    self.go()
+            self.assertEqual(self.deals()[-1], "OPEN")
+            self.assertEqual(self.s.one("SELECT moved FROM deals ORDER BY id DESC"), 0)
+            self.n.he_sells(part=0.5)                                        # а новая его продажа — продажа
+            self.go()
+            self.assertEqual(self.deals()[-1], "CLOSED")
+
+    def test_pauses_of_a_buy_do_not_slow_the_sale(self) -> None:
+        """Ревизия 28.12.2026: узлы отказывали при покупке — первый отказ при продаже всё равно ждёт секунду, а не минуту."""
+        self.n.he_buys()
+        with mock.patch.object(self.c, "find_buy", side_effect=core.RpcError("узлы молчат")):
+            self.go(30, blocks=1)
+        self.late += 60
+        self.go()
+        self.assertEqual(self.deals(), ["OPEN"])
+        self.n.he_sells()
+        with mock.patch.object(self.c, "quote_sell", side_effect=core.RpcError("узлы молчат")):
+            self.go(1)
+        self.assertEqual(self.s.one("SELECT next_try FROM deals") - self.clock(), 1)
+        self.go()
+        self.assertEqual(self.deals(), ["CLOSED"])
+
+    def test_odd_transfer_log_does_not_drop_the_bell(self) -> None:
+        """Ревизия 28.12.2026: чужая монета пишет Transfer без получателя — звонок не обрывается, а его адрес в нём виден."""
+        q: queue.Queue[Any] = queue.Queue()
+        bell = live.Bell("wss://x", lambda: [HE], q, threading.Event())
+        lg = {**self.n.lg(COIN, HE, POOL, 1), "transactionHash": "0x1", "blockNumber": "0x5", "transactionIndex": "0x0"}
+        for n in (2, 3):
+            bell.take({"params": {"result": {**lg, "topics": lg["topics"][:n]}}}, [HE])
+            self.assertEqual(q.get_nowait(), (HE, "0x1", 5, 0))
+
     def test_endless_websocket_message(self) -> None:
         w = core.Ws.__new__(core.Ws)
         w.sock, w.buf, w.part = mock.Mock(), bytearray(b"\x01\x04abcd" * 5), bytearray()

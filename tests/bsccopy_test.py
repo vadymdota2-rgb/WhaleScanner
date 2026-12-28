@@ -1255,6 +1255,9 @@ class Owner(unittest.TestCase):
         src = os.path.join(self.d, "1.db")
         a, b = live.Store(src), live.Store(":memory:")
         self.assertIn("никем", live.like(b, src))
+        a.db.execute("INSERT INTO leaders VALUES(?,1,0)", (HE2,))
+        with mock.patch.object(live.Store, "own", return_value={HE2}):           # среди трейдеров первого — свой же кошелёк: без него
+            self.assertIn("никем", live.like(b, src))
         for c in (["add", HE], ["add", HE2], ["remove", HE2], ["start"], ["set", "amount_usd", "7"]):
             live.command(a, c)
         self.assertIn(HE, live.like(b, src))
