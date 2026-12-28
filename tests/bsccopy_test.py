@@ -1247,6 +1247,9 @@ class Owner(unittest.TestCase):
             self.assertEqual(os.listdir(self.d), ["wallet_key"])
             live.set_key(two, lambda _p: "22" * 32, lambda _p: "да")
             live.set_key(two, lambda _p: "22" * 32, lambda _p: "да")            # тот же ключ на своё место — можно
+            with open(os.path.join(self.d, "tmpabc"), "w", encoding="ascii") as f:
+                f.write("33" * 32)                                              # недописанный файл — не кошелёк
+            live.set_key(one, lambda _p: "33" * 32, lambda _p: "да")
             with self.assertRaisesRegex(SystemExit, "уже торгует"):
                 live.set_key(one, lambda _p: "22" * 32, lambda _p: "да")
         src = os.path.join(self.d, "1.db")

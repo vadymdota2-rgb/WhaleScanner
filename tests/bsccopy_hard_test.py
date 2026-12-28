@@ -172,6 +172,37 @@ class HostileCoins(Case):
         self.go()
         self.assertEqual((self.deals(), self.c._bad), (["CLOSED"], {}))
 
+    def test_gas_has_room_for_a_coin_that_dumps_its_tax(self) -> None:
+        """Живой случай 28.12.2026: проба 351 924 газа, через блок монета распродавала налог внутри нашей продажи — нужно 642 773."""
+        self.n.he_buys()
+        self.go()
+        self.n.he_sells()
+        self.go()
+        for kind in ("buy", "sell"):
+            self.assertGreater(self.s.one("SELECT gas FROM txs WHERE kind=?", kind) / 100000, 642773 / 351924 * 1.3, kind)
+
+    def test_own_wallet_is_never_a_trader(self) -> None:
+        """Два своих кошелька друг за другом покупали бы каждую монету по второму разу."""
+        with tempfile.TemporaryDirectory() as d:
+            for n, who in (("", ME), ("-2", HE2), ("-3", None)):
+                os.mkdir(os.path.join(d, "whale-bsccopy" + n))
+                x = live.Store(os.path.join(d, "whale-bsccopy" + n, "bsccopy.db"))
+                if who:
+                    x.put("me", who)
+            os.mkdir(os.path.join(d, "whale-bsccopy-4"))
+            with open(os.path.join(d, "whale-bsccopy-4", "bsccopy.db"), "wb") as f:
+                f.write(b"junk" * 1000)                                  # битая соседняя база своей службе не мешает
+            one = live.Store(os.path.join(d, "whale-bsccopy", "bsccopy.db"))
+            self.assertEqual(one.own(), {ME, HE2})
+            for a in (ME, HE2):
+                with self.assertRaises(ValueError):
+                    live.command(one, ["add", a])
+            live.command(one, ["add", HE])
+        with mock.patch.object(self.s, "own", return_value={HE}):       # трейдера уже копировали, а потом его ключ ввели вторым кошельком
+            self.n.he_buys()
+            self.go()
+        self.assertEqual((self.deals(), self.why()), (["SKIPPED"], "это свой же кошелёк"))
+
     def test_gas_burner_fits_the_network_limit(self) -> None:
         self.c.submit(1, "sell", live.approve_call(COIN, ME, POOL, 1), 10**9, 0)
         self.assertEqual(self.s.one("SELECT gas FROM txs"), live.GAS_LIMIT)
@@ -1280,7 +1311,7 @@ class Policy(unittest.TestCase):
 
     def test_imports_are_on_the_list(self) -> None:
         allowed = {
-            WORK[0]: {"__future__", "contextlib", "getpass", "json", "os", "pwd", "queue", "re", "socket", "sqlite3", "struct", "sys", "tempfile",
+            WORK[0]: {"__future__", "contextlib", "fnmatch", "getpass", "glob", "json", "os", "pwd", "queue", "re", "socket", "sqlite3", "struct", "sys", "tempfile",
                       "threading", "time", "traceback", "collections.abc", "typing", "bsccopy_core"},
             WORK[1]: {"__future__", "base64", "hashlib", "hmac", "http.client", "json", "os", "socket", "ssl", "threading", "time", "unicodedata",
                       "collections.abc", "typing", "urllib.parse"}}

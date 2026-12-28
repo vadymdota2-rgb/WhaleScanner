@@ -18,7 +18,9 @@
 from __future__ import annotations
 
 import contextlib
+import fnmatch
 import getpass
+import glob
 import json
 import os
 import pwd
@@ -112,6 +114,8 @@ LIVE = (BUYING, OPEN, SELLING)
 POLL_SEC, WATCH_SEC, MARK_SEC, MOVED_SEC = 5.0, 20.0, 20.0, 5.0
 RESEND_SEC, REPLACE_SEC, LOST_CHECKS = 3.0, 15.0, 8
 GAS_MAX_GWEI = 5.0
+GAS_ROOM = 3               # во столько раз больше газа, чем взяла проба: монета с налогом иногда распродаёт его
+                           # внутри чужой сделки (28.12.2026: проба 352 тысячи, понадобилось 643). Неистраченное не платится
 GAS_LIMIT = 16_000_000      # больше газа в одну транзакцию BSC не берёт (EIP-7825: 2^24)
 APPROVES = 3                # разрешений на сделку: дальше верим пробной продаже, а не allowance()
 CONFIRM = 2                 # блоков поверх нашей транзакции: блок без них сеть ещё может отбросить
@@ -164,6 +168,7 @@ class Store:
     """Своя база SQLite. Всё, что решено, записано до того, как сделано."""
 
     def __init__(self, path: str) -> None:
+        self.path = path
         self.db = sqlite3.connect(path, timeout=10, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
@@ -190,6 +195,15 @@ class Store:
     def meta(self, k: str) -> str | None:
         v: str | None = self.one("SELECT v FROM meta WHERE k=?", k)
         return v
+
+    def own(self) -> set[str]:
+        """Адреса всех своих кошельков (базы соседних служб — только чтение): копировать самих себя нельзя."""
+        out = {self.meta("me")}
+        for p in glob.glob(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(self.path))), "whale-bsccopy*", "bsccopy.db")):
+            for how in ("mode=ro", "immutable=1"):       # второе — сосед остановлен: из песочницы иначе не прочесть
+                with contextlib.suppress(sqlite3.Error), contextlib.closing(sqlite3.connect(f"file:{p}?{how}", uri=True, timeout=1)) as db:
+                    out |= {r[0] for r in db.execute("SELECT v FROM meta WHERE k='me'")}
+        return {x for x in out if x}
 
     def put(self, k: str, v: object) -> None:
         self.db.execute("INSERT INTO meta VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, str(v)))
@@ -736,6 +750,8 @@ class Copier:
         why = ""
         if self.s.one("SELECT 1 FROM leaders WHERE addr=? AND active=1", leader) is None:
             why = "кошелёк снят с копирования"
+        elif leader in self.s.own():
+            why = "это свой же кошелёк"          # иначе кошельки покупали бы друг за другом по второму разу
         elif self.s.one("SELECT 1 FROM events WHERE leader=? AND token=? AND kind='sell' AND (block>? OR (block=? AND idx>?))",
                         leader, token, r["block"], r["block"], r["idx"]):
             why = "он уже продаёт"
@@ -967,7 +983,7 @@ class Copier:
         if note:
             log(f"{d['token']}: {note}")
         self.s.deal(d["id"], reason=note, route=json.dumps(r), mark_usd=(back or 0) / WEI * usd)
-        self.submit(d["id"], "buy", buy_call(r, d["token"], self.me, value, least), gas * 3 // 2 + 50000, pre)
+        self.submit(d["id"], "buy", buy_call(r, d["token"], self.me, value, least), gas * GAS_ROOM, pre)
 
     def pools(self, d: sqlite3.Row) -> list[tuple[str, str, str, int]]:
         """Пулы его сделки (сначала её транзакции): где, монета, монета, комиссия."""
@@ -1071,7 +1087,7 @@ class Copier:
             return
         slip = min(50.0, self.s.get("sell_slippage_pct") + 5 * d["tries"])
         self.s.deal(d["id"], route=json.dumps(r), qty=str(amount), tries=d["tries"] + 1, next_try=self.clock() + 2)
-        self.submit(d["id"], "sell", sell_call(r, d["token"], self.me, part, max(floor, int(out * (1 - slip / 100)))), gas * 3 // 2 + 50000, have)
+        self.submit(d["id"], "sell", sell_call(r, d["token"], self.me, part, max(floor, int(out * (1 - slip / 100)))), gas * GAS_ROOM, have)
 
     def later(self, d: sqlite3.Row, why: str, paid: bool = False) -> None:
         """Повторяем, пока не продадим: 2, 4, 8 … до 600 секунд. Отказы в сети стоят комиссии
@@ -1314,7 +1330,7 @@ def set_key(path: str, ask: Callable[[str], str] = getpass.getpass, say: Callabl
         raise SystemExit(f"не принято: {e}") from None
     print("Адрес кошелька: " + key.address)
     d = os.path.dirname(path)
-    for name in os.listdir(d):                  # один ключ в двух службах: они спорили бы за номера транзакций
+    for name in fnmatch.filter(os.listdir(d), "wallet_key*"):      # один ключ в двух службах: они спорили бы за номера транзакций
         other = read_key(os.path.join(d, name)) if name != os.path.basename(path) else None
         if other and other.address == key.address:
             raise SystemExit("не записано: этот кошелёк уже торгует, для второго нужен другой")
@@ -1358,7 +1374,7 @@ def command(s: Store, a: Sequence[str]) -> str:
             return "покупки остановлены; купленное продаётся вслед за ним, как раньше"
         case ["set", k, v]:
             return f"{k} = {s.set(k, v)}"
-        case ["add", x] if is_addr(x.lower()) and x.lower() not in (Z, s.meta("me")):      # правило 1: кошельки — только вручную
+        case ["add", x] if is_addr(x.lower()) and x.lower() not in {Z, *s.own()}:      # правило 1: кошельки — только вручную
             s.db.execute("INSERT INTO leaders VALUES(?,1,?) ON CONFLICT(addr) DO UPDATE SET active=1", (x.lower(), int(time.time())))
             return "копируем " + x.lower()
         case ["remove", x] if s.db.execute("UPDATE leaders SET active=0 WHERE addr=?", (x.lower(),)).rowcount:

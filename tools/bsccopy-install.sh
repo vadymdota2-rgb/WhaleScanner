@@ -50,8 +50,8 @@ for i in 1 2 3 4 5 6 7 8 9 10; do
     F=$ETC/wallet_key U=$NAME
     [ "$i" = 1 ] || F=$F-$i U=$NAME@$i
     [ -f "$F" ] || continue
-    systemctl enable "$U" >/dev/null 2>&1
-    systemctl restart "$U"
+    # Не поднялась одна — остальные всё равно обновить.
+    { systemctl enable "$U" >/dev/null 2>&1 && systemctl restart "$U"; } || echo "кошелёк $i: служба не запустилась — journalctl -u $U -n 30"
 done
 sleep 3
 for i in 1 2 3 4 5 6 7 8 9 10; do
