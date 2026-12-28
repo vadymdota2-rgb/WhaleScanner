@@ -674,16 +674,12 @@ class Copier:
         self.s.db.execute("UPDATE seen SET tries=tries+1, done=(tries>=300) WHERE leader=? AND tx=?", (r["leader"], r["tx"]))
 
     def read(self, r: sqlite3.Row) -> tuple[list[dict[str, Any]], int] | None:
-        """События одной его транзакции и её время; узлы её не видят или не разобрать — None."""
+        """События одной его транзакции и её время; узлы её не видят — None."""
         d = self.c.details(r["tx"], r["block"])
         if d is None:
             return None
         tx, rec, ts = d
-        try:
-            evs = classify(tx, rec, r["leader"], self.c.bnb_usd)
-        except core.ODD as err:
-            log(f"{r['tx']}: не разобрать ({type(err).__name__})")
-            return None
+        evs = classify(tx, rec, r["leader"], self.c.bnb_usd)
         for e in evs:                  # остаток до покупки: узнать до записи в базу
             if e["kind"] == "buy" and self.fresh(ts) and self.known(r["leader"], e["token"]) in (None, CLOSED):
                 with contextlib.suppress(RpcRevert):      # монета не говорит остаток — считаем новой

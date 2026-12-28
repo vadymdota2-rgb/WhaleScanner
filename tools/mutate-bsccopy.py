@@ -61,7 +61,6 @@ MUTANTS: list[tuple[str, str, str, str]] = [
     ("вечные разрешения вруну", LIVE, "if allowed < part and gave < APPROVES * (1 + d[\"tries\"]):", "if allowed < part:"),
     ("платные отказы без передышки", LIVE, "if fails <= 5 else", "if True else"),
     ("газ сверх предела сети", LIVE, "min(gas, GAS_LIMIT)", "gas"),
-    ("чужая битая транзакция держит продажи", LIVE, "        except core.ODD as err:", "        except ZeroDivisionError as err:"),
     ("беда одного кошелька держит других", LIVE, "except TROUBLE as err:", "except KeyboardInterrupt as err:"),
     ("простой: ждём старый блок вечно", LIVE, "old = self.clock() - t[\"first\"] > HIST_SEC", "old = False"),
     ("простой: сумма наугад сразу", LIVE, "old = self.clock() - t[\"first\"] > HIST_SEC", "old = True"),
