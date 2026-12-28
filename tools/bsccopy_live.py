@@ -1075,10 +1075,12 @@ class Copier:
 
     def later(self, d: sqlite3.Row, why: str, paid: bool = False) -> None:
         """Повторяем, пока не продадим: 2, 4, 8 … до 600 секунд. Отказы в сети стоят комиссии
-        (paid): после пятого подряд — реже, до 6 часов, иначе повторы съедят BNB остальных монет."""
+        (paid): первые два повтора — сразу, после пятого подряд — реже, до 6 часов, иначе повторы съедят BNB остальных монет."""
         n = d["tries"] + 1
         fails = self.s.one("SELECT COUNT(*) FROM txs WHERE deal=? AND kind<>'buy' AND state='fail'", d["id"]) if paid else 0
         wait = min(600, 2 ** min(n, 10)) if fails <= 5 else min(21600, 600 * 2 ** min(fails - 5, 6))
+        if paid and fails <= 2:
+            wait = 0           # правило владельца 28.12.2026: «убрать паузу если продажа сорвалась» — цена падает, пока ждём
         self.s.deal(d["id"], mark_usd=0, tries=n, next_try=self.clock() + wait)
         log(f"{d['token']}: {why}, повторим")
 

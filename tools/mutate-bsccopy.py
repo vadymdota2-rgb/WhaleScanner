@@ -78,6 +78,8 @@ MUTANTS: list[tuple[str, str, str, str]] = [
     ("продажа за голый BNB — перевод", LIVE, 'e["kind"] = "sell"\n        for e', 'pass\n        for e'),
     ("перевод с комиссией — продажа", LIVE, ' * int(rec["effectiveGasPrice"], 16) > was:', ' * int(rec["effectiveGasPrice"], 16) >= was:'),
     ("комиссия его продажи не учтена", LIVE, 'int(rec["gasUsed"], 16) * int(rec["effectiveGasPrice"], 16) > was', '0 > was'),
+    ("сорванная продажа ждёт паузу", LIVE, "if paid and fails <= 2:", "if False:"),
+    ("сорванные продажи без паузы вообще", LIVE, "if paid and fails <= 2:", "if paid:"),
     ("перевод ждёт очередной сверки цены", LIVE, "                    self._moved = 0.0 ", "                    pass "),
     ("один ключ в двух службах", LIVE, "if other and other.address == key.address:", "if False:"),
     ("второй кошелёк сразу покупает", LIVE, " AND k<>'set:enabled'", ""),

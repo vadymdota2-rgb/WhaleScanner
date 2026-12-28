@@ -818,6 +818,23 @@ class Safety(Case):
         self.assertEqual([x["ok"] for x in self.buys()], [False, True])
         self.assertEqual(self.deals(), ["OPEN"])
 
+    def test_failed_sale_is_repeated_at_once(self) -> None:
+        """Правило владельца 28.12.2026: «убрать паузу если продажа сорвалась»; с третьего отказа — с паузой."""
+        self.n.he_buys()
+        self.go()
+        self.n.trap.add(COIN)                                       # в сети продажа срывается каждый раз
+        self.n.he_sells()
+        waits: list[float] = []
+        for _ in range(60):
+            was = self.s.one("SELECT COUNT(*) FROM txs WHERE kind='sell' AND state='fail'")
+            with mock.patch.object(self.c, "sell"):                 # только разбор ответа сети, без новой продажи
+                self.go(1)
+            if self.s.one("SELECT COUNT(*) FROM txs WHERE kind='sell' AND state='fail'") > was:
+                waits.append(round(self.s.one("SELECT next_try FROM deals") - self.c.clock()))
+            self.go(1)
+        self.assertEqual(waits[:2], [0, 0])
+        self.assertGreater(waits[2], 3)
+
     def test_restart_catches_up_missed_sale(self) -> None:
         self.n.he_buys()
         self.go()
