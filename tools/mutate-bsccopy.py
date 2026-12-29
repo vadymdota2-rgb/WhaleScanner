@@ -41,6 +41,8 @@ MUTANTS: list[tuple[str, str, str, str]] = [
     ("неудачная его транзакция — сделка", LIVE, 'if receipt["status"] != "0x1":', "if False:"),
     ("разрешение больше нужного", LIVE, "spender(r), amount), 500_000, 0)", "spender(r), 2 * amount), 500_000, 0)"),
     ("нет предела проскальзывания покупки", LIVE, "buy_call(r, d[\"token\"], self.me, value, least)", "buy_call(r, d[\"token\"], self.me, value, 0)"),
+    ("продажа раньше 10 секунд — через все узлы", LIVE, 't["kind"] != "sell" or now - t["first"] >= GUARD_SEC', "True"),
+    ("продажа никогда не идёт через все узлы", LIVE, 't["kind"] != "sell" or now - t["first"] >= GUARD_SEC', 't["kind"] != "sell"'),
     ("у продажи есть минимальная цена", LIVE, "part, floor * gross // out)", "part, max(floor, out * 9 // 10) * gross // out)"),
     ("отправка раньше записи", LIVE, "        usd, price, now, gas = self.c.bnb_usd(), self.gas_price(), self.clock(), min(gas, GAS_LIMIT)\n", "        usd, price, now, gas = self.c.bnb_usd(), self.gas_price(), self.clock(), min(gas, GAS_LIMIT)\n        self.c.send(core.sign_tx(self.key, nonce=nonce, gas_price=price, gas=gas, to=call['to'], value=int(call['value'], 16), data=call['data'])[0], everywhere=False)\n"),
     ("застрявшая покупка не отменяется", LIVE, 'buy = t["kind"] == "buy"', "buy = False"),

@@ -676,6 +676,27 @@ class Rules(Case):
                 self.assertEqual((self.deals(coin), self.n.bal(coin, ME)), (["CLOSED"], 0))
                 self.assertEqual([x["ok"] for x in self.n.mined], [True] * len(self.n.mined))
 
+    def test_sale_stays_with_the_guard_for_ten_seconds(self) -> None:
+        """Правило владельца 29.12.2026: «10 секунд пусть пробует»: продажа без минимальной цены не выходит к чужим ботам раньше."""
+        for kind in ("buy", "sell"):
+            with self.subTest(kind):
+                self.n.auto = False
+                _ = self.n.he_buys() if kind == "buy" else self.n.he_sells()
+                self.go(1)
+                t = self.s.q("SELECT * FROM txs WHERE state='pending'")[0]
+                self.assertEqual(t["kind"], kind)
+                got: list[tuple[int, bool]] = []
+                with mock.patch.object(self.c.c, "send", side_effect=lambda raw, everywhere, t=t, got=got: got.append((int(self.clock() - t["first"]), everywhere))):
+                    for _ in range(14):
+                        self.late += 1
+                        self.c.settle()
+                self.assertGreaterEqual(len(got), 3)                             # и не молчит: повторяет каждые 3–4 секунды
+                self.assertEqual([wide for _, wide in got], [kind == "buy" or at >= 10 for at, _ in got])
+                self.assertTrue(got[-1][1])
+                self.n.auto = True
+                self.go()
+        self.assertEqual(self.deals(), ["CLOSED"])
+
     def test_moved_then_sold_sells_at_any_price(self) -> None:
         self.n.he_buys()
         self.go()

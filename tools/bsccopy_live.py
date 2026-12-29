@@ -117,6 +117,7 @@ LIVE = (BUYING, OPEN, SELLING)
 
 POLL_SEC, WATCH_SEC, MARK_SEC, MOVED_SEC = 5.0, 20.0, 20.0, 5.0
 RESEND_SEC, REPLACE_SEC, LOST_CHECKS = 3.0, 15.0, 8
+GUARD_SEC = 10.0           # правило владельца 29.12.2026: «10 секунд пусть пробует» — столько продажа идёт только через защищённый узел
 GAS_MAX_GWEI = 5.0
 GAS_ROOM = 3               # во столько раз больше газа, чем взяла проба: монета с налогом иногда распродаёт его
                            # внутри чужой сделки (28.12.2026: проба 352 тысячи, понадобилось 643). Неистраченное не платится
@@ -854,7 +855,7 @@ class Copier:
             self.replace(t, now)
         elif now - max(t["first"], self._resent) > RESEND_SEC:
             self._resent = now
-            self.c.send(json.loads(t["raws"])[-1], everywhere=True)
+            self.c.send(json.loads(t["raws"])[-1], everywhere=t["kind"] != "sell" or now - t["first"] >= GUARD_SEC)
         return False
 
     def replace(self, t: sqlite3.Row, now: float) -> None:
