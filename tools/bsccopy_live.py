@@ -450,10 +450,11 @@ def bnb_call(who: str) -> dict[str, str]:
     return {"from": who, "to": MULTICALL, "data": call_data("getEthBalance(address)", who)}
 
 
-def before_fees(call: dict[str, Any], out: int) -> int:
+def before_fees(call: dict[str, Any], me: str, out: int) -> int:
     """Кривая four.meme сверяет минимум с суммой до своей комиссии и налога монеты (29.12.2026: выше полученного
-    на 1–12 %). Эта сумма — пятое число в её записи о продаже; записи нет — берём полученное."""
-    return max([out, *(int(lg["data"][258:322], 16) for lg in call.get("logs", []) if lg["address"].lower() == FOUR and lg["topics"][:1] == [T_FOUR])])
+    на 1–12 %). Эта сумма — пятое число в её записи о нашей продаже; записи нет — берём полученное."""
+    return max([out, *(int(lg["data"][258:322], 16) for lg in call.get("logs", [])
+                       if lg["address"].lower() == FOUR and lg["topics"][:1] == [T_FOUR] and "0x" + lg["data"][90:130] == me)])
 
 
 def num(h: Any) -> int:
@@ -1037,13 +1038,15 @@ class Copier:
         return None
 
     def trial(self, token: str, r: Route, value: int, got: int, block: int) -> int | None:
-        """Пробная сделка целиком — купить, разрешить, продать: сколько BNB вернётся."""
+        """Пробная сделка целиком — купить, разрешить, продать: сколько BNB вернётся. Продаём половину: цена могла
+        подрасти после подсчёта got, монет вышло бы меньше, и проба срывалась бы зря (29.12.2026)."""
+        part = max(1, got // 2)
         a = self.c.simulate(self.me, [[buy_call(r, token, self.me, value, 1), approve_call(token, self.me, spender(r), got),
-                                       bnb_call(self.me), sell_call(r, token, self.me, got, 0), bnb_call(self.me)]],
+                                       bnb_call(self.me), sell_call(r, token, self.me, part, 0), bnb_call(self.me)]],
                             block, extra=value + WEI)[0]
         if any(x["status"] != "0x1" for x in a):
             return None
-        return max(0, num(a[4]["returnData"]) - num(a[2]["returnData"]))
+        return max(0, num(a[4]["returnData"]) - num(a[2]["returnData"])) * got // part
 
     # — продажа —
     def amount(self, d: sqlite3.Row) -> tuple[int, int]:
@@ -1068,7 +1071,7 @@ class Copier:
                 if all(x["status"] == "0x1" for x in s):
                     out = num(s[3]["returnData"]) - num(s[1]["returnData"])
                     if out > (best[1] if best else 0):
-                        best = r, out, int(s[2]["gasUsed"], 16), before_fees(s[2], out) if r["k"] == "four" else out
+                        best = r, out, int(s[2]["gasUsed"], 16), before_fees(s[2], self.me, out) if r["k"] == "four" else out
             if best:
                 return best
         return None

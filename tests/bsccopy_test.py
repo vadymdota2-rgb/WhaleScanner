@@ -197,7 +197,7 @@ class Node:
         st["ok"][coin, me, spends] -= amount
         self.add(st, coin, me, -amount)
         st["bnb"][me] = st["bnb"].get(me, 0) + out
-        return True, "0x" + core.word(out), [self.lg(coin, me, POOL, amount), {"address": live.FOUR, "topics": [live.T_FOUR], "data": "0x" + core.word(0) * 4 + core.word(gross) + core.word(0) * 3} if spends == live.FOUR
+        return True, "0x" + core.word(out), [self.lg(coin, me, POOL, amount), {"address": live.FOUR, "topics": [live.T_FOUR], "data": "0x" + core.word(coin) + core.word(me) + core.word(0) * 2 + core.word(gross) + core.word(0) * 3} if spends == live.FOUR
                                              else {"address": POOL, "topics": [sorted(live.T_TRADE)[0]], "data": "0x"}]
 
     def settle(self, st: Any, me: str, to: str, data: str, value: int) -> tuple[bool, str, list[dict[str, Any]]]:

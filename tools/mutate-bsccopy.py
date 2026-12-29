@@ -133,6 +133,9 @@ MUTANTS: list[tuple[str, str, str, str]] = [
     ("four.meme: сумма не кратна", LIVE, "amount -= amount % 10**9", "amount -= 0"),
     ("four.meme: минимум без комиссии кривой", LIVE, "* gross // out", ""),
     ("four.meme: минимум по чужой записи", LIVE, 'lg["address"].lower() == FOUR and lg["topics"][:1]', 'lg["topics"][:1]'),
+    ("four.meme: минимум по чужой продаже", LIVE, ' and "0x" + lg["data"][90:130] == me', ""),
+    ("пробная продажа — всё до монеты", LIVE, "part = max(1, got // 2)", "part = got"),
+    ("пробная продажа не пересчитана на всё", LIVE, " * got // part", ""),
     ("four.meme: продажа за монету — перевод", LIVE, "(T_SOLD, PORTAL), (T_FOUR, FOUR)", "(T_SOLD, PORTAL)"),
     # Просьба владельца 29.12.2026: цены покупки и продажи.
     ("цена: сорвавшаяся покупка — плата", LIVE, "kind='buy' AND state<>'fail') AS paid", "kind='buy') AS paid"),

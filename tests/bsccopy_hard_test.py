@@ -543,6 +543,10 @@ class Money(unittest.TestCase):
         try:
             n = w.n
             start, coins = n.st["bnb"][ME], [COIN, COIN2, COIN3]
+            if seed % 3 == 1:                                              # монеты four.meme, одна — с налогом
+                n.curve(COIN, "four")
+                n.curve(COIN3, "fourx")
+                n.tax[COIN] = 0.03
             if seed % 3 == 0:
                 n.pair(COIN2, ("uni3", live.USDT, RARE, 10000))
             live.command(w.s, ["add", HE2])
@@ -559,6 +563,8 @@ class Money(unittest.TestCase):
                     n.rate[coin] *= rnd.choice([0.5, 0.9, 1.1, 2])
                 elif act < 0.8:
                     w.boot()
+                elif act < 0.82:
+                    n.four.pop(coin, None)                                  # ушла с кривой на DEX
                 n.auto, n.nologs, n.down = rnd.random() > 0.15, rnd.random() < 0.1, rnd.random() < 0.05
                 w.late += rnd.choice([0, 0, 1, 20])
                 w.go(rnd.randint(1, 6), rnd.randint(1, 6))
@@ -797,12 +803,13 @@ class FourMeme(Case):
                 self.assertEqual(r, {"k": kind})
 
     def test_sale_record_is_read_only_from_the_curve(self) -> None:
-        good = {"address": live.FOUR.upper().replace("0X", "0x"), "topics": [live.T_FOUR], "data": "0x" + "".join(core.word(x) for x in (1, 2, 3, 4, 500, 6, 7, 8))}
-        self.assertEqual(live.before_fees({"logs": [good]}, 400), 500)
-        for logs in ([], [{**good, "address": POOL}], [{**good, "topics": [live.T_SOLD]}], [{**good, "topics": []}]):
-            self.assertEqual(live.before_fees({"logs": logs}, 400), 400)
-        self.assertEqual(live.before_fees({}, 400), 400)
-        self.assertEqual(live.before_fees({"logs": [good]}, 600), 600)
+        good = {"address": live.FOUR.upper().replace("0X", "0x"), "topics": [live.T_FOUR], "data": "0x" + "".join(core.word(x) for x in (COIN, ME, 3, 4, 500, 6, 7, 8))}
+        self.assertEqual(live.before_fees({"logs": [good]}, ME, 400), 500)
+        for logs in ([], [{**good, "address": POOL}], [{**good, "topics": [live.T_SOLD]}], [{**good, "topics": []}],
+                     [{**good, "data": good["data"].replace(ME[2:], HE[2:])}]):                 # чужая продажа внутри нашей транзакции — не наша
+            self.assertEqual(live.before_fees({"logs": logs}, ME, 400), 400)
+        self.assertEqual(live.before_fees({}, ME, 400), 400)
+        self.assertEqual(live.before_fees({"logs": [good]}, ME, 600), 600)
         x = live.sell_call({"k": "four"}, COIN, ME, 5 * WEI + 7, 9)["data"]
         self.assertEqual((int(x[-128:-64], 16), int(x[-64:], 16)), (5 * WEI, 9))
 
@@ -836,6 +843,24 @@ class FourMeme(Case):
         calls = [f({"k": k}, COIN, ME, 10**18, 9)["data"][:10] for f in (live.buy_call, live.sell_call) for k in ("four", "fourx")]
         self.assertEqual(calls, ["0x87f27655", "0xc932b37b", "0x0da74935", "0x3bb81549"])
         self.assertEqual(live.T_FOUR[:12], "0x0a5575b364")
+
+
+class ThirdRevision(Case):
+    """Ревизия 29.12.2026."""
+
+    def test_price_rises_between_the_two_trials(self) -> None:
+        """Живой случай 29.12.2026: монета продавалась, а в журнале стояло «пробная продажа не проходит»."""
+        real = self.c.find_buy
+
+        def find(*a: Any) -> Any:
+            got = real(*a)
+            self.n.rate[COIN] /= 1.25                                    # пока считали, цена выросла: монет выйдет меньше
+            return got
+        self.n.he_buys()
+        with mock.patch.object(self.c, "find_buy", side_effect=find):
+            self.go(1)
+        self.assertEqual(self.why(), "")
+        self.assertAlmostEqual(self.s.one("SELECT mark_usd FROM deals"), 5 * 1.25, delta=0.01)
 
 
 class SecondRevision(Case):
