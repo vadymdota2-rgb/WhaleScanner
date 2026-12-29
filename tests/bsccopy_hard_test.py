@@ -753,6 +753,89 @@ class RarePairs(Case):
         self.assertEqual(got, ["2752dd2e8219a344", "a1b2ee0a5dd1d68e"])
 
 
+class FourMeme(Case):
+    """Просьба владельца 29.12.2026: монеты four.meme («Добавь пусть будет»)."""
+
+    def test_bought_and_sold(self) -> None:
+        for coin, kind, to in ((COIN, "four", live.FOUR), (COIN2, "fourx", live.FOUR_HELP)):
+            with self.subTest(kind):
+                self.n.curve(coin, kind)
+                self.n.rate[coin] = 1234567.891                              # монет — не кратно 10^9
+                start, mined = self.n.st["bnb"][ME], len(self.n.mined)
+                self.n.he_buys(coin)
+                self.go()
+                d = self.s.q("SELECT * FROM deals WHERE token=?", coin)[0]
+                self.assertEqual((d["state"], json.loads(d["route"]), d["reason"]), ("OPEN", {"k": kind}, ""))
+                self.assertEqual(int(d["qty"]), self.n.bal(coin, ME))
+                self.assertGreater(int(d["qty"]) % 10**9, 0)
+                self.assertEqual(self.n.st["ok"][coin, ME, live.FOUR], int(d["qty"]))       # разрешение — кривой и ровно на своё
+                self.n.he_sells(coin, part=0.3)
+                self.go()
+                self.assertEqual(self.deals(coin), ["CLOSED"])
+                self.assertLess(self.n.bal(coin, ME), 10**9)
+                self.assertEqual([(x["to"], x["ok"]) for x in self.n.mined[mined:]], [(to, True), (coin, True), (to, True)])
+                self.assertAlmostEqual(self.s.one("SELECT got_usd-cost_usd FROM deals WHERE token=?", coin),
+                                       (self.n.st["bnb"][ME] - start) / WEI * USD, delta=0.01)
+
+    def test_minimum_counts_fees_and_tax_of_the_curve(self) -> None:
+        """Кривая сверяет минимум до комиссии и налога: предел, посчитанный по полученному, пропустил бы продажу дешевле."""
+        for coin, kind, tax in ((COIN, "four", 0.1), (COIN2, "fourx", 0.1), (COIN3, "four", 0.0)):
+            with self.subTest(kind, tax=tax):
+                self.n.curve(coin, kind)
+                self.n.he_buys(coin)
+                self.go()
+                self.n.tax[coin] = tax
+                d = self.s.q("SELECT * FROM deals WHERE token=?", coin)[0]
+                r, out, _, gross = self.c.quote_sell(d, int(d["qty"])) or ({}, 0, 0, 0)
+                self.assertAlmostEqual(gross / out, 1 / (1 - tax) / 0.99 if kind == "four" else 1, delta=1e-6)
+                with mock.patch.object(self.c, "submit") as sent:
+                    self.c.sell(d)
+                least = int(sent.call_args.args[2]["data"][-64:], 16)
+                self.assertAlmostEqual(least / gross, 0.9, delta=1e-6)                 # проскальзывание 10 % — от того, что сверяет площадка
+                self.assertEqual(r, {"k": kind})
+
+    def test_sale_record_is_read_only_from_the_curve(self) -> None:
+        good = {"address": live.FOUR.upper().replace("0X", "0x"), "topics": [live.T_FOUR], "data": "0x" + "".join(core.word(x) for x in (1, 2, 3, 4, 500, 6, 7, 8))}
+        self.assertEqual(live.before_fees({"logs": [good]}, 400), 500)
+        for logs in ([], [{**good, "address": POOL}], [{**good, "topics": [live.T_SOLD]}], [{**good, "topics": []}]):
+            self.assertEqual(live.before_fees({"logs": logs}, 400), 400)
+        self.assertEqual(live.before_fees({}, 400), 400)
+        self.assertEqual(live.before_fees({"logs": [good]}, 600), 600)
+        x = live.sell_call({"k": "four"}, COIN, ME, 5 * WEI + 7, 9)["data"]
+        self.assertEqual((int(x[-128:-64], 16), int(x[-64:], 16)), (5 * WEI, 9))
+
+    def test_left_the_curve_for_the_dex(self) -> None:
+        self.n.curve(COIN, "four")
+        self.n.he_buys()
+        self.go()
+        self.n.four.clear()
+        self.n.he_sells()
+        self.go(30)
+        self.assertEqual((self.deals(), self.n.bal(COIN, ME)), (["CLOSED"], 0))
+        self.assertEqual(json.loads(self.s.one("SELECT route FROM deals"))["k"], "v2")
+
+    def test_price_limit_stays(self) -> None:
+        self.n.curve(COIN, "fourx")
+        self.n.he_buys()
+        self.n.rate[COIN] /= 1.72                                            # MOLLOP 29.12.2026: через секунду на 72 % дороже
+        self.go()
+        self.assertEqual((self.deals(), self.n.mined), (["SKIPPED"], []))
+        self.assertIn("72 % выше его цены", self.why())
+
+    def test_his_sale_for_another_coin_is_a_sale(self) -> None:
+        """Кривая заплатила ему другой монетой: ни BNB, ни обмена в пуле в журнале нет."""
+        sold = {"address": live.FOUR.upper().replace("0X", "0x"), "topics": [live.T_FOUR], "data": "0x"}
+        self.assertTrue(live.is_trade({"to": live.FOUR}, {"logs": [sold]}, COIN, HE))
+        for other in ({**sold, "address": POOL}, {**sold, "topics": [live.T_SOLD]}, {**sold, "address": live.PORTAL}):
+            self.assertFalse(live.is_trade({"to": live.FOUR}, {"logs": [other]}, COIN, HE))
+
+    def test_bytes_are_those_checked_in_the_network(self) -> None:
+        """Подписи вызовов сверены 29.12.2026 с настоящей сетью (5 монет, eth_simulateV1): менять — только с новой такой проверкой."""
+        calls = [f({"k": k}, COIN, ME, 10**18, 9)["data"][:10] for f in (live.buy_call, live.sell_call) for k in ("four", "fourx")]
+        self.assertEqual(calls, ["0x87f27655", "0xc932b37b", "0x0da74935", "0x3bb81549"])
+        self.assertEqual(live.T_FOUR[:12], "0x0a5575b364")
+
+
 class SecondRevision(Case):
     """Ревизия 27.12.2026: дыры, найденные прогоном всех его транзакций за месяц."""
 
@@ -784,7 +867,7 @@ class SecondRevision(Case):
         own, junk = json.loads(d["route"]), {"k": "v2", "path": [live.WBNB, COIN]}
         self.c.exit(d, "он продал")
         cheap = int(d["cost_usd"] / USD * WEI * 0.4)
-        with mock.patch.object(self.c, "quote_sell", return_value=(junk, cheap, 100000)), mock.patch.object(self.c, "submit") as go:
+        with mock.patch.object(self.c, "quote_sell", return_value=(junk, cheap, 100000, cheap)), mock.patch.object(self.c, "submit") as go:
             for i in range(live.WAIT_BEST):
                 d = self.s.q("SELECT * FROM deals")[0]
                 self.assertEqual(d["tries"], i)
@@ -795,7 +878,7 @@ class SecondRevision(Case):
             go.assert_called_once()                                          # дождались — продаём туда, куда берут
         self.s.deal(d["id"], tries=0)
         for r, out in ((own, cheap), (junk, int(cheap * 1.5))):              # свой путь и честная цена не ждут ничего
-            with mock.patch.object(self.c, "quote_sell", return_value=(r, out, 100000)), mock.patch.object(self.c, "submit") as go:
+            with mock.patch.object(self.c, "quote_sell", return_value=(r, out, 100000, out)), mock.patch.object(self.c, "submit") as go:
                 self.c.sell(self.s.q("SELECT * FROM deals")[0])
                 go.assert_called_once()
             self.s.deal(d["id"], tries=0)
@@ -1397,14 +1480,16 @@ class Policy(unittest.TestCase):
         self.assertEqual(got, hosts)
 
     def test_money_goes_only_to_known_contracts(self) -> None:
-        """Подписывается только вызов Portal, роутеров PancakeSwap, 0x Settler, approve им же или пустой перевод себе."""
+        """Подписывается только вызов Portal, four.meme, роутеров PancakeSwap, 0x Settler, approve им же или пустой перевод себе."""
         via = live.via([("pcs3", live.WBNB, RARE, 500), ("uni3", RARE, RARE2, 3000), ("portal", RARE2, COIN, 0)])
         self.assertEqual((live.buy_call(via, COIN, ME, 1, 1)["to"], live.sell_call(via, COIN, ME, 1, 1)["to"], live.spender(via)),
                          (live.SETTLER, live.HOLDER, live.HOLDER))
         for r in [x for g in live.routes(COIN) for x in g]:
-            self.assertIn(live.buy_call(r, COIN, ME, 1, 1)["to"], (live.PORTAL, live.V2_ROUTER, live.SMART_ROUTER))
+            self.assertIn(live.buy_call(r, COIN, ME, 1, 1)["to"], (live.PORTAL, live.FOUR, live.FOUR_HELP, live.V2_ROUTER, live.SMART_ROUTER))
             sell = live.sell_call(r, COIN, ME, 1, 1)
-            self.assertEqual((sell["to"], sell["value"]), (live.spender(r), "0x0"))
+            self.assertEqual((sell["to"], sell["value"]), (live.FOUR_HELP if r["k"] == "fourx" else live.spender(r), "0x0"))
+        self.assertEqual((live.FOUR, live.FOUR_HELP, live.spender({"k": "fourx"})), (
+            "0x5c952063c7fc8610ffdb798152d69f0b9550762b", "0xf251f83e40a78868fcfa3fa4599dad6494e46034", live.FOUR))
         signs = [f.name for f in ast.walk(self.tree(WORK[0])) if isinstance(f, ast.FunctionDef)
                  and any(isinstance(n, ast.Attribute) and n.attr == "sign_tx" for n in ast.walk(f))]
         self.assertEqual(signs, ["submit", "replace"])

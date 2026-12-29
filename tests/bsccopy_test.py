@@ -92,6 +92,7 @@ class Node:
         self.trap: set[str] = set()                           # в пробе продаётся, в сети — нет
         self.memory = 10**9                                   # сколько блоков помнят узлы
         self.portal = {COIN, COIN2, COIN3}
+        self.four: dict[str, str] = {}                        # монеты four.meme: "four" — за BNB, "fourx" — за другую монету
         self.rare: dict[str, tuple[str, str, str, int]] = {}  # пул → где, монета, монета, комиссия
         self.flap: set[str] = set()                           # пулы вида v2, которые на деле — кривая Flap
         self.dust = 0                                         # осело в чужих контрактах
@@ -159,13 +160,23 @@ class Node:
             coin, buying = (b, True) if int(a, 16) == 0 else (a, False)
             if coin not in self.portal:
                 return False, "0x", []
+        elif to in (live.FOUR, live.FOUR_HELP):
+            coin, amount, least, buying = ad(args[1]), args[-2], args[-1], sel in (s("buyTokenAMAP(address,uint256,uint256)"), s("buyWithEth(uint256,address,address,uint256,uint256)"))
+            if to == live.FOUR and buying:
+                coin = ad(args[0])
+            else:
+                must(buying or sel == s("sellToken(uint256,address,uint256,uint256)" if to == live.FOUR else "sellForEth(uint256,address,uint256,uint256)"))
+                must(args[0] == 0 and (not buying or ad(args[2]) == me))
+            must(not buying or amount == value)
+            if self.four.get(coin) != ("four" if to == live.FOUR else "fourx") or (not buying and amount % 10**9):
+                return False, "0x", []
         elif to == live.V2_ROUTER and sel == "b6f9de95":
             coin, buying, amount, least = ad(args[-1]), True, value, args[0]
         elif to == live.V2_ROUTER:
             coin, buying, amount, least = ad(args[6]), False, args[0], args[1]
         else:
             return False, "0x", []
-        if to == live.V2_ROUTER and (coin in self.portal or coin in self.ways or args[5 if not buying else 4] != 2):
+        if to == live.V2_ROUTER and (coin in self.portal or coin in self.ways or coin in self.four or args[5 if not buying else 4] != 2):
             return False, "0x", []
         keep = 1 - self.tax.get(coin, 0)
         if buying:
@@ -175,16 +186,19 @@ class Node:
             st["bnb"][me] -= value
             self.add(st, coin, me, out)
             return True, "0x" + core.word(out), [self.lg(coin, POOL, me, out)]
-        if (coin in self.stuck or st["ok"].get((coin, me, to), 0) < amount or st["tok"].get((coin, me), 0) < amount
+        spends = live.FOUR if to == live.FOUR_HELP else to
+        if (coin in self.stuck or st["ok"].get((coin, me, spends), 0) < amount or st["tok"].get((coin, me), 0) < amount
                 or amount > self.max_sell.get(coin, amount)):
             return False, "0x", []
-        out = int(amount / self.rate[coin] * keep)
-        if out < least:
+        gross = int(amount / self.rate[coin] * (1 if to == live.FOUR else keep))
+        out = int(gross * keep) * 99 // 100 if to == live.FOUR else gross      # кривая сверяет минимум до комиссии и налога
+        if gross < least:
             return False, "0x", []
-        st["ok"][coin, me, to] -= amount
+        st["ok"][coin, me, spends] -= amount
         self.add(st, coin, me, -amount)
         st["bnb"][me] = st["bnb"].get(me, 0) + out
-        return True, "0x" + core.word(out), [self.lg(coin, me, POOL, amount), {"address": POOL, "topics": [sorted(live.T_TRADE)[0]], "data": "0x"}]
+        return True, "0x" + core.word(out), [self.lg(coin, me, POOL, amount), {"address": live.FOUR, "topics": [live.T_FOUR], "data": "0x" + core.word(0) * 4 + core.word(gross) + core.word(0) * 3} if spends == live.FOUR
+                                             else {"address": POOL, "topics": [sorted(live.T_TRADE)[0]], "data": "0x"}]
 
     def settle(self, st: Any, me: str, to: str, data: str, value: int) -> tuple[bool, str, list[dict[str, Any]]]:
         """0x Settler и AllowanceHolder: шаги по одному, каждый отдаёт долю остатка (1 000 000 — всё), не вышло — отмена всего."""
@@ -293,6 +307,11 @@ class Node:
         self.save()
         return self.put(h, c, ok, logs)
 
+    def curve(self, coin: str, kind: str) -> None:
+        """Монета на кривой four.meme."""
+        self.portal.discard(coin)
+        self.four[coin] = kind
+
     def pair(self, coin: str = COIN, *more: tuple[str, str, str, int], quote: str = RARE, flap: bool = True) -> None:
         """Монета продаётся только за редкую quote; more — где берут саму quote, по порядку от BNB или доллара."""
         self.portal.discard(coin)
@@ -309,6 +328,8 @@ class Node:
     def way(self, coin: str) -> dict[str, Any]:
         if coin in self.ways:
             return dict(self.ways[coin])
+        if coin in self.four:
+            return {"k": self.four[coin]}
         return {"k": "portal"} if coin in self.portal else {"k": "v2", "path": [live.WBNB, coin]}
 
     def he_buys(self, coin: str = COIN, bnb: float = 0.5, who: str = HE) -> str:

@@ -54,6 +54,10 @@ BASE = {WBNB, *USDS, "0xe9e7cea3dedca5984780bafc599bd69add087d56", "0xc5f0f7b667
 # Flap Portal (кривая) — docs.flap.sh → Deployed Contract Addresses, BNB Chain, v5.29.1; сверено в сети 27.12.2026:
 # сам ведёт и монеты на кривой, и вышедшие на DEX, берёт и отдаёт BNB.
 PORTAL = "0xe2ce6ab80874fa9fa2aae65d277dd6b8e65c9de0"
+# four.meme (просьба владельца 29.12.2026: «Добавь пусть будет»): кривая и её помощник — он сам меняет BNB на монету,
+# за которую кривая продаёт. Сверено 29.12.2026 в сети на 5 монетах (eth_simulateV1): покупка, продажа, минимумы.
+FOUR = "0x5c952063c7fc8610ffdb798152d69f0b9550762b"
+FOUR_HELP = "0xf251f83e40a78868fcfa3fa4599dad6494e46034"
 V2_ROUTER = "0x10ed43c718714eb63d5aa57b78b54704e256024e"      # PancakeSwap Router v2
 SMART_ROUTER = "0x13f4ea83d0bd40e75c8222255bc855a974568dd4"   # PancakeSwap SmartRouter (v3)
 # Редкая пара (монету продают не за BNB и не за доллар): цепочка обменов одной транзакцией
@@ -77,6 +81,8 @@ T_UNI3 = topic("Swap(address,address,int256,int256,uint160,uint128,int24)")
 T_PCS3 = topic("Swap(address,address,int256,int256,uint160,uint128,int24,uint128,uint128)")
 
 T_SOLD = topic("TokenSold(uint256,address,address,uint256,uint256,uint256,uint256)")   # Flap Portal
+T_FOUR = topic("TokenSale(address,address,uint256,uint256,uint256,uint256,uint256,uint256)")
+SOLD = {(T_SOLD, PORTAL), (T_FOUR, FOUR)}
 T_TRADE = {                                                                            # обмен в пуле DEX
     T_V2, T_UNI3, T_PCS3,
     topic("Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24)"),         # Uniswap v4
@@ -258,7 +264,7 @@ def biggest(receipt: dict[str, Any], token: str) -> int:
 def is_trade(tx: dict[str, Any], receipt: dict[str, Any], token: str, who: str) -> bool:
     """Обмен, а не перевод: вызван не сам токен (transfer монеты с налогом тоже
     задевает пул — её же налог продаётся), и в журнале — обмен в пуле, продажа
-    через Portal или деньги, пришедшие кошельку."""
+    через Portal или four.meme, или деньги, пришедшие кошельку."""
     if (tx["to"] or "").lower() == token:
         return False
     if any(v > 0 for a, v in net_moves(receipt, who).items() if a in BASE):
@@ -266,7 +272,7 @@ def is_trade(tx: dict[str, Any], receipt: dict[str, Any], token: str, who: str) 
     for lg in receipt["logs"]:
         if lg["topics"] and lg["topics"][0] in T_TRADE:
             return True
-        if lg["topics"] and lg["topics"][0] == T_SOLD and lg["address"].lower() == PORTAL:
+        if lg["topics"] and (lg["topics"][0], lg["address"].lower()) in SOLD:
             return True
     return False
 
@@ -296,7 +302,7 @@ def classify(tx: dict[str, Any], receipt: dict[str, Any], who: str, bnb_usd: Cal
     return sorted(out, key=lambda e: e["kind"] == "buy")    # обмен монеты на монету: сначала продажа
 
 
-# ── маршруты: Portal, PancakeSwap v2 и v3 ───────────────────────────────────
+# ── маршруты: Portal, four.meme, PancakeSwap v2 и v3 ───────────────────────────────────
 Route = dict[str, Any]
 NEVER = 2**40
 MAX_HOPS = 3                # обменов в цепочке редкой пары после BNB или доллара
@@ -311,7 +317,7 @@ def routes(token: str) -> list[list[Route]]:
     r += [{"k": "v2", "path": [WBNB, u, token]} for u in USDS]
     for fee in (100, 500, 2500, 10000):
         r += [{"k": "v3", "path": [WBNB, token], "fees": [fee]}, {"k": "v3", "path": [WBNB, USDT, token], "fees": [100, fee]}]
-    return [[{"k": "portal"}], r]
+    return [[{"k": "portal"}, {"k": "four"}, {"k": "fourx"}], r]
 
 
 def via(hops: Sequence[Sequence[Any]]) -> Route:
@@ -355,7 +361,7 @@ def _venues(path: Sequence[tuple[str, str, str, int]]) -> list[list[tuple[str, s
 
 
 def spender(r: Route) -> str:
-    return {"portal": PORTAL, "v2": V2_ROUTER, "v3": SMART_ROUTER, "via": HOLDER}[r["k"]]
+    return {"portal": PORTAL, "four": FOUR, "fourx": FOUR, "v2": V2_ROUTER, "v3": SMART_ROUTER, "via": HOLDER}[r["k"]]
 
 
 def _basic(token: str, to: str, at: int, data: str) -> str:
@@ -393,6 +399,10 @@ def _v3(tokens: Sequence[str], fees: Sequence[int], to: str, amount: int, least:
 def buy_call(r: Route, token: str, me: str, value: int, least: int) -> dict[str, str]:
     if r["k"] == "portal":
         d = _portal(Z, token, value, least)
+    elif r["k"] == "four":
+        d = call_data("buyTokenAMAP(address,uint256,uint256)", token, value, least)
+    elif r["k"] == "fourx":
+        return {"from": me, "to": FOUR_HELP, "value": hex(value), "data": call_data("buyWithEth(uint256,address,address,uint256,uint256)", 0, token, me, value, least)}
     elif r["k"] == "v2":
         d = call_data("swapExactETHForTokensSupportingFeeOnTransferTokens(uint256,address[],address,uint256)",
                       least, 128, me, NEVER, len(r["path"]), *r["path"])
@@ -407,6 +417,11 @@ def buy_call(r: Route, token: str, me: str, value: int, least: int) -> dict[str,
 def sell_call(r: Route, token: str, me: str, amount: int, least: int) -> dict[str, str]:
     if r["k"] == "portal":
         d = _portal(token, Z, amount, least)
+    elif r["k"] in ("four", "fourx"):            # сумму кривая берёт только кратную 10^9; остаток — пыль
+        amount -= amount % 10**9
+        if r["k"] == "fourx":
+            return {"from": me, "to": FOUR_HELP, "value": "0x0", "data": call_data("sellForEth(uint256,address,uint256,uint256)", 0, token, amount, least)}
+        d = call_data("sellToken(uint256,address,uint256,uint256)", 0, token, amount, least)
     elif r["k"] == "v2":
         d = call_data("swapExactTokensForETHSupportingFeeOnTransferTokens(uint256,uint256,address[],address,uint256)",
                       amount, least, 160, me, NEVER, len(r["path"]), *r["path"][::-1])
@@ -433,6 +448,12 @@ def bal_call(token: str, who: str) -> dict[str, str]:
 
 def bnb_call(who: str) -> dict[str, str]:
     return {"from": who, "to": MULTICALL, "data": call_data("getEthBalance(address)", who)}
+
+
+def before_fees(call: dict[str, Any], out: int) -> int:
+    """Кривая four.meme сверяет минимум с суммой до своей комиссии и налога монеты (29.12.2026: выше полученного
+    на 1–12 %). Эта сумма — пятое число в её записи о продаже; записи нет — берём полученное."""
+    return max([out, *(int(lg["data"][258:322], 16) for lg in call.get("logs", []) if lg["address"].lower() == FOUR and lg["topics"][:1] == [T_FOUR])])
 
 
 def num(h: Any) -> int:
@@ -1031,8 +1052,9 @@ class Copier:
         total = sum(int(x["qty"]) for x in self.s.q("SELECT qty FROM deals WHERE token=? AND state IN ('OPEN','SELLING')", d["token"]))
         return (have if total <= int(d["qty"]) else have * int(d["qty"]) // total), have
 
-    def quote_sell(self, d: sqlite3.Row, amount: int) -> tuple[Route, int, int] | None:
-        """Лучший маршрут продажи сейчас: монета могла уйти с кривой на DEX."""
+    def quote_sell(self, d: sqlite3.Row, amount: int) -> tuple[Route, int, int, int] | None:
+        """Лучший маршрут продажи сейчас (монета могла уйти с кривой на DEX): путь, сколько придёт, газ,
+        и с какой суммой площадка сверит наш минимум."""
         token = d["token"]
         mine = [json.loads(d["route"])] if d["route"] else []
         hops = [(v, a, b, fee) for r in mine for v, a, b, fee in r.get("hops", [])]      # редкая пара: пул опустел — другой
@@ -1041,12 +1063,12 @@ class Copier:
                 continue
             sims = self.c.simulate(self.me, [[approve_call(token, self.me, spender(r), amount), bnb_call(self.me),
                                               sell_call(r, token, self.me, amount, 0), bnb_call(self.me)] for r in group], 0, extra=WEI)
-            best: tuple[Route, int, int] | None = None
+            best: tuple[Route, int, int, int] | None = None
             for r, s in zip(group, sims, strict=True):
                 if all(x["status"] == "0x1" for x in s):
                     out = num(s[3]["returnData"]) - num(s[1]["returnData"])
                     if out > (best[1] if best else 0):
-                        best = r, out, int(s[2]["gasUsed"], 16)
+                        best = r, out, int(s[2]["gasUsed"], 16), before_fees(s[2], out) if r["k"] == "four" else out
             if best:
                 return best
         return None
@@ -1072,7 +1094,7 @@ class Copier:
         if found is None:
             self.later(d, "продажа сейчас не проходит")
             return
-        r, out, gas = found
+        r, out, gas, gross = found
         if d["tries"] < WAIT_BEST and d["route"] and r != json.loads(d["route"]) and out / WEI * self.c.bnb_usd() * 2 < d["cost_usd"] * part / amount:
             # Наш путь отказал, а другой даёт гроши — рядом бывает почти пустой пул. Около минуты ждём свой.
             self.s.deal(d["id"], tries=d["tries"] + 1, next_try=self.clock() + 2 ** min(d["tries"] + 1, 4))
@@ -1090,7 +1112,8 @@ class Copier:
             return
         slip = min(50.0, self.s.get("sell_slippage_pct") + 5 * d["tries"])
         self.s.deal(d["id"], route=json.dumps(r), qty=str(amount), tries=d["tries"] + 1, next_try=self.clock() + 2)
-        self.submit(d["id"], "sell", sell_call(r, d["token"], self.me, part, max(floor, int(out * (1 - slip / 100)))), gas * GAS_ROOM, have)
+        least = max(floor, int(out * (1 - slip / 100))) * gross // out
+        self.submit(d["id"], "sell", sell_call(r, d["token"], self.me, part, least), gas * GAS_ROOM, have)
 
     def later(self, d: sqlite3.Row, why: str, paid: bool = False) -> None:
         """Повторяем, пока не продадим: 2, 4, 8 … до 600 секунд. Отказы в сети стоят комиссии
