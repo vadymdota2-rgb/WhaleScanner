@@ -84,6 +84,7 @@ class Node:
         self.rate = {COIN: 1e6, COIN2: 1e6, COIN3: 1e6}      # монет за 1 BNB
         self.tax: dict[str, float] = {}
         self.names: dict[str, str] = {}                       # ответы symbol()
+        self.decs: dict[str, str] = {}                        # ответы decimals(), если не 18
         self.stuck: set[str] = set()                          # не продаётся
         self.max_sell: dict[str, int] = {}
         self.broken: dict[str, str] = {}                      # остаток монеты: "revert" или "gone" (контракта нет)
@@ -144,6 +145,8 @@ class Node:
             return True, "0x" + core.word(st["tok"].get((to, ad(args[0])), 0)), []
         if sel == s("symbol()") and to in self.names:
             return True, self.names[to], []
+        if sel == s("decimals()"):
+            return True, self.decs.get(to, "0x" + core.word(18)), []
         if sel == s("allowance(address,address)"):
             return True, "0x" + core.word(st["ok"].get((to, ad(args[0]), ad(args[1])), 0)), []
         if sel == s("approve(address,uint256)"):
@@ -1112,6 +1115,12 @@ class Tab(Case):
         o, c, tot = x["open"][0], x["closed"][0], x["total"]
         self.assertAlmostEqual(o["cost"], 5, delta=0.1)
         self.assertAlmostEqual(c["got"] - c["cost"], 5, delta=0.1)
+        # Просьба владельца 29.12.2026: «по какой цене купили и по какой продали» — без комиссии сети.
+        self.assertAlmostEqual(o["buy_px"] * 1e6, USD, delta=USD / 1000)            # монет за BNB — миллион
+        self.assertAlmostEqual(o["sell_px"] * 1e6, USD, delta=USD / 1000)           # открытая: сколько дадут сейчас
+        self.assertAlmostEqual(c["buy_px"] * 1e6, USD, delta=USD / 1000)
+        self.assertAlmostEqual(c["sell_px"] * 1e6, 2 * USD, delta=USD / 1000)
+        self.assertEqual((x["skipped"][0]["buy_px"], x["skipped"][0]["sell_px"]), (0, 0))
         self.assertEqual((tot["live"], tot["closed"], tot["wins"], tot["skipped"]), (1, 1, 1, 1))
         self.assertAlmostEqual(tot["closed_net"], c["got"] - c["cost"])
         self.assertAlmostEqual(tot["cost"], o["cost"] + c["cost"])
@@ -1183,6 +1192,29 @@ class Tab(Case):
             self.late += 100
             self.go()
         self.assertAlmostEqual(live.snapshot(self.s)["open"][0]["mark"], 10, delta=0.1)
+
+    def test_prices_in_odd_cases(self) -> None:
+        """Знаки не 18, мусор вместо знаков, первая покупка не прошла, продажа по частям."""
+        for coin, raw in ((COIN, "0x" + core.word(9)), (COIN2, "0x" + core.word(37)), (COIN3, "0x")):
+            self.n.decs[coin] = raw
+            self.n.he_buys(coin)
+            self.go()
+        for _ in range(4):
+            self.late += 100
+            self.go(4)
+        px = {d["token"]: (d["buy_px"] * 1e15, d["sell_px"] * 1e15) for d in live.snapshot(self.s)["open"]}
+        self.assertAlmostEqual(px[COIN][0], USD, delta=USD / 1000)
+        self.assertEqual((px[COIN2], px[COIN3]), ((0, 0), (0, 0)))                  # не знаем — не выдумываем
+        self.s.db.execute("INSERT INTO txs SELECT 99,wallet,deal,kind,0,dst,data,value,gas,gas_price,pre_qty,bnb_usd,'fail',hashes,raws,sent,first,checks FROM txs WHERE kind='buy' AND deal=1")
+        self.assertAlmostEqual(live.snapshot(self.s)["open"][-1]["buy_px"] * 1e15, USD, delta=USD / 1000)      # сорвавшаяся попытка — не плата
+        self.n.he_sells()
+        self.n.max_sell[COIN] = self.n.bal(COIN, ME) // 2 + 1
+        for _ in range(10):
+            self.late += 100
+            self.go(6)
+        got = next(d for d in live.snapshot(self.s)["closed"] if d["token"] == COIN)
+        self.assertGreater(self.s.one("SELECT COUNT(*) FROM txs WHERE deal=1 AND kind='sell' AND state='ok'"), 1)
+        self.assertAlmostEqual(got["sell_px"] * 1e15, USD, delta=USD / 50)
 
     def test_junk_names(self) -> None:
         for raw in (None, "0x", "0xzz", "0x" + core.word(32) + core.word(2**255), "0x" + "ff" * 32):

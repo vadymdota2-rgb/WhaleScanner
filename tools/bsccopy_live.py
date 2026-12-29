@@ -1151,11 +1151,15 @@ class Copier:
                         a = b + 1
 
     def name(self) -> None:
-        """Имя монеты (symbol) — только для вкладки; чужой текст, поэтому буквы и цифры, не длиннее 16."""
-        t = self.s.one("SELECT token FROM deals WHERE 'sym:' || token NOT IN (SELECT k FROM meta) ORDER BY id DESC LIMIT 1")
+        """Имя монеты и знаки после запятой — только для вкладки; имя — чужой текст, поэтому буквы и цифры, не длиннее 16."""
+        t = self.s.one("SELECT token FROM deals WHERE 'dec:' || token NOT IN (SELECT k FROM meta) ORDER BY id DESC LIMIT 1")
         if t:
-            raw = self.c.rpc.many([("eth_call", [{"to": t, "data": "0x" + core.selector("symbol()")}, "latest"])])[0]
-            self.s.put("sym:" + t, "" if isinstance(raw, RpcRevert) else clean_name(raw))
+            sym, dec = self.c.rpc.many([("eth_call", [{"to": t, "data": "0x" + core.selector(f)}, "latest"]) for f in ("symbol()", "decimals()")])
+            self.s.put("sym:" + t, "" if isinstance(sym, RpcRevert) else clean_name(sym))
+            n = -1
+            with contextlib.suppress(RpcError):      # мусор вместо числа — цену не показываем
+                n = num(dec)
+            self.s.put("dec:" + t, n if n <= 36 else -1)
 
     def mark(self) -> None:
         """Сколько дадут за одну из открытых монет — по кругу, для итога в status."""
@@ -1387,13 +1391,23 @@ def command(s: Store, a: Sequence[str]) -> str:
 
 
 # ── закрытая вкладка владельца ───────────────────────────────────────────────
+def prices(d: sqlite3.Row) -> dict[str, float]:
+    """Просьба владельца 29.12.2026: «хочу видеть, по какой цене купили и по какой продали». Доллары за монету
+    без комиссии сети; у открытой вместо продажи — сколько дадут сейчас. 0 — неизвестно."""
+    one, full, left = 10.0 ** int(d["dec"] or -1), int(d["full"]), int(d["qty"])
+    if one < 1 or not full:
+        return {"buy_px": 0.0, "sell_px": 0.0}
+    return {"buy_px": d["paid"] / full * one, "sell_px": d["got_usd"] / full * one if d["state"] == CLOSED else d["mark_usd"] / left * one}
+
+
 def snapshot(s: Store) -> dict[str, Any]:
     """Всё, что показывает вкладка (Wallet-Tracker, wt_bsccopy.py). Ключа здесь нет и взять его неоткуда."""
     def deals(where: str, limit: int) -> list[dict[str, Any]]:
         return [{"id": d["id"], "leader": d["leader"], "token": d["token"], "sym": d["sym"] or "", "state": d["state"],
                  "sig": d["sig_ts"], "bought": d["bought"] or 0, "closed": d["closed"] or 0, "cost": d["cost_usd"], "got": d["got_usd"],
-                 "mark": d["mark_usd"], "moved": bool(d["moved"]), "why": d["reason"]}
-                for d in s.q("SELECT d.*, m.v AS sym FROM deals d LEFT JOIN meta m ON m.k='sym:' || d.token WHERE "  # noqa: S608 — условия из кода
+                 "mark": d["mark_usd"], **prices(d), "moved": bool(d["moved"]), "why": d["reason"]}
+                for d in s.q("SELECT d.*, m.v AS sym, n.v AS dec, (SELECT TOTAL(value * bnb_usd) / 1e18 FROM txs WHERE deal=d.id AND kind='buy' AND state<>'fail') AS paid "  # noqa: S608 — условия из кода
+                             "FROM deals d LEFT JOIN meta m ON m.k='sym:' || d.token LEFT JOIN meta n ON n.k='dec:' || d.token WHERE "
                              + where + " LIMIT ?", limit)]
 
     def total(who: str = "") -> dict[str, Any]:

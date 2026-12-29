@@ -124,6 +124,11 @@ MUTANTS: list[tuple[str, str, str, str]] = [
     ("паузы покупки держат продажу", LIVE, '            self._bad.pop(d["id"], None)        # паузы', '            # паузы'),
     ("странный перевод рвёт звонок", LIVE, 'range(1, min(3, len(lg["topics"])))', "(1, 2)"),
     ("свой кошелёк рвёт установку", LIVE, "with contextlib.suppress(ValueError):      # среди", "with contextlib.suppress(ZeroDivisionError):      # среди"),
+    # Просьба владельца 29.12.2026: цены покупки и продажи.
+    ("цена: сорвавшаяся покупка — плата", LIVE, "kind='buy' AND state<>'fail') AS paid", "kind='buy') AS paid"),
+    ("цена: знаки монеты не важны", LIVE, 'one, full, left = 10.0 ** int(d["dec"] or -1)', "one, full, left = 1e18"),
+    ("цена: мусор вместо знаков", LIVE, "n if n <= 36 else -1", "n"),
+    ("цена: у открытой — цена продажи", LIVE, 'if d["state"] == CLOSED else d["mark_usd"] / left * one', ""),
     ("ключ с правами для всех", LIVE, "    os.replace(tmp, path)\n", "    os.chmod(tmp, 0o644)\n    os.replace(tmp, path)\n"),
 ]
 
