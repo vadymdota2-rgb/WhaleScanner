@@ -35,6 +35,9 @@ run markup_test
 "$CXX" "${FLAGS[@]}" tests/hl_budget_test.cpp -o "$out/hl_budget_test"
 run hl_budget_test
 
+"$CXX" "${FLAGS[@]}" tests/autobase_dex_test.cpp utils.cpp -lsqlite3 -o "$out/autobase_dex_test"
+run autobase_dex_test
+
 g++ "${STRICT[@]}" -I. -fsyntax-only premium.cpp
 g++ "${STRICT[@]}" -I. -fsyntax-only safe_http.cpp
 # И clang со всеми предупреждениями сразу (-Weverything), кроме тех, что про

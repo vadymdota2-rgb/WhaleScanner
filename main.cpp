@@ -1538,7 +1538,7 @@ ServiceBaseStats serviceBaseStats() {
         std::lock_guard<std::mutex> l(dbMutex);
         sqlite3_stmt* s;
         if (prepareOrLog(db, &s, "SELECT SUM(wa.address LIKE '0x%'), "
-                                 "SUM(wa.address LIKE '0x%' AND uw.label IN ('auto-bsc','auto-hl')) "
+                                 "SUM(wa.address LIKE '0x%' AND uw.label IN ('auto-bsc','auto-hl','auto-dex')) "
                                  "FROM user_whales uw JOIN whale_addresses wa ON wa.id=uw.whale_id WHERE uw.user_id=?")) {
             sqlite3_bind_text(s, 1, SERVICE_CHAT_ID.c_str(), -1, SQLITE_TRANSIENT);
             if (sqlite3_step(s) == SQLITE_ROW) {

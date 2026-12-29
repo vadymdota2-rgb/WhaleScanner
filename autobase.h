@@ -9,6 +9,9 @@
  *     /autobase в боте. Выбор переживает перезапуск (таблица state).
  *   • Не больше autoLimit() новых кошельков в сутки (UTC) на сеть (500) — чтобы
  *     не нагружать систему: каждый кошелёк в базе — это слежка за ним.
+ *   • На BSC есть и второй поиск — по покупкам и продажам на DEX, переводов он
+ *     не касается: /autobase dex on|off, до 100 в сутки (WHALE_DEX_AUTO_DAILY),
+ *     метка auto-dex. Весь он — в autobase.cpp, запускает его initAutobase.
  *   • Пороги — здесь же, одним местом: BSC и Hyperliquid в долларах,
  *     Bitcoin — в биткоинах (btcAutoMinBtc, его считает btc_chain.cpp).
  */
@@ -62,5 +65,5 @@ struct ServiceBaseStats {
 };
 ServiceBaseStats serviceBaseStats();
 
-// /autobase — состояние; /autobase bsc|hl|btc|all on|off — включить/выключить.
+// /autobase — состояние; /autobase bsc|hl|btc|dex|all on|off — включить/выключить.
 void autobaseCommand(const std::string& owner, const std::string& arg);
