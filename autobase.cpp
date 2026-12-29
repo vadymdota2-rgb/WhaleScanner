@@ -19,6 +19,7 @@
 
 #include "telegram.h"
 #include "hyperliquid.h"
+#include "premium_logic.h"
 #include "rpc_client.h"
 #include "safe_http.h"
 #include "token_prices.h"
@@ -153,7 +154,9 @@ std::string row(const std::string& label, const std::string& a, const std::strin
    • купил не меньше DEX_MIN_COINS разных монет (от $5 каждая; BNB,
      стейблкоины и крупные активы — BTCB, ETH и подобные — не в счёт);
    • в плюсе, и без самой удачной монеты тоже: непроданное считаем
-     потерянным, поэтому плюс — только настоящие деньги;
+     потерянным, поэтому плюс — только настоящие деньги; выручка — только за
+     то количество, что куплено на наших глазах: продажа монет, которые были
+     у него раньше или пришли переводом, — не прибыль;
    • продал хотя бы половину монет и обычно держит от DEX_MIN_HOLD секунд:
      за более быстрым не успеть.
    Сначала — у кого больше прибыль на вложенный доллар. */
@@ -165,12 +168,14 @@ constexpr long long DEX_WINDOW = static_cast<long long>(14 * 86400 / DEX_BLOCK_S
 constexpr long long DEX_CONFIRM = 20;        // отставание от конца цепочки: перестройки
 constexpr long long DEX_CHUNK = 1000;        // блоков за запрос (~3 МБ)
 constexpr long long DEX_CATCHUP = 200000;    // простой дольше суток не догоняем
+constexpr long long DEX_SILENT_SEC = 900;    // столько без ответа сети — уже не «ищет»
 constexpr size_t DEX_MAX_BYTES = 32u << 20;
 constexpr size_t DEX_MIN_COINS = 10;
 constexpr double DEX_MIN_BUY_USD = 5;
 constexpr double DEX_MIN_HOLD = 30;
 
 std::atomic<bool> g_dexOn{true};
+std::atomic<long long> g_dexOkAt{0};  // когда последний раз дочитали журнал — для /autobase
 
 int dexLimit() {
     static const int v = envInt("WHALE_DEX_AUTO_DAILY", 100);
@@ -180,7 +185,7 @@ int dexLimit() {
 struct DexTrade {
     std::string user, token;
     bool buy = false;
-    double usd = 0, amount = 0;
+    double usd = 0, amount = 0;  // доллары и количество монеты
     long long block = 0;
 };
 
@@ -277,19 +282,21 @@ bool dexOpen() {
     if (sqlite3_open(p && *p ? p : "whale_dex.db", &g_dexDb) != SQLITE_OK) return false;
     sqlite3_busy_timeout(g_dexDb, 8000);
     return dexExec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;"
-                   "CREATE TABLE IF NOT EXISTS pos (wallet TEXT NOT NULL, token TEXT NOT NULL, spent REAL NOT NULL, "
-                   "got REAL NOT NULL, bought INTEGER NOT NULL, sold INTEGER NOT NULL, "
+                   // pos — прежний счёт, без количества: по нему прибыль завышена.
+                   "DROP TABLE IF EXISTS pos;"
+                   "CREATE TABLE IF NOT EXISTS coins (wallet TEXT NOT NULL, token TEXT NOT NULL, spent REAL NOT NULL, "
+                   "got REAL NOT NULL, held REAL NOT NULL, bought INTEGER NOT NULL, sold INTEGER NOT NULL, "
                    "PRIMARY KEY (wallet, token)) WITHOUT ROWID;"
                    "CREATE TABLE IF NOT EXISTS cur (id INTEGER PRIMARY KEY CHECK (id=1), block INTEGER NOT NULL)");
 }
 
+// До какого блока дочитали; 0 — первый запуск, -1 — база не ответила.
 long long dexCursor() {
     sqlite3_stmt* s;
-    long long v = 0;
-    if (prepareOrLog(g_dexDb, &s, "SELECT block FROM cur")) {
-        if (sqlite3_step(s) == SQLITE_ROW) v = sqlite3_column_int64(s, 0);
-        sqlite3_finalize(s);
-    }
+    if (!prepareOrLog(g_dexDb, &s, "SELECT block FROM cur")) return -1;
+    const int rc = sqlite3_step(s);
+    const long long v = rc == SQLITE_ROW ? sqlite3_column_int64(s, 0) : rc == SQLITE_DONE ? 0 : -1;
+    sqlite3_finalize(s);
     return v;
 }
 
@@ -298,10 +305,12 @@ long long dexCursor() {
 bool dexApply(const std::vector<DexTrade>& trades, long long cursor) {
     if (!dexExec("BEGIN IMMEDIATE")) return false;
     sqlite3_stmt *b = nullptr, *q = nullptr;
-    bool ok = prepareOrLog(g_dexDb, &b, "INSERT INTO pos(wallet, token, spent, got, bought, sold) VALUES(?1,?2,?3,0,?4,0) "
-                                        "ON CONFLICT(wallet, token) DO UPDATE SET spent=spent+excluded.spent") &&
-              // Продажа монеты, покупку которой мы не видели, — не в счёт.
-              prepareOrLog(g_dexDb, &q, "UPDATE pos SET got=got+?3, sold=CASE WHEN sold=0 THEN ?4 ELSE sold END "
+    bool ok = prepareOrLog(g_dexDb, &b, "INSERT INTO coins(wallet, token, spent, got, held, bought, sold) "
+                                        "VALUES(?1,?2,?3,0,?5,?4,0) ON CONFLICT(wallet, token) "
+                                        "DO UPDATE SET spent=spent+excluded.spent, held=held+excluded.held") &&
+              // Продал больше, чем купил при нас, — в счёт только купленная часть.
+              prepareOrLog(g_dexDb, &q, "UPDATE coins SET got=got+?3*min(1.0,held/?5), held=max(0.0,held-?5), "
+                                        "sold=CASE WHEN sold=0 THEN ?4 ELSE sold END "
                                         "WHERE wallet=?1 AND token=?2");
     for (const DexTrade& t : trades) {
         if (!ok) break;
@@ -312,6 +321,7 @@ bool dexApply(const std::vector<DexTrade>& trades, long long cursor) {
         sqlite3_bind_text(s, 2, t.token.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_double(s, 3, t.usd);
         sqlite3_bind_int64(s, 4, t.block);
+        sqlite3_bind_double(s, 5, t.amount);
         ok = sqlite3_step(s) == SQLITE_DONE;
     }
     sqlite3_finalize(b);
@@ -327,8 +337,12 @@ nlohmann::json dexRpc(const char* method, const nlohmann::json& params) {
     const char* e = std::getenv("WHALE_DEX_RPC");
     const std::string url = e && *e ? e : "https://nodes.sequence.app/bsc";
     const nlohmann::json body = {{"jsonrpc", "2.0"}, {"id", 1}, {"method", method}, {"params", params}};
-    const auto r = nlohmann::json::parse(httpsCapped(url, body.dump(), 40, DEX_MAX_BYTES), nullptr, false);
-    return r.is_object() && r.contains("result") ? r["result"] : nlohmann::json();
+    std::string why;
+    const std::string text = httpsCapped(url, body.dump(), 40, DEX_MAX_BYTES, &why);
+    const auto r = nlohmann::json::parse(text, nullptr, false);
+    if (r.is_object() && r.contains("result")) return r["result"];
+    std::cerr << "[DEX-ПОИСК] " << method << ": " << premium::logSafe(why.empty() ? text : why) << std::endl;
+    return nlohmann::json();
 }
 
 enum class DexStep { FAIL, MORE, DONE };  // сбой, есть что догонять, дошли до конца
@@ -342,7 +356,10 @@ DexStep dexScan(long long& chunk) {
     if (!px || !h.is_string() || !hexToLL(h.get<std::string>(), head) || head <= DEX_CONFIRM) return DexStep::FAIL;
     head -= DEX_CONFIRM;
     long long cur = dexCursor();
-    if (cur < head - DEX_CATCHUP) cur = head - 1;  // первый запуск или долгий простой
+    if (cur < 0) return DexStep::FAIL;
+    // Первый запуск, долгий простой — или узел когда-то назвал блок из
+    // будущего: без этого поиск ждал бы его вечно.
+    if (cur < head - DEX_CATCHUP || cur > head + DEX_CATCHUP) cur = head - 1;
     if (cur >= head) return DexStep::DONE;
     const long long to = std::min(head, cur + chunk);
     const auto hex = [](long long v) { std::ostringstream o; o << "0x" << std::hex << v; return o.str(); };
@@ -364,7 +381,7 @@ DexStep dexScan(long long& chunk) {
 
 // Подходящие кошельки, лучшие впереди. Заодно убирает монеты старше 14 дней.
 std::vector<std::string> dexPick() {
-    dexExec("DELETE FROM pos WHERE bought < " + std::to_string(dexCursor() - DEX_WINDOW));
+    dexExec("DELETE FROM coins WHERE bought < " + std::to_string(dexCursor() - DEX_WINDOW));
     std::vector<std::pair<double, std::string>> good;
     std::string who;
     std::vector<DexPos> v;
@@ -374,7 +391,7 @@ std::vector<std::string> dexPick() {
         v.clear();
     };
     sqlite3_stmt* s;
-    if (prepareOrLog(g_dexDb, &s, "SELECT wallet, spent, got, bought, sold FROM pos ORDER BY wallet")) {
+    if (prepareOrLog(g_dexDb, &s, "SELECT wallet, spent, got, bought, sold FROM coins ORDER BY wallet")) {
         while (sqlite3_step(s) == SQLITE_ROW) {
             std::string w = safeColumnText(s, 0);
             if (w != who) {
@@ -416,8 +433,9 @@ int dexAdd(const std::vector<std::string>& found, std::unordered_set<std::string
         if (room <= 0 || !g_dexOn.load() || !running.load()) break;
         if (seen.count(a)) continue;
         const auto code = dexRpc("eth_getCode", {a, "latest"});
-        if (!code.is_string()) continue;  // сбой сети — в следующий раз
-        if (code != "0x") {
+        if (!code.is_string() || !running.load()) continue;  // сбой сети — в следующий раз
+        // Код 0xef0100… — обычный кошелёк с расширением (EIP-7702), не контракт.
+        if (code != "0x" && !code.get<std::string>().starts_with("0xef0100")) {
             seen.insert(a);
             continue;
         }
@@ -431,6 +449,14 @@ int dexAdd(const std::vector<std::string>& found, std::unordered_set<std::string
     }
     if (added) refreshWatchers();
     return added;
+}
+
+// Молчащий узел не должен выглядеть работающим поиском.
+const char* dexState() {
+    if (!g_dexOn.load()) return "остановлен";
+    const long long ok = g_dexOkAt.load();
+    if (!ok) return "ждёт первого ответа сети";
+    return static_cast<long long>(time(nullptr)) - ok > DEX_SILENT_SEC ? "⚠️ сеть не отвечает" : "ищет";
 }
 
 void dexLoop() {
@@ -447,6 +473,7 @@ void dexLoop() {
             if (g_dexOn.load()) {
                 const DexStep r = dexScan(chunk);
                 if (r == DexStep::MORE) wait = 5;
+                if (r == DexStep::DONE) g_dexOkAt.store(static_cast<long long>(time(nullptr)));
                 if (r == DexStep::DONE && std::chrono::steady_clock::now() >= pick) {
                     dexAdd(dexPick(), seen);
                     pick = std::chrono::steady_clock::now() + std::chrono::hours(1);
@@ -461,8 +488,6 @@ void dexLoop() {
 }  // namespace
 
 void initAutobase() {
-    // Поток ждёт dbMutex, пока идёт запуск, — порядок не важен.
-    if (chainCtx().coingeckoPlatform == "binance-smart-chain") std::thread(dexLoop).detach();
     std::lock_guard<std::mutex> l(dbMutex);
     sqlite3_stmt* s;
     if (prepareOrLog(db, &s, "SELECT 1 FROM state WHERE key='auto_dex' AND value='0'")) {
@@ -510,6 +535,8 @@ void initAutobase() {
     std::cout << "[AUTO] поиск китов: BSC " << (g_on[0] ? "вкл" : "выкл") << ", Hyperliquid "
               << (g_on[1] ? "вкл" : "выкл") << ", Bitcoin " << (g_on[2] ? "вкл" : "выкл")
               << ", торговля на DEX " << (g_dexOn ? "вкл" : "выкл") << std::endl;
+    // Последним: поток уже видит, включён ли поиск.
+    if (chainCtx().coingeckoPlatform == "binance-smart-chain") std::thread(dexLoop).detach();
 }
 
 void autoSeed(AutoNet n, int addedToday) {
@@ -685,7 +712,7 @@ void autobaseCommand(const std::string& owner, const std::string& arg) {
         }
     }
     const auto dex = dexCounts();
-    t << "\n" << (g_dexOn ? "🟢 " : "⚪️ ") << "<b>Торговля на DEX (BSC)</b> — " << (g_dexOn ? "ищет" : "остановлен")
+    t << "\n" << (g_dexOn ? "🟢 " : "⚪️ ") << "<b>Торговля на DEX (BSC)</b> — " << dexState()
       << "\n     сегодня " << dex.first << "/" << dexLimit() << ", в базе " << num(dex.second);
 
     auto today = [&](int i) {

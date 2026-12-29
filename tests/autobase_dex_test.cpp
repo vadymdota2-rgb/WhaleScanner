@@ -43,10 +43,11 @@ AddWhaleResult addUserWhale(const std::string&, const std::string& a, const std:
     addRow(a, label, time(nullptr));
     return AddWhaleResult::OK;
 }
-std::string httpsCapped(const std::string&, const std::string& post, int, size_t, std::string*) {
+std::string httpsCapped(const std::string&, const std::string& post, int, size_t, std::string* why) {
     const json q = json::parse(post);
     g_methods.push_back(q["method"]);
     const json r = g_node(q["method"], q["params"]);
+    if (r.is_null()) *why = "нет связи\n";
     return r.is_null() ? "" : json{{"result", r}}.dump();
 }
 
@@ -145,7 +146,7 @@ int main() {
         const auto n = [](const json& x) { long long r = 0; hexToLL(x.get<std::string>(), r); return r; };
         std::ostringstream o; o << "0x" << std::hex << head;
         if (m == "eth_blockNumber") return o.str();
-        if (m == "eth_getCode") return p[0] == user(3) ? "0x60" : "0x";
+        if (m == "eth_getCode") return p[0] == user(3) ? "0x60" : p[0] == user(1) ? "0xef0100aa" : "0x";  // 1 — с расширением EIP-7702
         if (down) return json();
         CHECK(p[0]["address"] == DEX_ROUTER && p[0]["topics"][0] == DEX_EVENT);
         from = n(p[0]["fromBlock"]); to = n(p[0]["toBlock"]);
@@ -173,16 +174,24 @@ int main() {
     CHECK(dexScan(chunk) == DexStep::FAIL && chunk == 500 && dexCursor() == 1000000);  // сбой: место не сдвинулось, просим меньше
     down = false;
     CHECK(dexScan(chunk) == DexStep::MORE && from == 1000001 && to == 1000500 && chunk == DEX_CHUNK);
-    CHECK(rows("SELECT COUNT(*) FROM pos") == 50);
+    CHECK(rows("SELECT COUNT(*) FROM coins") == 50);
     CHECK(dexScan(chunk) == DexStep::DONE && from == 1000501 && to == 1001500);
-    CHECK(rows("SELECT COUNT(*) FROM pos WHERE sold - bought = 200") == 50);  // первая продажа, а не последняя
+    CHECK(rows("SELECT COUNT(*) FROM coins WHERE sold - bought = 200") == 50);  // первая продажа, а не последняя
+    // Монеты, которые были раньше: купил при нас 1000, продал 10000 — в счёт десятая часть выручки, и только раз.
+    CHECK(dexApply({{user(20), coin(1), true, 10, 1000, 5}, {user(20), coin(1), false, 500, 10000, 9}, {user(20), coin(1), false, 700, 10, 11}}, dexCursor()));
+    CHECK(rows("SELECT CAST(got AS INTEGER) FROM coins WHERE spent=10 AND sold=9") == 50);
+    // Продал частями — в счёт всё; докупил — снова есть что продавать.
+    CHECK(dexApply({{user(20), coin(2), true, 20, 1000, 5}, {user(20), coin(2), false, 30, 600, 9}, {user(20), coin(2), false, 40, 400, 11},
+                    {user(20), coin(2), true, 20, 100, 12}, {user(20), coin(2), false, 8, 100, 13}}, dexCursor()));
+    CHECK(rows("SELECT CAST(got AS INTEGER) FROM coins WHERE spent=40 AND held=0") == 78);
+    dexExec("DELETE FROM coins WHERE spent IN (10, 40)");
     // База не приняла — ни сделок, ни места.
     dexExec("CREATE TRIGGER no BEFORE INSERT ON cur BEGIN SELECT RAISE(ABORT, 'x'); END");
     chain.push_back(swapLog(user(7), USDT, coin(1), 9000, 1, 1001510));
     head = 1001540;
-    CHECK(dexScan(chunk) == DexStep::FAIL && dexCursor() == 1001500 && rows("SELECT COUNT(*) FROM pos") == 50);
+    CHECK(dexScan(chunk) == DexStep::FAIL && dexCursor() == 1001500 && rows("SELECT COUNT(*) FROM coins") == 50);
     dexExec("DROP TRIGGER no");
-    CHECK(dexScan(chunk) == DexStep::DONE && rows("SELECT COUNT(*) FROM pos") == 51);
+    CHECK(dexScan(chunk) == DexStep::DONE && rows("SELECT COUNT(*) FROM coins") == 51);
 
     // 5. Лучшие впереди; контракт и убыточный не берём; не больше лимита в сутки (2).
     const auto found = dexPick();
@@ -220,9 +229,31 @@ int main() {
     // 7. Старше 14 дней — убрать; простой дольше суток не догоняем.
     dexExec("UPDATE cur SET block=" + std::to_string(1000105 + 14 * 192000));
     dexPick();
-    CHECK(rows("SELECT MIN(bought) FROM pos") == 1000105);
+    CHECK(rows("SELECT MIN(bought) FROM coins") == 1000105);
     head = 90000020;
     CHECK(dexScan(chunk) == DexStep::DONE && from == 90000000);
+    // Узел назвал блок из будущего, потом одумался — поиск не застревает.
+    head = 900000000000;
+    CHECK(dexScan(chunk) == DexStep::DONE);
+    head = 90000120;
+    CHECK(dexScan(chunk) == DexStep::DONE && from == 90000100 && dexCursor() == 90000100);
+    // База не ответила — сбой, а не «первый запуск» с потерей места.
+    dexExec("ALTER TABLE cur RENAME TO cur2");
+    from = 0;
+    CHECK(dexScan(chunk) == DexStep::FAIL && from == 0);  // журнал даже не спрашивали
+    dexExec("ALTER TABLE cur2 RENAME TO cur");
+    // Состояние для /autobase: молчащий узел видно.
+    CHECK(std::string(dexState()) == "остановлен");
+    g_dexOn = true;
+    CHECK(std::string(dexState()) == "ждёт первого ответа сети");
+    g_dexOkAt = time(nullptr) - 800;
+    CHECK(std::string(dexState()) == "ищет");
+    g_dexOkAt = time(nullptr) - 1000;
+    CHECK(std::string(dexState()).find("не отвечает") != std::string::npos);
+    // Прежняя база (без количества) заменяется сама, место сохраняется.
+    dexExec("CREATE TABLE pos(wallet)");
+    sqlite3_close(g_dexDb);
+    CHECK(dexOpen() && dexCursor() == 90000100 && rows("SELECT COUNT(*) FROM sqlite_master WHERE name='pos'") == 0);
 
     // 8. Поиск не трогает переводы: у узла спрашивали только обмены, номер блока и «контракт ли».
     for (const auto& m : g_methods) CHECK(m == "eth_getLogs" || m == "eth_blockNumber" || m == "eth_getCode");
