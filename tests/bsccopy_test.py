@@ -570,8 +570,7 @@ class Rules(Case):
         self.assertAlmostEqual(least / (0.01 * WEI * 1e6), 0.9, 3)
         self.n.he_sells()
         self.go()
-        sell = self.n.mined[-1]
-        self.assertAlmostEqual(int(sell["data"][10 + 64 * 4:10 + 64 * 5], 16) / (0.01 * WEI), 0.9, 3)
+        self.assertEqual(int(self.n.mined[-1]["data"][10 + 64 * 4:10 + 64 * 5], 16), 0)     # правило владельца 29.12.2026: продажа — по рынку
 
     def test_tax_and_honeypot_only_noted(self) -> None:
         self.n.tax[COIN] = 0.12
@@ -660,6 +659,22 @@ class Rules(Case):
         self.n.rate[COIN] = 0.9e6
         self.go(20)
         self.assertEqual(self.deals(), ["CLOSED"])
+
+    def test_sale_goes_through_at_any_price(self) -> None:
+        """Правило владельца 29.12.2026: «продаем все сразу по стакану и все»: цена рухнула, пока продажа шла, — продаёт первая же."""
+        for coin, drop in ((COIN, 1.2), (COIN2, 20.0)):
+            with self.subTest(drop=drop):
+                self.n.he_buys(coin)
+                self.go()
+                self.n.he_sells(coin, part=0.5)
+                self.n.auto = False
+                self.go(1)
+                self.assertEqual(self.s.one("SELECT kind FROM txs WHERE state='pending'"), "sell")
+                self.n.rate[coin] *= drop
+                self.n.auto = True
+                self.go()
+                self.assertEqual((self.deals(coin), self.n.bal(coin, ME)), (["CLOSED"], 0))
+                self.assertEqual([x["ok"] for x in self.n.mined], [True] * len(self.n.mined))
 
     def test_moved_then_sold_sells_at_any_price(self) -> None:
         self.n.he_buys()

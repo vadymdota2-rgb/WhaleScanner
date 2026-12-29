@@ -161,7 +161,7 @@ class HostileCoins(Case):
         self.assertEqual(self.deals(), ["OPEN"])                         # отказ сети — не отказ от покупки
         self.assertEqual(self.c._bad.get(1), 5 if tries == 5 else tries)
 
-    def test_network_trouble_does_not_raise_slippage(self) -> None:
+    def test_network_trouble_does_not_spend_tries(self) -> None:
         self.n.he_buys()
         self.go()
         self.n.he_sells()
@@ -788,10 +788,12 @@ class FourMeme(Case):
                 d = self.s.q("SELECT * FROM deals WHERE token=?", coin)[0]
                 r, out, _, gross = self.c.quote_sell(d, int(d["qty"])) or ({}, 0, 0, 0)
                 self.assertAlmostEqual(gross / out, 1 / (1 - tax) / 0.99 if kind == "four" else 1, delta=1e-6)
-                with mock.patch.object(self.c, "submit") as sent:
-                    self.c.sell(d)
+                floor = out * 9 // 10
+                self.s.deal(d["id"], moved=1)                                          # предел есть только у переведённой им монеты
+                with mock.patch.object(self.c, "submit") as sent, mock.patch.object(self.c, "even", return_value=floor):
+                    self.c.sell(self.s.q("SELECT * FROM deals WHERE id=?", d["id"])[0])
                 least = int(sent.call_args.args[2]["data"][-64:], 16)
-                self.assertAlmostEqual(least / gross, 0.9, delta=1e-6)                 # проскальзывание 10 % — от того, что сверяет площадка
+                self.assertAlmostEqual(least / gross, 0.9, delta=1e-6)                 # от того, что сверяет площадка
                 self.assertEqual(r, {"k": kind})
 
     def test_sale_record_is_read_only_from_the_curve(self) -> None:

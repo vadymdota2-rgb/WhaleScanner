@@ -109,7 +109,6 @@ SETTINGS: dict[str, tuple[Any, Any, Any, str]] = {
     # Техника.
     "max_age_sec": (600, 5, 3600, "сигнал старше — не покупаем"),
     "buy_slippage_pct": (10.0, 0.5, 50.0, "проскальзывание покупки"),
-    "sell_slippage_pct": (10.0, 0.5, 50.0, "проскальзывание продажи (с повторами растёт до 50)"),
     "reserve_bnb": (0.005, 0.0005, 1.0, "BNB, которые не тратятся на покупки: комиссия продаж"),
     "gas_gwei": (0.125, 0.05, 5.0, "цена газа"),
 }
@@ -1110,10 +1109,10 @@ class Copier:
         if allowed < part and gave < APPROVES * (1 + d["tries"]):     # монета врёт про разрешение — не платим за него вечно
             self.approve(d, r, part)
             return
-        slip = min(50.0, self.s.get("sell_slippage_pct") + 5 * d["tries"])
         self.s.deal(d["id"], route=json.dumps(r), qty=str(amount), tries=d["tries"] + 1, next_try=self.clock() + 2)
-        least = max(floor, int(out * (1 - slip / 100))) * gross // out
-        self.submit(d["id"], "sell", sell_call(r, d["token"], self.me, part, least), gas * GAS_ROOM, have)
+        # правило владельца 29.12.2026: «продаем все сразу по стакану и все» — минимальной цены у продажи нет: с пределом 10 %
+        # она отменялась в сети, а повтор выходил дешевле. Предел «без убытка» — только у монет, которые он перевёл (floor).
+        self.submit(d["id"], "sell", sell_call(r, d["token"], self.me, part, floor * gross // out), gas * GAS_ROOM, have)
 
     def later(self, d: sqlite3.Row, why: str, paid: bool = False) -> None:
         """Повторяем, пока не продадим: 2, 4, 8 … до 600 секунд. Отказы в сети стоят комиссии
@@ -1199,7 +1198,7 @@ class Copier:
         self.s.deal(d["id"], mark_usd=found[1] / WEI * self.c.bnb_usd() if found else 0)
 
     def trouble(self, d: sqlite3.Row, e: Exception) -> None:
-        """Сеть отказала на этой монете: 1, 2, 4 … 60 с паузы, проскальзывание не растёт."""
+        """Сеть отказала на этой монете: 1, 2, 4 … 60 с паузы, попытки продажи не тратятся."""
         n = self._bad[d["id"]] = self._bad.get(d["id"], 0) + 1
         self.s.deal(d["id"], next_try=self.clock() + min(60, 2 ** min(n - 1, 6)))
         log(f"{d['token']}: {type(e).__name__} {e}")
