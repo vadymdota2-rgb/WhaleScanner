@@ -63,7 +63,7 @@ static std::string user(int i) { return coin(0x100000 + i); }
 // Обмен в один шаг; суммы — в тысячных целого.
 static json swapLog(const std::string& u, const std::string& in, const std::string& out, long long a, long long b, long long bn) {
     std::ostringstream h; h << "0x" << std::hex << bn;
-    return {{"address", DEX_ROUTER}, {"blockNumber", h.str()}, {"topics", {DEX_EVENT, "0x" + word(u.substr(2))}},
+    return {{"address", DEX_ROUTERS[0]}, {"blockNumber", h.str()}, {"topics", {DEX_EVENT, "0x" + word(u.substr(2))}},
             {"data", "0x" + word(a * 1000000000000000LL) + word(b * 1000000000000000LL) + word(0x60) + word(1) + word(0x20) +
                          word(1) + word(in.substr(2)) + word(out.substr(2))}};
 }
@@ -104,6 +104,8 @@ int main() {
     json bad = swapLog(user(1), USDT, coin(1), 1000, 5, 9);
     bad["address"] = coin(5);
     CHECK(!dexParse(bad, 460, t));
+    bad["address"] = "0x3508DCA95a64c9378cb07ef6f40553a50905372a";      // второй контракт терминала
+    CHECK(dexParse(bad, 460, t) && t.buy && t.token == coin(1));
     bad = swapLog(user(1), USDT, coin(1), 1000, 5, 9);
     bad["removed"] = true;
     CHECK(!dexParse(bad, 460, t));
@@ -148,7 +150,7 @@ int main() {
         if (m == "eth_blockNumber") return o.str();
         if (m == "eth_getCode") return p[0] == user(3) ? "0x60" : p[0] == user(1) ? "0xef0100aa" : "0x";  // 1 — с расширением EIP-7702
         if (down) return json();
-        CHECK(p[0]["address"] == DEX_ROUTER && p[0]["topics"][0] == DEX_EVENT);
+        CHECK(p[0]["address"] == json({"0x1de460f363af910f51726def188f9004276bf4bc", "0x3508dca95a64c9378cb07ef6f40553a50905372a"}) && p[0]["topics"][0] == DEX_EVENT);
         from = n(p[0]["fromBlock"]); to = n(p[0]["toBlock"]);
         json r = json::array();
         for (const json& l : chain) if (n(l["blockNumber"]) >= from && n(l["blockNumber"]) <= to) r.push_back(l);

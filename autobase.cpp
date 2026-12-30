@@ -1,6 +1,7 @@
 #include "autobase.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -145,10 +146,12 @@ std::string row(const std::string& label, const std::string& a, const std::strin
    (bscAutoLoop в main.cpp): своя включённость (/autobase dex on|off), свой
    лимит в сутки, своя метка auto-dex.
 
-   Откуда сделки: терминал DEX_ROUTER, через который торгуют мемкоинами, на
-   каждый обмен пишет событие — кто, путь обмена, сколько отдал и получил.
+   Откуда сделки: терминал, через который торгуют мемкоинами, на каждый
+   обмен пишет событие — кто, путь обмена, сколько отдал и получил.
    Все обмены сети видны одним запросом журнала раз в полторы минуты, без
    квитанций. Кто торгует мимо терминала, этим поиском не находится.
+   Контрактов у него два (второй — ~15 % обменов, сверено с сетью 30.12.2026);
+   есть и мелкие, но там сделки не всегда сходятся с переводами монет.
 
    Кого берём (за 14 дней, по монетам, купленным на наших глазах):
    • купил не меньше DEX_MIN_COINS разных монет (от $5 каждая; BNB,
@@ -160,7 +163,8 @@ std::string row(const std::string& label, const std::string& a, const std::strin
    • продал хотя бы половину монет и обычно держит от DEX_MIN_HOLD секунд:
      за более быстрым не успеть.
    Сначала — у кого больше прибыль на вложенный доллар. */
-constexpr const char* DEX_ROUTER = "0x1de460f363af910f51726def188f9004276bf4bc";
+constexpr std::array<const char*, 2> DEX_ROUTERS{"0x1de460f363af910f51726def188f9004276bf4bc",
+                                                 "0x3508dca95a64c9378cb07ef6f40553a50905372a"};
 constexpr const char* DEX_EVENT = "0x8619026a40d38bedb4002fe511cea4bc4a9b336710efe8f21a61869a7ee0f02a";
 constexpr const char* DEX_LABEL = "auto-dex";
 constexpr double DEX_BLOCK_SEC = 0.45;
@@ -207,7 +211,8 @@ bool dexParse(const nlohmann::json& log, double bnbUsd, DexTrade& out) {
         return log.is_object() && log.contains(k) && log[k].is_string() ? log[k].get<std::string>() : std::string();
     };
     if (!log.is_object() || (log.contains("removed") && log["removed"] == true)) return false;
-    if (toLower(str("address")) != DEX_ROUTER || !hexToLL(str("blockNumber"), out.block) || out.block <= 0) return false;
+    if (std::find(DEX_ROUTERS.begin(), DEX_ROUTERS.end(), toLower(str("address"))) == DEX_ROUTERS.end()) return false;
+    if (!hexToLL(str("blockNumber"), out.block) || out.block <= 0) return false;
     if (!log.contains("topics") || !log["topics"].is_array() || log["topics"].size() < 2 ||
         log["topics"][0] != DEX_EVENT || !log["topics"][1].is_string()) return false;
     const std::string who = log["topics"][1].get<std::string>(), data = str("data");
@@ -363,7 +368,7 @@ DexStep dexScan(long long& chunk) {
     if (cur >= head) return DexStep::DONE;
     const long long to = std::min(head, cur + chunk);
     const auto hex = [](long long v) { std::ostringstream o; o << "0x" << std::hex << v; return o.str(); };
-    const auto logs = dexRpc("eth_getLogs", {{{"address", DEX_ROUTER}, {"fromBlock", hex(cur + 1)}, {"toBlock", hex(to)},
+    const auto logs = dexRpc("eth_getLogs", {{{"address", DEX_ROUTERS}, {"fromBlock", hex(cur + 1)}, {"toBlock", hex(to)},
                                               {"topics", {DEX_EVENT}}}});
     if (!logs.is_array()) {
         chunk = std::max(50LL, chunk / 2);
