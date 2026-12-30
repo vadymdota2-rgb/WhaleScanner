@@ -72,6 +72,7 @@
    "mark": 6.5,
    "buy_px": 2e-06,
    "sell_px": 2.6e-06,
+   "his_px": 1.9e-06,
    "moved": false,
    "why": ""
   }
@@ -91,6 +92,7 @@
    "mark": 0.0,
    "buy_px": 4e-06,
    "sell_px": 3.333e-06,
+   "his_px": 4.1e-06,
    "moved": false,
    "why": "он продал"
   }
@@ -110,6 +112,7 @@
    "mark": 0.0,
    "buy_px": 0.0,
    "sell_px": 0.0,
+   "his_px": 0.0,
    "moved": false,
    "why": "цена уже на 100 % выше его цены"
   }

@@ -1419,11 +1419,14 @@ def command(s: Store, a: Sequence[str]) -> str:
 # ── закрытая вкладка владельца ───────────────────────────────────────────────
 def prices(d: sqlite3.Row) -> dict[str, float]:
     """Просьба владельца 29.12.2026: «хочу видеть, по какой цене купили и по какой продали». Доллары за монету
-    без комиссии сети; у открытой вместо продажи — сколько дадут сейчас. 0 — неизвестно."""
+    без комиссии сети; у открытой вместо продажи — сколько дадут сейчас. 0 — неизвестно.
+    his_px — просьба владельца 30.12.2026: «чтобы видно было цену покупки трейдера»: его первая покупка,
+    по которой мы вошли (та же, что у предела «выше его цены»), по курсу BNB нашей покупки."""
     one, full, left = 10.0 ** int(d["dec"] or -1), int(d["full"]), int(d["qty"])
     if one < 1 or not full:
-        return {"buy_px": 0.0, "sell_px": 0.0}
-    return {"buy_px": d["paid"] / full * one, "sell_px": d["got_usd"] / full * one if d["state"] == CLOSED else d["mark_usd"] / left * one}
+        return {"buy_px": 0.0, "sell_px": 0.0, "his_px": 0.0}
+    return {"buy_px": d["paid"] / full * one, "his_px": (d["at"] or 0) / WEI / d["rate"] * one if d["rate"] else 0.0,
+            "sell_px": d["got_usd"] / full * one if d["state"] == CLOSED else d["mark_usd"] / left * one}
 
 
 def snapshot(s: Store) -> dict[str, Any]:
@@ -1432,7 +1435,8 @@ def snapshot(s: Store) -> dict[str, Any]:
         return [{"id": d["id"], "leader": d["leader"], "token": d["token"], "sym": d["sym"] or "", "state": d["state"],
                  "sig": d["sig_ts"], "bought": d["bought"] or 0, "closed": d["closed"] or 0, "cost": d["cost_usd"], "got": d["got_usd"],
                  "mark": d["mark_usd"], **prices(d), "moved": bool(d["moved"]), "why": d["reason"]}
-                for d in s.q("SELECT d.*, m.v AS sym, n.v AS dec, (SELECT TOTAL(value * bnb_usd) / 1e18 FROM txs WHERE deal=d.id AND kind='buy' AND state<>'fail') AS paid "  # noqa: S608 — условия из кода
+                for d in s.q("SELECT d.*, m.v AS sym, n.v AS dec, (SELECT TOTAL(value * bnb_usd) / 1e18 FROM txs WHERE deal=d.id AND kind='buy' AND state<>'fail') AS paid, "  # noqa: S608 — условия из кода
+                             "(SELECT bnb_usd FROM txs WHERE deal=d.id AND kind='buy' AND state<>'fail' ORDER BY id DESC LIMIT 1) AS at "
                              "FROM deals d LEFT JOIN meta m ON m.k='sym:' || d.token LEFT JOIN meta n ON n.k='dec:' || d.token WHERE "
                              + where + " LIMIT ?", limit)]
 

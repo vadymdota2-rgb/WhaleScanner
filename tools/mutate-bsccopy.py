@@ -142,6 +142,9 @@ MUTANTS: list[tuple[str, str, str, str]] = [
     ("цена: знаки монеты не важны", LIVE, 'one, full, left = 10.0 ** int(d["dec"] or -1)', "one, full, left = 1e18"),
     ("цена: мусор вместо знаков", LIVE, "n if n <= 36 else -1", "n"),
     ("цена: у открытой — цена продажи", LIVE, 'if d["state"] == CLOSED else d["mark_usd"] / left * one', ""),
+    # Просьба владельца 30.12.2026: цена покупки трейдера.
+    ("цена трейдера: курс сорвавшейся покупки", LIVE, "state<>'fail' ORDER BY id DESC LIMIT 1) AS at", "1 ORDER BY id DESC LIMIT 1) AS at"),
+    ("цена трейдера: наша вместо его", LIVE, '(d["at"] or 0) / WEI / d["rate"] * one if d["rate"] else 0.0', 'd["paid"] / full * one'),
     ("ключ с правами для всех", LIVE, "    os.replace(tmp, path)\n", "    os.chmod(tmp, 0o644)\n    os.replace(tmp, path)\n"),
 ]
 

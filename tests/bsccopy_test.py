@@ -1177,7 +1177,10 @@ class Tab(Case):
         self.assertAlmostEqual(o["sell_px"] * 1e6, USD, delta=USD / 1000)           # открытая: сколько дадут сейчас
         self.assertAlmostEqual(c["buy_px"] * 1e6, USD, delta=USD / 1000)
         self.assertAlmostEqual(c["sell_px"] * 1e6, 2 * USD, delta=USD / 1000)
-        self.assertEqual((x["skipped"][0]["buy_px"], x["skipped"][0]["sell_px"]), (0, 0))
+        self.assertEqual([x["skipped"][0][k] for k in ("buy_px", "sell_px", "his_px")], [0, 0, 0])
+        # Просьба владельца 30.12.2026: цена трейдера — чтобы видеть разницу с нашим входом.
+        self.assertAlmostEqual(o["his_px"] * 1e6, USD, delta=USD / 1000)
+        self.assertAlmostEqual(c["his_px"] * 1e6, USD, delta=USD / 1000)            # вдвое дорожало уже после
         self.assertEqual((tot["live"], tot["closed"], tot["wins"], tot["skipped"]), (1, 1, 1, 1))
         self.assertAlmostEqual(tot["closed_net"], c["got"] - c["cost"])
         self.assertAlmostEqual(tot["cost"], o["cost"] + c["cost"])
@@ -1262,8 +1265,16 @@ class Tab(Case):
         px = {d["token"]: (d["buy_px"] * 1e15, d["sell_px"] * 1e15) for d in live.snapshot(self.s)["open"]}
         self.assertAlmostEqual(px[COIN][0], USD, delta=USD / 1000)
         self.assertEqual((px[COIN2], px[COIN3]), ((0, 0), (0, 0)))                  # не знаем — не выдумываем
-        self.s.db.execute("INSERT INTO txs SELECT 99,wallet,deal,kind,0,dst,data,value,gas,gas_price,pre_qty,bnb_usd,'fail',hashes,raws,sent,first,checks FROM txs WHERE kind='buy' AND deal=1")
+        self.s.db.execute("INSERT INTO txs SELECT 99,wallet,deal,kind,0,dst,data,value,gas,gas_price,pre_qty,9*bnb_usd,'fail',hashes,raws,sent,first,checks FROM txs WHERE kind='buy' AND deal=1")
         self.assertAlmostEqual(live.snapshot(self.s)["open"][-1]["buy_px"] * 1e15, USD, delta=USD / 1000)      # сорвавшаяся попытка — не плата
+        his = lambda: live.snapshot(self.s)["open"][-1]["his_px"] * 1e15                                       # noqa: E731
+        self.assertAlmostEqual(his(), USD, delta=USD / 1000)                        # и курс — не её
+        self.s.put("bnb_usd", 3 * USD)
+        self.assertAlmostEqual(his(), USD, delta=USD / 1000)                        # курс дня покупки, а не сегодняшний
+        self.s.db.execute("UPDATE deals SET rate=2*rate WHERE id=1")
+        self.assertAlmostEqual(his(), USD / 2, delta=USD / 1000)                    # он взял вдвое дешевле нас
+        self.s.db.execute("UPDATE deals SET rate=NULL WHERE id=1")
+        self.assertEqual(his(), 0)                                                  # его цены не видно — не выдумываем
         self.n.he_sells()
         self.n.max_sell[COIN] = self.n.bal(COIN, ME) // 2 + 1
         for _ in range(10):
