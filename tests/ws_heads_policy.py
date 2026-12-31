@@ -62,6 +62,9 @@ class Policy(unittest.TestCase):
         self.assertIn("curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 2L);", src)
         self.assertNotRegex(src, r"VERIFY(PEER|HOST),\s*0")
         self.assertNotIn("FOLLOWLOCATION", src)
+        # Предел на всё соединение вместе с переходом к WebSocket: без него узел,
+        # принявший TLS и молчащий на переход, держал бы поток вечно.
+        self.assertIn("curl_easy_setopt(c, CURLOPT_TIMEOUT, HANDSHAKE_SEC);", src)
         self.assertNotIn("ws://", read("ws_heads_logic.h").split("DEFAULT_URLS")[1].split(";")[0])
 
     def test_url_never_logged(self) -> None:

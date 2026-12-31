@@ -165,6 +165,17 @@ class Node:
                 time.sleep(0.05)
             raw.close()
             return
+        if self.script is no_upgrade:  # TLS принят, на переход к WebSocket — молчание
+            try:
+                s = self.ctx.wrap_socket(raw, server_side=True)
+            except (ssl.SSLError, OSError):
+                raw.close()
+                return
+            self.conns.append(None)
+            while not self.stop:
+                time.sleep(0.05)
+            s.close()
+            return
         try:
             s = self.ctx.wrap_socket(raw, server_side=True)
         except (ssl.SSLError, OSError):
@@ -262,6 +273,10 @@ def closes(c: Conn, node: Node) -> None:
             c.send(frame(8, struct.pack(">H", 1000)))
             c.pump(0.5)
         # drops — тот же узел, но рвёт TCP без кадра закрытия
+
+
+def no_upgrade(c: Conn, node: Node) -> None:
+    """Сценарий-метка: Node.one сам держит TLS и молчит на переход."""
 
 
 def single(c: Conn, node: Node) -> None:
@@ -456,6 +471,31 @@ class Live(unittest.TestCase):
         first = next(r[0] for r in rows if r[1])
         self.assertGreater(first, 5000, "молчащего узла ждут HELLO_SEC")
         self.assertTrue(rows[-1][1])
+
+    def test_upgrade_never_answered(self) -> None:
+        # TLS принят, на переход к WebSocket узел молчит: через 10 с — другой узел.
+        nodes = [Node(no_upgrade, self.cert()), Node(honest(20), self.cert())]
+        try:
+            rows, log, _ = self.drive(",".join(n.url for n in nodes), 13)
+        finally:
+            for n in nodes:
+                n.close()
+        self.assertEqual(nodes[0].conns, [None])
+        self.assertIn(f"127.0.0.1:{nodes[0].port}: нет соединения", log)
+        first = next(r[0] for r in rows if r[1])
+        self.assertGreater(first, 9500)
+        self.assertLess(first, 12500)
+
+    def test_session_outlives_handshake_limit(self) -> None:
+        # Предел в 10 с — только на соединение: сессия идёт дальше без обрыва.
+        node = Node(honest(1), self.cert())
+        try:
+            rows, log, _ = self.drive(node.url, 12.5)
+        finally:
+            node.close()
+        self.assertEqual(len(node.conns), 1, "сессию оборвало")
+        self.assertTrue(all(r[1] for r in rows if r[0] > 1500))
+        self.assertNotIn("соединение закрыто", log)
 
     def test_stop_while_handshake_hangs(self) -> None:
         node = Node(silent, self.cert(), tls=False)

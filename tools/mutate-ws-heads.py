@@ -41,7 +41,7 @@ TESTS = ["tests/ws_heads_test.cpp", "tests/ws_heads_live.cpp", "tests/ws_heads_l
 TIMING = "время ожидания: поведение то же, тесты на часах это не различают"
 EQUIV: dict = {
     ("ws_heads.cpp", "constexpr int POLL_MS = 500;           // ожидание данных узла: заодно и шаг проверки часов и остановки", "500→501@24"): TIMING,
-    ("ws_heads.cpp", "constexpr long CONNECT_SEC = 10;       // соединение с узлом — не дольше", "10→11@29"): TIMING,
+    ("ws_heads.cpp", "constexpr long HANDSHAKE_SEC = 10;     // TCP, TLS и переход на WebSocket — не дольше", "10→11@31"): TIMING,
     ("ws_heads.cpp", "std::atomic<int64_t> g_headAt{0};      // когда он пришёл", "0→1@30"):
         "время лучшего блока нужно правилу скачка только при номере больше нуля, а он тогда уже записан вместе со временем",
     ("ws_heads.cpp", "std::atomic<int64_t> g_freshAt{0};     // когда пришёл последний свежий блок (любой, не только новый лучший)", "0→1@31"):

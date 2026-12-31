@@ -9,7 +9,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
-#include <climits>
+#include <cstdint>
 #include <cstdlib>
 #include <ctime>
 #include <iostream>
@@ -26,7 +26,7 @@
 namespace {
 
 constexpr int POLL_MS = 500;           // ожидание данных узла: заодно и шаг проверки часов и остановки
-constexpr long CONNECT_SEC = 10;       // соединение с узлом — не дольше
+constexpr long HANDSHAKE_SEC = 10;     // TCP, TLS и переход на WebSocket — не дольше
 
 std::atomic<int64_t> g_head{0};        // лучший принятый номер блока
 std::atomic<int64_t> g_headAt{0};      // когда он пришёл
@@ -41,7 +41,7 @@ size_t g_active = SIZE_MAX;
 
 int64_t nowSec() { return int64_t{time(nullptr)}; }
 
-// Пока идёт соединение (до CONNECT_SEC), остановка бота его прерывает.
+// Пока идёт соединение (до HANDSHAKE_SEC), остановка бота его прерывает.
 int onProgress(void* /*user*/, curl_off_t /*dlTotal*/, curl_off_t /*dlNow*/, curl_off_t /*ulTotal*/, curl_off_t /*ulNow*/) {
     return g_stop.load(std::memory_order_relaxed) ? 1 : 0;
 }
@@ -105,7 +105,10 @@ uint64_t session(const std::string& url, size_t idx) {
     curl_easy_setopt(c, CURLOPT_URL, url.c_str());
     curl_easy_setopt(c, CURLOPT_CONNECT_ONLY, 2L);       // 2 — WebSocket: рукопожатие делает libcurl
     curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "wss");   // только шифрованный WebSocket, без перенаправлений
-    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, CONNECT_SEC);
+    // В режиме CONNECT_ONLY предел действует только на curl_easy_perform (TCP,
+    // TLS и ответ узла на переход к WebSocket): идущую сессию он не обрывает.
+    // Без него узел, принявший TLS и молчащий на переход, держал бы поток вечно.
+    curl_easy_setopt(c, CURLOPT_TIMEOUT, HANDSHAKE_SEC);
     curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 1L);
     curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 2L);
