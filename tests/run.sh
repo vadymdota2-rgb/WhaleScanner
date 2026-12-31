@@ -57,6 +57,7 @@ echo "premium: строгая сборка — без замечаний"
 "$CXX" "${FLAGS[@]}" tests/premium_test.cpp premium.cpp utils.cpp ru.cpp translations.cpp -lsqlite3 -o "$out/premium_test"
 run premium_test
 python3 tests/premium_policy.py
+python3 tests/bot_chats_test.py
 python3 tests/safe_http_test.py
 python3 tests/autotrade_core_test.py
 python3 tests/autotrade_live_test.py

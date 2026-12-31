@@ -13,6 +13,12 @@ int main() {
     assert(markupForChat("-100123456", link) == link);   // обычная ссылка в группе можно
     assert(markupForChat("-100123456", "").empty());
     assert(markupForChat("", app) == app);
+    // Правило владельца 31.12.2026: отвечает бот только в личном чате.
+    assert(answersChat("123456"));
+    assert(answersChat("546348566"));
+    assert(!answersChat("-100123456"));                  // супергруппа, канал (сообщество)
+    assert(!answersChat("-123456"));                     // группа
+    assert(!answersChat(""));
     std::cout << "markup: ok" << std::endl;
     return 0;
 }

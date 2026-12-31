@@ -2652,6 +2652,8 @@ void telegramLoop() {
                 const json& m = u["message"];
                 if (!m.contains("chat")||!m["chat"].is_object()||!m["chat"].contains("id")) continue;
                 const std::string cid=std::to_string(m["chat"]["id"].get<long>());
+                // Группа или канал — молчим (правило владельца 31.12.2026, answersChat).
+                if (!answersChat(cid)) continue;
 
                 if (m.contains("successful_payment")) {
                     handleSuccessfulPayment(cid, m["successful_payment"]);
