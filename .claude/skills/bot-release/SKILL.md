@@ -1,6 +1,6 @@
 ---
 name: bot-release
-description: Выпуск изменений C++ бота WhaleScanner (*.cpp, *.h, build.sh, tests/*.cpp, tests/run.sh, tools/coverage.sh, tools/mutate.py) — проверки как в CI (два компилятора с -Werror, ASan и UBSan, строгая сборка оплаты, clang-tidy, фаззинг, покрытие 100 %), коммит и пуш (автовыкат собирает и перезапускает бота). Использовать перед каждым коммитом, который трогает C++ код бота, и когда CI build-and-test или premium-* красный.
+description: Выпуск изменений C++ бота WhaleScanner (*.cpp, *.h, build.sh, tests/*.cpp, tests/run.sh, tools/coverage.sh, tools/mutate.py, ws_heads и его проверки) — проверки как в CI (два компилятора с -Werror, ASan и UBSan, строгая сборка оплаты, clang-tidy, фаззинг, покрытие 100 %), коммит и пуш (автовыкат собирает и перезапускает бота). Использовать перед каждым коммитом, который трогает C++ код бота, и когда CI build-and-test или premium-* красный.
 ---
 
 # Выпуск C++ бота — WhaleScanner
@@ -32,17 +32,24 @@ done
 SANITIZE=1 bash tests/run.sh
 CXX=clang++ SANITIZE=1 bash tests/run.sh
 
-# 3. Трогали оплату или safe_http — полный набор (CI: premium-quality):
+# 3. Трогали оплату, safe_http или ws_heads — полный набор (CI: premium-quality):
 #    clang-tidy, фаззинг, покрытие 100 % (строки, ветвления, функции, области), миллион человек
 FULL=1 FUZZ_SECONDS=60 bash tests/run.sh
+
+# 4. Трогали ws_heads (номер блока по WebSocket, docs/ws-heads.md) — ещё вживую
+#    (CI: ws-heads-debian). Нужен libcurl с WebSocket: в Debian 13 есть, в Ubuntu
+#    24.04 нет — собрать свой (curl 8.14: ./configure --with-openssl) и указать:
+CURL_CONFIG=/путь/curl-config SANITIZE=1 python3 tests/ws_heads_live_test.py
+CURL_CONFIG=/путь/curl-config bash tools/coverage-ws-heads.sh
 ```
 
 `tests/run.sh` сам строже всего собирает файлы оплаты (`-Wconversion`,
 `-Wshadow`, `-Wold-style-cast`… и clang `-Weverything`) и в конце гоняет
 тесты автоторговли — их провал тоже провал выпуска.
 
-Мутации оплаты (`tools/mutate.py`, ~20–30 минут) целиком — в CI
-(`premium-mutation`). Локально — только свои строки:
+Мутации оплаты (`tools/mutate.py`, ~20–30 минут) и ws_heads
+(`tools/mutate-ws-heads.py`) целиком — в CI (`premium-mutation`,
+`ws-heads-mutation`). Локально — только свои строки:
 `python3 tools/mutate.py -k <текст из строки>` (исходники не трогает:
 собирает мутанта из копии во временном каталоге). Список — `--list`.
 

@@ -1,8 +1,9 @@
 name: tests
 
 # Бот собирается целиком с предупреждениями-ошибками; проверки без сети
-# (tests/run.sh) — под ASan и UBSan; файлы оплаты — ещё clang-tidy,
-# фаззинг, покрытие 100 % и мутации (docs/premium.md, «Качество»).
+# (tests/run.sh) — под ASan и UBSan; файлы оплаты и номер блока по WebSocket
+# (ws_heads) — ещё clang-tidy, фаззинг, покрытие 100 % и мутации
+# (docs/premium.md, docs/ws-heads.md, «Качество»).
 #
 # Цепочка поставки: стороннее действие закреплено по хешу коммита (метку
 # v4 можно перевесить на подменённый код, хеш — нет), права — только
@@ -49,7 +50,7 @@ jobs:
         run: >
           sudo apt-get update -q && sudo apt-get install -yq libcurl4-openssl-dev libsqlite3-dev libboost-dev
           clang clang-tidy libclang-rt-18-dev llvm
-      - name: clang-tidy, фаззинг минуту, покрытие 100 % (строки, ветвления, функции, области), миллион человек
+      - name: clang-tidy, фаззинг минуту, покрытие 100 % (строки, ветвления, функции, области), миллион человек — оплата и ws_heads
         run: FULL=1 FUZZ_SECONDS=60 bash tests/run.sh
 
   premium-mutation:
@@ -63,6 +64,61 @@ jobs:
         run: sudo apt-get update -q && sudo apt-get install -yq libcurl4-openssl-dev libsqlite3-dev libboost-dev
       - name: Мутационная проверка оплаты (все порчи кода убиты)
         run: python3 tools/mutate.py
+
+  # Номер блока по WebSocket (ws_heads, docs/ws-heads.md) — вживую: настоящий
+  # libcurl с WebSocket против узлов-обманщиков на 127.0.0.1. Такой libcurl —
+  # в Debian 13, как на сервере (в Ubuntu 24.04 WebSocket выключен). Там же —
+  # покрытие соединения и его мутации.
+  ws-heads-debian:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    container: debian:trixie@sha256:8c4733a92aacd0bcff3779eadc35a4a5147f36cb20a5fcb56504cbc740212259
+    steps:
+      - name: Компиляторы и libcurl из Debian — как на сервере
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends g++ clang llvm libclang-rt-19-dev libcurl4-openssl-dev \
+            openssl python3 ca-certificates git
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Вживую, g++ под ASan + UBSan
+        env:
+          WS_HEADS_LIVE_REQUIRED: "1"
+          SANITIZE: "1"
+        run: python3 tests/ws_heads_live_test.py
+      - name: Вживую, clang под ASan + UBSan
+        env:
+          WS_HEADS_LIVE_REQUIRED: "1"
+          SANITIZE: "1"
+          CXX: clang++
+        run: python3 tests/ws_heads_live_test.py
+      - name: Покрытие соединения — 100 % строк и функций, ветвления без новых пропусков
+        run: bash tools/coverage-ws-heads.sh
+
+  ws-heads-mutation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    container: debian:trixie@sha256:8c4733a92aacd0bcff3779eadc35a4a5147f36cb20a5fcb56504cbc740212259
+    # Правила — секунды на мутанта; соединение — живая проверка, около минуты:
+    # две задачи по каждому второму.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1]
+    steps:
+      - name: Компиляторы и libcurl из Debian
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends g++ libcurl4-openssl-dev openssl python3 ca-certificates git
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Порчи правил и соединения — все убиты
+        env:
+          MUTATE_SHARD: "${{ matrix.shard }}/2"
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 tools/mutate-ws-heads.py
 
   # Автокопирование (tools/autotrade_*.py) — на уровне карточки халвинга
   # (Wallet-Tracker): анализатор с тем же набором правил, строгие типы,

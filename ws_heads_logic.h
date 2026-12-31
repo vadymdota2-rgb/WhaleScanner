@@ -1,0 +1,265 @@
+// © 2026 Wallet Tracker. Все права защищены — см. LICENSE.
+#pragma once
+
+/*
+ * Номер свежего блока BSC по WebSocket (подписка newHeads) — правила без
+ * сети, потоков и часов: время приходит параметром. Здесь решается, верить
+ * ли узлу: та ли сеть, подтверждена ли подписка, не отстал ли узел, не
+ * прислал ли он невозможный номер, пора ли переходить на другой узел и
+ * сколько ждать. ws_heads.cpp только держит соединение (libcurl) и передаёт
+ * сюда то, что пришло.
+ *
+ * Проверки — tests/ws_heads_test.cpp (примеры и свойства на случайных
+ * входах), tests/fuzz/ws_heads_fuzz.cpp (libFuzzer), живой узел-обманщик —
+ * tests/ws_heads_live_test.py. Устройство модуля — docs/ws-heads.md.
+ */
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+#include "json.hpp"
+#include "premium_logic.h"  // logSafe: строка узла — в журнал без управляющих знаков
+
+namespace wsheads {
+
+// Узлы по умолчанию. Условия обоих разрешают такую работу (проверено
+// 31.12.2026): PublicNode — «scripts, bots… for development and production
+// purposes», без ключа и без разрешения; BlockMachine — бесплатный тариф для
+// «light production use» (одно соединение — лёгкая нагрузка). OnFinality
+// убран: его условия запрещают коммерческое использование без письменного
+// согласия, а публичный адрес отвечал «Too Many Requests».
+inline constexpr std::string_view DEFAULT_URLS = "wss://bsc-rpc.publicnode.com,wss://rpc-bsc.blockmachine.io";
+
+inline constexpr int64_t CHAIN_BSC = 56;      // eth_chainId BNB Smart Chain
+inline constexpr int64_t HELLO_SEC = 5;       // сеть и подписка не подтверждены за столько — другой узел
+inline constexpr int64_t STALE_SEC = 15;      // нового блока нет дольше — узел замолчал (блок BSC — меньше секунды)
+inline constexpr int64_t LAG_SEC = 60;        // блок старше по своей метке времени — узел отстал от сети
+inline constexpr int64_t FUTURE_SEC = 120;    // метка блока впереди часов сервера — не верим
+inline constexpr int64_t JUMP_BASE = 1000;    // номер впереди лучшего известного больше чем на столько…
+inline constexpr int64_t JUMP_PER_SEC = 5;    // …плюс 5 блоков на каждую прошедшую секунду (в сети — около 2) — порча
+inline constexpr size_t MAX_MESSAGE = size_t{256} * 1024;  // сообщение узла больше — порча (заголовок блока — ~2,4 КБ)
+inline constexpr size_t MAX_URLS = 8;
+inline constexpr size_t MAX_URL = 512;
+inline constexpr size_t MAX_SUB_ID = 128;     // номер подписки длиннее — не номер
+inline constexpr int WAIT_MAX_SEC = 30;
+
+// При входе узлу — два запроса сразу: какая сеть и подписка на блоки.
+// Ответы приходят в любом порядке: узнаём их по номеру запроса.
+inline constexpr int ID_CHAIN = 1;
+inline constexpr int ID_SUB = 2;
+inline constexpr std::string_view ASK_CHAIN = R"({"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]})";
+inline constexpr std::string_view ASK_SUB = R"({"jsonrpc":"2.0","id":2,"method":"eth_subscribe","params":["newHeads"]})";
+
+// Число JSON-RPC «0x…»: только с приставкой, до 15 шестнадцатеричных знаков
+// (меньше 2^60 — без переполнения и без отрицательных).
+[[nodiscard]] inline std::optional<int64_t> hexNum(std::string_view s) {
+    if (s.size() < 3 || s.size() > 17 || s[0] != '0' || (s[1] != 'x' && s[1] != 'X')) return std::nullopt;
+    int64_t v = 0;
+    for (const char c : s.substr(2)) {
+        int d = 0;
+        if (c >= '0' && c <= '9') d = c - '0';
+        else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+        else return std::nullopt;
+        v = v * 16 + d;
+    }
+    return v;
+}
+
+// Имя узла для журнала и /stats — только адрес сервера: в пути и параметрах
+// у платных узлов бывает ключ, его в журнал не пишем.
+[[nodiscard]] inline std::string hostOf(std::string_view url) {
+    constexpr std::string_view scheme = "wss://";
+    if (url.substr(0, scheme.size()) != scheme) return "?";
+    url.remove_prefix(scheme.size());
+    const size_t end = url.find_first_of("/?#");
+    return std::string(url.substr(0, end));
+}
+
+// Адрес узла годится: только wss:// (без шифрования — нельзя), адрес
+// сервера — буквы, цифры, точка, дефис и порт; дальше — видимые знаки
+// ASCII без пробелов и кавычек.
+[[nodiscard]] inline bool urlOk(std::string_view url) {
+    const std::string host = hostOf(url);
+    if (url.size() > MAX_URL || host == "?" || host.empty() || host.front() == ':' || host.back() == ':') return false;
+    bool port = false;
+    for (const char c : host) {
+        const bool name = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '.' || c == '-';
+        const bool digit = c >= '0' && c <= '9';
+        if (c == ':' && !port) port = true;
+        else if (port ? !digit : !(name || digit)) return false;
+    }
+    return std::ranges::none_of(url, [](char c) {
+        const auto u = static_cast<unsigned char>(c);
+        return u <= 0x20U || u >= 0x7FU || c == '"' || c == '\\';
+    });
+}
+
+struct UrlList {
+    std::vector<std::string> ok;
+    size_t dropped = 0;  // негодных, повторов и лишних — сколько (в журнал — только число)
+};
+
+// Список из WHALE_WS_URL: через запятую, точку с запятой или пробелы.
+[[nodiscard]] inline UrlList parseUrls(std::string_view s) {
+    UrlList out;
+    size_t i = 0;
+    while (i < s.size()) {
+        const size_t j = std::min(s.find_first_of(",; \t\r\n", i), s.size());
+        const std::string_view u = s.substr(i, j - i);
+        i = j + 1;
+        if (u.empty()) continue;
+        const bool fresh = std::find(out.ok.begin(), out.ok.end(), u) == out.ok.end();
+        if (urlOk(u) && fresh && out.ok.size() < MAX_URLS) out.ok.emplace_back(u);
+        else ++out.dropped;
+    }
+    return out;
+}
+
+// Пауза перед следующей попыткой. fails — неудачных сессий подряд (без
+// единого принятого блока), n — узлов. Первый круг по узлам — через
+// секунду, дальше 2, 4, 8, 16, 30 с за каждый целый неудачный круг: узел,
+// который отвечает «слишком много запросов», не долбим каждую секунду.
+[[nodiscard]] inline int waitSec(int fails, size_t n) {
+    if (fails <= 0 || n == 0) return 1;
+    const size_t rounds = static_cast<size_t>(fails) / n;
+    return rounds >= 5 ? WAIT_MAX_SEC : 1 << rounds;
+}
+
+// Кадр WebSocket → сообщение. libcurl отдаёт кадр кусками: text — вид
+// сообщения (он есть в каждом кадре и куске сообщения), cont — после этого
+// кадра сообщение продолжится, left — байт этого кадра ещё впереди.
+// Сообщение кончилось, когда кадр дочитан и продолжения нет. Двоичных
+// сообщений узел newHeads не шлёт — пропускаем целиком.
+class Assembler {
+public:
+    enum class Out : uint8_t { None, Message, TooBig };
+
+    [[nodiscard]] Out feed(bool text, bool cont, uint64_t left, std::string_view part) {
+        if (!text) return Out::None;
+        if (buf_.size() + part.size() > MAX_MESSAGE) {
+            buf_.clear();
+            return Out::TooBig;
+        }
+        buf_.append(part);
+        return left == 0 && !cont ? Out::Message : Out::None;
+    }
+    [[nodiscard]] std::string take() {
+        std::string s;
+        s.swap(buf_);
+        return s;
+    }
+
+private:
+    std::string buf_;
+};
+
+// Почему сессия кончилась (или None — продолжаем).
+enum class Why : uint8_t { None, Rejected, WrongChain, Silent, Stale, Lagging, Future, Jump, TooBig, Closed };
+
+inline constexpr std::array<const char*, 10> WHY_TEXT = {
+    "", "узел отказал", "не та сеть", "не подтвердил сеть и подписку", "нет новых блоков",
+    "узел отстал", "блок из будущего", "невозможный номер блока", "слишком большое сообщение", "соединение закрыто"};
+[[nodiscard]] inline const char* whyText(Why w) { return WHY_TEXT[static_cast<size_t>(w)]; }
+
+// Одна сессия с узлом. top/topAt — лучший известный номер блока и когда он
+// пришёл (с прошлых сессий): невозможный скачок номера считается от него.
+class Session {
+public:
+    Session(int64_t now, int64_t top, int64_t topAt) : start_(now), top_(top), topAt_(topAt) {}
+
+    // Сообщение узла. Разбор — без исключений: мусор пропускается.
+    [[nodiscard]] Why onMessage(std::string_view msg, int64_t now) {
+        const auto j = nlohmann::json::parse(msg, nullptr, false);
+        if (!j.is_object()) return Why::None;
+        if (const auto e = j.find("error"); e != j.end() && !e->is_null()) {
+            const auto m = e->is_object() ? e->find("message") : e->end();
+            note_ = m != e->end() && m->is_string() ? premium::logSafe(m->get<std::string>(), 160) : "без текста";
+            return Why::Rejected;
+        }
+        const auto id = j.find("id");
+        const auto res = j.find("result");
+        if (id != j.end() && id->is_number_integer() && res != j.end()) return answer(id->get<int64_t>(), *res, now);
+        return notice(j, now);
+    }
+
+    // Проверка по часам — между сообщениями.
+    [[nodiscard]] Why onTick(int64_t now) const {
+        if (!ready()) return now - start_ > HELLO_SEC ? Why::Silent : Why::None;
+        return now - aliveAt_ > STALE_SEC ? Why::Stale : Why::None;
+    }
+
+    [[nodiscard]] bool ready() const { return chainOk_ && !sub_.empty(); }
+    [[nodiscard]] uint64_t blocks() const { return blocks_; }  // свежих блоков за сессию; больше нуля — сессия удалась
+    [[nodiscard]] int64_t top() const { return top_; }
+    [[nodiscard]] const std::string& note() const { return note_; }
+
+private:
+    Why answer(int64_t id, const nlohmann::json& res, int64_t now) {
+        if (id == ID_CHAIN) {
+            const auto chain = res.is_string() ? hexNum(res.get<std::string>()) : std::nullopt;
+            if (chain != CHAIN_BSC) {
+                note_ = chain ? "сеть " + std::to_string(*chain) : "ответ без номера сети";
+                return Why::WrongChain;
+            }
+            chainOk_ = true;
+        } else if (id == ID_SUB) {
+            const std::string s = res.is_string() ? res.get<std::string>() : "";
+            if (s.empty() || s.size() > MAX_SUB_ID) {
+                note_ = "ответ без номера подписки";
+                return Why::Rejected;
+            }
+            sub_ = s;
+        }
+        if (ready() && !readyOnce_) {
+            readyOnce_ = true;
+            aliveAt_ = now;  // с подтверждения — STALE_SEC на первый блок
+        }
+        return Why::None;
+    }
+
+    // Уведомление о блоке — только по нашей подписке и после подтверждения сети.
+    Why notice(const nlohmann::json& j, int64_t now) {
+        const auto m = j.find("method");
+        const auto p = j.find("params");
+        if (!ready() || m == j.end() || *m != "eth_subscription" || p == j.end() || !p->is_object()) return Why::None;
+        const auto sub = p->find("subscription");
+        const auto head = p->find("result");
+        if (sub == p->end() || *sub != sub_ || head == p->end() || !head->is_object()) return Why::None;
+        const auto num = field(*head, "number");
+        const auto ts = field(*head, "timestamp");
+        if (!num || !ts || *num <= 0) return Why::None;
+        if (*ts > now + FUTURE_SEC) return Why::Future;
+        if (now - *ts > LAG_SEC) return Why::Lagging;
+        if (top_ > 0 && *num > top_ + JUMP_BASE + JUMP_PER_SEC * std::max<int64_t>(0, now - topAt_)) return Why::Jump;
+        ++blocks_;
+        aliveAt_ = now;
+        if (*num > top_) {
+            top_ = *num;
+            topAt_ = now;
+        }
+        return Why::None;
+    }
+
+    static std::optional<int64_t> field(const nlohmann::json& o, const char* k) {
+        const auto f = o.find(k);
+        return f != o.end() && f->is_string() ? hexNum(f->get<std::string>()) : std::nullopt;
+    }
+
+    int64_t start_;
+    int64_t top_;
+    int64_t topAt_;
+    int64_t aliveAt_ = 0;     // подтверждение подписки или последний свежий блок
+    bool readyOnce_ = false;
+    uint64_t blocks_ = 0;
+    bool chainOk_ = false;
+    std::string sub_;
+    std::string note_;
+};
+
+}  // namespace wsheads

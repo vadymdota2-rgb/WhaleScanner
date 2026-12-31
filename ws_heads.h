@@ -1,20 +1,22 @@
+// © 2026 Wallet Tracker. Все права защищены — см. LICENSE.
 #pragma once
 
 #include <cstdint>
 #include <string>
 
-/** Только newHeads: номер блока. Цены и разбор сделок не трогает.
+/*
+ * Номер свежего блока BSC по WebSocket (подписка newHeads): основной цикл
+ * main.cpp берёт его вместо запроса eth_blockNumber, пока узел жив. Нет
+ * живого узла — wsHeadsOk() ложно, и бот спрашивает номер по HTTP.
  *
- * Адреса по умолчанию заданы в ws_heads.cpp — здесь их нет намеренно,
- * чтобы список не разъезжался с кодом.
- * WHALE_WS_URL=url1,url2 — свой список (пусто = выключено).
+ * Узлы по умолчанию — в ws_heads_logic.h (DEFAULT_URLS);
+ * WHALE_WS_URL=url1,url2 — свой список (только wss://), пусто — выключено.
+ * Устройство — docs/ws-heads.md.
  */
 
-/** Поднять heads с дефолтами / env. */
-void startWsBsc();
-void stopWsBsc();
+void startWsBsc();  // поток слежения; повторный вызов при живом потоке ничего не делает
+void stopWsBsc();   // остановить и дождаться потока (не дольше ~1 с)
 
-bool wsHeadsOk();
-int64_t wsHeadsLatest();
-std::string wsHeadsActiveLabel();
-
+bool wsHeadsOk();                  // узел подтверждён и свежий блок был не позже 15 с назад
+int64_t wsHeadsLatest();           // лучший принятый номер блока (0 — ещё не было)
+std::string wsHeadsActiveLabel();  // адрес нынешнего узла без пути («—» — ещё не было)

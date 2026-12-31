@@ -24,6 +24,8 @@ SANITIZE=1 bash tests/run.sh       # под ASan и UBSan (так в CI)
 CXX=clang++ SANITIZE=1 bash tests/run.sh
 FULL=1 bash tests/run.sh           # ещё clang-tidy, фаззинг, покрытие 100 %, миллион человек
 python3 tools/mutate.py            # мутационная проверка оплаты (~30 минут)
+python3 tests/ws_heads_live_test.py   # номер блока по WebSocket вживую (нужен libcurl с WSS — Debian 13)
+python3 tools/mutate-ws-heads.py   # мутации ws_heads (живая часть — тоже Debian 13)
 ```
 
 CI (`.github/workflows/tests.yml`) гоняет всё это на каждый push: сборку
@@ -35,6 +37,7 @@ CI (`.github/workflows/tests.yml`) гоняет всё это на каждый 
 | Модуль | Спецификация |
 |---|---|
 | Оплата Премиума: звёзды Telegram и USD₮ в сети TON, выдача и окончание срока, ручная выдача `/grant` | [`docs/premium.md`](docs/premium.md) |
+| Номер свежего блока BSC по WebSocket (`ws_heads`): узлы, проверки узла, переход на запасной | [`docs/ws-heads.md`](docs/ws-heads.md) |
 
 Остальные файлы проходят ревизию по очереди, тем же порядком.
 

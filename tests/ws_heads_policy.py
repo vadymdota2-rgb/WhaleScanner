@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+# © 2026 Wallet Tracker. Все права защищены — см. LICENSE.
+"""Правила кода модуля ws_heads — то, что тест поведения не увидит:
+
+- корень проверки (WS_HEADS_TEST_CA) есть только в сборке живой проверки:
+  в боте (build.sh, сборка CI) его нет, а в коде он — внутри #ifdef;
+- только wss://, проверка сертификата и имени узла включена, протоколы —
+  только wss, адрес узла в журнал не пишется (в нём бывает ключ);
+- узлы по умолчанию — те, чьи условия проверены (OnFinality — нет);
+- пометка © в каждом файле модуля, договор с main.cpp — пять функций.
+
+    python3 tests/ws_heads_policy.py
+"""
+import os
+import re
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+FILES = ["ws_heads.cpp", "ws_heads.h", "ws_heads_logic.h", "tests/ws_heads_test.cpp", "tests/ws_heads_live.cpp",
+         "tests/ws_heads_live_test.py", "tests/ws_heads_policy.py", "tests/fuzz/ws_heads_fuzz.cpp", "tools/mutate-ws-heads.py",
+         "tools/coverage-ws-heads.sh"]
+
+
+def read(name: str) -> str:
+    with open(os.path.join(ROOT, name), encoding="utf-8") as f:
+        return f.read()
+
+
+def code(text: str) -> str:
+    """Текст C++ без комментариев // и /* */ (строки остаются)."""
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    return "\n".join(re.sub(r"(^|\s)//.*$", "", ln) for ln in text.split("\n"))
+
+
+class Policy(unittest.TestCase):
+    def test_copyright_in_every_file(self) -> None:
+        for f in FILES:
+            head = read(f).split("\n")[:3]
+            self.assertTrue(any("© 2026 Wallet Tracker" in ln for ln in head), f"{f}: нет пометки ©")
+
+    def test_test_root_only_in_test_build(self) -> None:
+        src = read("ws_heads.cpp")
+        blocks = re.findall(r"#ifdef WS_HEADS_TEST\n(.*?)#endif", src, flags=re.S)
+        self.assertEqual(len(blocks), 1)
+        self.assertIn("WS_HEADS_TEST_CA", blocks[0])
+        outside = re.sub(r"#ifdef WS_HEADS_TEST\n.*?#endif", "", src, flags=re.S)
+        self.assertNotIn("WS_HEADS_TEST_CA", outside)
+        self.assertNotIn("CURLOPT_CAINFO", outside)
+        for f in ("build.sh", ".github/workflows/tests.yml", "tests/run.sh"):
+            for ln in read(f).split("\n"):
+                if "whale_bot" in ln or "./*.cpp" in ln:
+                    self.assertNotIn("WS_HEADS_TEST", ln, f"{f}: сборка бота с корнем проверки")
+        for base, _, names in os.walk(os.path.join(ROOT, "deploy")):
+            for n in names:
+                with open(os.path.join(base, n), encoding="utf-8", errors="replace") as f:
+                    self.assertNotIn("WS_HEADS_TEST", f.read(), f"{n}: корень проверки в выкате")
+
+    def test_tls_and_protocol(self) -> None:
+        src = code(read("ws_heads.cpp"))
+        self.assertIn('curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "wss");', src)
+        self.assertIn("curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 1L);", src)
+        self.assertIn("curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 2L);", src)
+        self.assertNotRegex(src, r"VERIFY(PEER|HOST),\s*0")
+        self.assertNotIn("FOLLOWLOCATION", src)
+        self.assertNotIn("ws://", read("ws_heads_logic.h").split("DEFAULT_URLS")[1].split(";")[0])
+
+    def test_url_never_logged(self) -> None:
+        # В журнал — только hostOf(url): строки, где поток пишет в cout/cerr,
+        # не упоминают ни url, ни список адресов.
+        src = code(read("ws_heads.cpp"))
+        for stmt in re.findall(r"std::c(?:out|err)\s*<<.*?;", src, flags=re.S):
+            self.assertNotRegex(stmt, r"<<\s*(url|u|env|g_urls|list\.ok)\s*(<<|;|\[)", f"адрес узла в журнале: {stmt}")
+            self.assertNotIn("c_str()", stmt)
+
+    def test_default_nodes(self) -> None:
+        logic = read("ws_heads_logic.h")
+        m = re.search(r'DEFAULT_URLS = "([^"]+)"', logic)
+        self.assertIsNotNone(m)
+        self.assertEqual(m.group(1) if m else "", "wss://bsc-rpc.publicnode.com,wss://rpc-bsc.blockmachine.io")
+        for f in ("ws_heads.cpp", "ws_heads.h", "ws_heads_logic.h"):
+            self.assertNotIn("onfinality.io", code(read(f)), f"{f}: узел, чьи условия запрещают коммерческое использование")
+
+    def test_contract_with_main(self) -> None:
+        h = code(read("ws_heads.h"))
+        funcs = re.findall(r"^\s*[\w:<>]+\s+(\w+)\(\);", h, flags=re.M)
+        self.assertEqual(sorted(funcs), sorted(["startWsBsc", "stopWsBsc", "wsHeadsOk", "wsHeadsLatest", "wsHeadsActiveLabel"]))
+        main = read("main.cpp")
+        self.assertIn('#include "ws_heads.h"', main)
+        self.assertNotIn("ws_heads_logic.h", main)
+        self.assertNotIn("wsheads::", main)
+
+    def test_no_shared_globals(self) -> None:
+        # Модуль не зависит от running из main.cpp: остановка — только stopWsBsc.
+        src = code(read("ws_heads.cpp"))
+        self.assertNotIn("extern", src)
+        self.assertNotIn("running", src)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)

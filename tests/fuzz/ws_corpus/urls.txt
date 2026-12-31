@@ -1,0 +1,1 @@
+wss://bsc-rpc.publicnode.com,wss://rpc-bsc.blockmachine.io;ws://x wss://h:443/k?t=1

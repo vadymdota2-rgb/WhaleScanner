@@ -1,0 +1,345 @@
+// © 2026 Wallet Tracker. Все права защищены — см. LICENSE.
+// Правила ws_heads_logic.h без сети (tests/run.sh): разбор чисел и адресов,
+// сборка сообщений из кадров, сессия с узлом по шагам и часам, паузы между
+// попытками — примерами на каждой границе и тысячами случайных входов.
+//
+// Ошибка здесь стоит дорого в обе стороны: поверили узлу зря — бот
+// сканирует несуществующие или устаревшие блоки; не поверили живому — бот
+// зря спрашивает номер по HTTP.
+#include <cstdint>
+#include <cstdlib>
+#include <iostream>
+#include <random>
+#include <string>
+#include <vector>
+#include "../ws_heads_logic.h"
+
+using namespace wsheads;
+
+static int g_fail = 0;
+#define CHECK(cond) do { if (!(cond)) { ++g_fail; std::cerr << __FILE__ << ":" << __LINE__ << ": " #cond << std::endl; } } while (0)
+
+static std::string hex(int64_t v) {
+    static const char* d = "0123456789abcdef";
+    if (v == 0) return "0x0";
+    std::string s;
+    for (; v > 0; v /= 16) s.insert(s.begin(), d[v % 16]);
+    return "0x" + s;
+}
+
+static std::string head(const std::string& sub, int64_t num, int64_t ts) {
+    return R"({"jsonrpc":"2.0","method":"eth_subscription","params":{"subscription":")" + sub +
+           R"(","result":{"number":")" + hex(num) + R"(","timestamp":")" + hex(ts) + R"(","hash":"0xab"}}})";
+}
+
+// Сессия после обоих подтверждений (сеть 56, подписка «0xs1») в момент t.
+static Session ready(int64_t t, int64_t top = 0, int64_t topAt = 0) {
+    Session s(t, top, topAt);
+    CHECK(s.onMessage(R"({"jsonrpc":"2.0","id":2,"result":"0xs1"})", t) == Why::None);
+    CHECK(!s.ready());
+    CHECK(s.onMessage(R"({"jsonrpc":"2.0","id":1,"result":"0x38"})", t) == Why::None);
+    CHECK(s.ready());
+    return s;
+}
+
+static void numbers() {
+    CHECK(hexNum("0x0") == 0);
+    CHECK(hexNum("0x38") == 56);
+    CHECK(hexNum("0X1f") == 31);
+    CHECK(hexNum("0xABCdef") == 0xabcdef);
+    CHECK(hexNum("0x0000000000000a") == 10);
+    CHECK(hexNum("0xfffffffffffffff") == (int64_t{1} << 60) - 1);  // 15 знаков — предел
+    CHECK(!hexNum("0x1000000000000000"));                            // 16 — уже нет
+    for (const char* bad : {"", "0", "0x", "38", "x38", "1x10", "0y10", "00x1", "0x-1", "0x 1", "0x1 ", "0xg", "0xG",
+                            "0x/", "0x:", "0x@", "0x`", "0x1.5"})
+        CHECK(!hexNum(bad));
+    std::mt19937_64 rng(7);
+    for (int i = 0; i < 20000; ++i) {
+        const auto v = static_cast<int64_t>(rng() >> 4U);  // меньше 2^60
+        CHECK(hexNum(hex(v)) == v);
+    }
+}
+
+static void urls() {
+    CHECK(hostOf("wss://a.b/c?d") == "a.b");
+    CHECK(hostOf("wss://h:443/x") == "h:443");
+    CHECK(hostOf("wss://h?k=1") == "h");
+    CHECK(hostOf("wss://h#f") == "h");
+    CHECK(hostOf("wss://h") == "h");
+    CHECK(hostOf("wss://") == "");
+    CHECK(hostOf("ws://h") == "?");
+    CHECK(hostOf("https://h") == "?");
+    CHECK(hostOf("wss:/h") == "?");
+
+    for (const char* good : {"wss://bsc-rpc.publicnode.com", "wss://rpc-bsc.blockmachine.io", "wss://H0.example:8443/ws/KEY?x=1&y=%20",
+                             "wss://127.0.0.1:9/", "wss://a"})
+        CHECK(urlOk(good));
+    for (const char* bad : {"", "ws://h", "https://h", "wss://", "wss:///x", "wss://:443", "wss://h:", "wss://h:4a",
+                            "wss://h:1:2", "wss://u@h", "wss://h_1", "wss://h~1", "wss://h{", "wss://h`", "wss://h[", "wss://h/ a", "wss://h/\"", "wss://h/\\", "wss://h/\x7f",
+                            "wss://h/\x80", "wss://h/\t", "wss://h\n"})
+        CHECK(!urlOk(bad));
+    const std::string base = "wss://h/";
+    CHECK(urlOk(base + std::string(MAX_URL - base.size(), 'a')));
+    CHECK(!urlOk(base + std::string(MAX_URL - base.size() + 1, 'a')));
+
+    const UrlList l = parseUrls(" wss://a,wss://b;wss://a\twss://c\nws://d,,  ;wss://e\r");
+    CHECK((l.ok == std::vector<std::string>{"wss://a", "wss://b", "wss://c", "wss://e"}));
+    CHECK(l.dropped == 2);  // повтор и ws://
+    CHECK(parseUrls("").ok.empty() && parseUrls("").dropped == 0);
+    CHECK(parseUrls(" , ;").ok.empty() && parseUrls(" , ;").dropped == 0);
+    std::string many;
+    for (int i = 0; i < 10; ++i) many += "wss://n" + std::to_string(i) + ",";
+    const UrlList m = parseUrls(many);
+    CHECK(m.ok.size() == MAX_URLS && m.dropped == 2 && m.ok.back() == "wss://n7");
+    const UrlList def = parseUrls(DEFAULT_URLS);
+    CHECK(def.ok.size() == 2 && def.dropped == 0);
+    CHECK(hostOf(def.ok[0]) == "bsc-rpc.publicnode.com" && hostOf(def.ok[1]) == "rpc-bsc.blockmachine.io");
+}
+
+static void waits() {
+    CHECK(waitSec(0, 2) == 1);   // узел работал и замолчал — снова через секунду
+    CHECK(waitSec(-1, 2) == 1);
+    CHECK(waitSec(5, 0) == 1);
+    CHECK(waitSec(1, 2) == 1);   // первый круг — по секунде
+    CHECK(waitSec(2, 2) == 2);   // целый круг неудачный — 2 с
+    CHECK(waitSec(3, 2) == 2);
+    CHECK(waitSec(4, 2) == 4);
+    CHECK(waitSec(6, 2) == 8);
+    CHECK(waitSec(9, 2) == 16);
+    CHECK(waitSec(10, 2) == WAIT_MAX_SEC);
+    CHECK(waitSec(1, 1) == 2);
+    CHECK(waitSec(4, 1) == 16);
+    CHECK(waitSec(5, 1) == WAIT_MAX_SEC);
+    CHECK(waitSec(1 << 30, 1) == WAIT_MAX_SEC);
+    for (int f = 0; f < 200; ++f)
+        for (size_t n = 1; n < 9; ++n) {
+            CHECK(waitSec(f, n) >= 1 && waitSec(f, n) <= WAIT_MAX_SEC);
+            CHECK(waitSec(f + 1, n) >= waitSec(f, n) || f == 0);  // с неудачами пауза не короче
+        }
+}
+
+static void frames() {
+    using O = Assembler::Out;
+    Assembler a;
+    CHECK(a.feed(true, false, 0, "{}") == O::Message && a.take() == "{}");
+    CHECK(a.take().empty());
+    // Кадр кусками (left > 0), потом сообщение из трёх кадров (cont).
+    CHECK(a.feed(true, false, 3, "ab") == O::None);
+    CHECK(a.feed(true, false, 0, "cde") == O::Message && a.take() == "abcde");
+    CHECK(a.feed(true, true, 0, "1") == O::None);
+    CHECK(a.feed(true, true, 0, "2") == O::None);
+    CHECK(a.feed(true, false, 0, "3") == O::Message && a.take() == "123");
+    // Двоичное сообщение — мимо, и следующее текстовое цело.
+    CHECK(a.feed(false, true, 5, "xx") == O::None);
+    CHECK(a.feed(false, false, 0, "yy") == O::None);
+    CHECK(a.feed(true, false, 0, "ok") == O::Message && a.take() == "ok");
+    // Предел: ровно MAX_MESSAGE — можно, на байт больше — порча.
+    const std::string half(MAX_MESSAGE / 2, 'x');
+    CHECK(a.feed(true, true, 0, half) == O::None);
+    CHECK(a.feed(true, false, 0, half) == O::Message && a.take().size() == MAX_MESSAGE);
+    CHECK(a.feed(true, true, 0, half) == O::None);
+    CHECK(a.feed(true, false, 0, half + "y") == O::TooBig);
+    CHECK(a.take().empty());
+    CHECK(a.feed(true, false, 0, std::string(MAX_MESSAGE + 1, 'z')) == O::TooBig);
+    CHECK(a.feed(true, false, 0, "") == O::Message && a.take().empty());
+}
+
+static void texts() {
+    CHECK(std::string(whyText(Why::None)).empty());
+    const std::vector<Why> all = {Why::Rejected, Why::WrongChain, Why::Silent, Why::Stale, Why::Lagging,
+                                  Why::Future, Why::Jump, Why::TooBig, Why::Closed};
+    for (size_t i = 0; i < all.size(); ++i) {
+        CHECK(!std::string(whyText(all[i])).empty());
+        for (size_t k = 0; k < i; ++k) CHECK(std::string(whyText(all[i])) != whyText(all[k]));
+    }
+    CHECK(std::string(whyText(Why::Jump)) == "невозможный номер блока");
+}
+
+static void hello() {
+    // Молчит — через HELLO_SEC другой узел; ровно HELLO_SEC — ещё ждём.
+    Session s(100, 0, 0);
+    CHECK(s.onTick(100 + HELLO_SEC) == Why::None);
+    CHECK(s.onTick(101 + HELLO_SEC) == Why::Silent);
+    // Подтвердил только сеть — тоже молчит.
+    Session c(100, 0, 0);
+    CHECK(c.onMessage(R"({"id":1,"result":"0x38"})", 100) == Why::None);
+    CHECK(!c.ready() && c.onTick(106) == Why::Silent);
+    // Только подписку — тоже.
+    Session u(100, 0, 0);
+    CHECK(u.onMessage(R"({"id":2,"result":"0xs"})", 100) == Why::None);
+    CHECK(!u.ready() && u.onTick(106) == Why::Silent);
+    // Не та сеть.
+    Session w(0, 0, 0);
+    CHECK(w.onMessage(R"({"id":1,"result":"0x1"})", 0) == Why::WrongChain && w.note() == "сеть 1");
+    Session w2(0, 0, 0);
+    CHECK(w2.onMessage(R"({"id":1,"result":56})", 0) == Why::WrongChain && w2.note() == "ответ без номера сети");
+    Session w3(0, 0, 0);
+    CHECK(w3.onMessage(R"({"id":1,"result":"0xzz"})", 0) == Why::WrongChain);
+    // Подписка без номера, с номером-объектом, со слишком длинным.
+    for (const std::string& r : {std::string(R"("")"), std::string("{}"), std::string("7"),
+                                 "\"" + std::string(MAX_SUB_ID + 1, 's') + "\""}) {
+        Session x(0, 0, 0);
+        CHECK(x.onMessage(R"({"id":2,"result":)" + r + "}", 0) == Why::Rejected && x.note() == "ответ без номера подписки");
+    }
+    Session y(0, 0, 0);
+    CHECK(y.onMessage(R"({"id":2,"result":")" + std::string(MAX_SUB_ID, 's') + "\"}", 0) == Why::None);
+    // Чужой номер запроса и номер строкой — мимо.
+    Session z(0, 0, 0);
+    CHECK(z.onMessage(R"({"id":3,"result":"0x38"})", 0) == Why::None);
+    CHECK(z.onMessage(R"({"id":"1","result":"0x38"})", 0) == Why::None);
+    CHECK(z.onMessage(R"({"id":1.0,"result":"0x38"})", 0) == Why::None);
+    CHECK(z.onMessage(R"({"id":1})", 0) == Why::None);
+    CHECK(!z.ready());
+}
+
+static void refusals() {
+    Session s(0, 0, 0);
+    CHECK(s.onMessage(R"({"id":2,"error":{"code":-32029,"message":"Too Many Requests"}})", 0) == Why::Rejected);
+    CHECK(s.note() == "Too Many Requests");
+    Session t(0, 0, 0);
+    CHECK(t.onMessage(R"({"error":"нет"})", 0) == Why::Rejected && t.note() == "без текста");
+    Session u(0, 0, 0);
+    CHECK(u.onMessage(R"({"error":{"code":1}})", 0) == Why::Rejected && u.note() == "без текста");
+    Session v(0, 0, 0);
+    CHECK(v.onMessage(R"({"error":{"message":7}})", 0) == Why::Rejected && v.note() == "без текста");
+    // Управляющие знаки — пробелом, длина — до 160 байт: в журнал не пролезет чужая строка.
+    Session w(0, 0, 0);
+    CHECK(w.onMessage(R"({"error":{"message":"a\nb\u001b[31m)" + std::string(300, 'x') + "\"}}", 0) == Why::Rejected);
+    CHECK(w.note().rfind("a b [31m", 0) == 0 && w.note().find('\n') == std::string::npos && w.note().size() <= 160 + 3);
+    // «error»: null — не отказ (так пишут некоторые узлы в удачном ответе).
+    Session n(0, 0, 0);
+    CHECK(n.onMessage(R"({"id":1,"error":null,"result":"0x38"})", 0) == Why::None);
+    // Мусор — мимо, без исключений.
+    for (const char* junk : {"", "x", "[]", "1", "\"s\"", "null", "{", R"({"id":1,"result":)", "\xff\xfe"})
+        CHECK(n.onMessage(junk, 0) == Why::None);
+}
+
+static void blocks() {
+    const int64_t t = 1'800'000'000;
+    Session s = ready(t);
+    CHECK(s.blocks() == 0 && s.top() == 0);
+    CHECK(s.onMessage(head("0xs1", 500, t), t) == Why::None);
+    CHECK(s.blocks() == 1 && s.top() == 500);
+    // Номер ниже лучшего (узел чуть позади, повтор высоты) — живой узел, лучший не падает.
+    CHECK(s.onMessage(head("0xs1", 499, t), t + 1) == Why::None);
+    CHECK(s.blocks() == 2 && s.top() == 500);
+    // Чужая подписка, не тот метод, кривые поля — мимо.
+    const size_t before = s.blocks();
+    for (const std::string& m : {head("0xother", 501, t), head("", 501, t),
+                                 std::string(R"({"method":"eth_subscribe","params":{"subscription":"0xs1","result":{"number":"0x1f5","timestamp":"0x1"}}})"),
+                                 std::string(R"({"method":7,"params":{"subscription":"0xs1"}})"),
+                                 std::string(R"({"method":"eth_subscription","params":[1]})"),
+                                 std::string(R"({"method":"eth_subscription"})"),
+                                 std::string(R"({"params":{"subscription":"0xs1","result":{}}})"),
+                                 std::string(R"({"method":"eth_subscription","params":{"result":{"number":"0x1f5"}}})"),
+                                 std::string(R"({"method":"eth_subscription","params":{"subscription":"0xs1"}})"),
+                                 std::string(R"({"method":"eth_subscription","params":{"subscription":"0xs1","result":"0x1"}})"),
+                                 std::string(R"({"method":"eth_subscription","params":{"subscription":"0xs1","result":{"number":"0x1f5"}}})"),
+                                 std::string(R"({"method":"eth_subscription","params":{"subscription":"0xs1","result":{"timestamp":"0x1"}}})"),
+                                 std::string(R"({"method":"eth_subscription","params":{"subscription":"0xs1","result":{"number":501,"timestamp":"0x1"}}})"),
+                                 std::string(R"({"method":"eth_subscription","params":{"subscription":"0xs1","result":{"number":"0x1f5","timestamp":"1"}}})"),
+                                 head("0xs1", 0, t)})
+        CHECK(s.onMessage(m, t + 1) == Why::None);
+    CHECK(s.blocks() == before && s.top() == 500);
+    // До подтверждения сети блоки не считаются.
+    Session early(t, 0, 0);
+    CHECK(early.onMessage(R"({"id":2,"result":"0xs1"})", t) == Why::None);
+    CHECK(early.onMessage(head("0xs1", 9, t), t) == Why::None && early.blocks() == 0);
+}
+
+static void clocks() {
+    const int64_t t = 1'800'000'000;
+    // Метка блока: на FUTURE_SEC впереди — ещё верим, дальше — нет.
+    Session f = ready(t);
+    CHECK(f.onMessage(head("0xs1", 10, t + FUTURE_SEC), t) == Why::None && f.blocks() == 1);
+    CHECK(f.onMessage(head("0xs1", 11, t + FUTURE_SEC + 1), t) == Why::Future);
+    // Отставание: LAG_SEC — ещё свежий, дальше — узел отстал.
+    Session l = ready(t);
+    CHECK(l.onMessage(head("0xs1", 10, t - LAG_SEC), t) == Why::None && l.blocks() == 1);
+    CHECK(l.onMessage(head("0xs1", 11, t - LAG_SEC - 1), t) == Why::Lagging);
+    // Скачок номера от лучшего известного: JUMP_BASE + JUMP_PER_SEC в секунду.
+    Session j = ready(t, 1000, t - 10);
+    CHECK(j.onMessage(head("0xs1", 1000 + JUMP_BASE + JUMP_PER_SEC * 10, t), t) == Why::None);
+    Session j2 = ready(t, 1000, t - 10);
+    CHECK(j2.onMessage(head("0xs1", 1001 + JUMP_BASE + JUMP_PER_SEC * 10, t), t) == Why::Jump && j2.top() == 1000);
+    // Часы сервера отошли назад — прошедшее время не отрицательное.
+    Session j3 = ready(t, 1000, t + 50);
+    CHECK(j3.onMessage(head("0xs1", 1000 + JUMP_BASE, t), t) == Why::None);
+    Session j4 = ready(t, 1000, t + 50);
+    CHECK(j4.onMessage(head("0xs1", 1001 + JUMP_BASE, t), t) == Why::Jump);
+    // Лучшего ещё нет (запуск) — скачок не проверить, любой номер.
+    Session j5 = ready(t, 0, 0);
+    CHECK(j5.onMessage(head("0xs1", 90'000'000, t), t) == Why::None && j5.top() == 90'000'000);
+    // После принятого блока скачок считается от него.
+    CHECK(j5.onMessage(head("0xs1", 90'000'000 + JUMP_BASE + JUMP_PER_SEC * 2, t), t + 2) == Why::None);
+    CHECK(j5.onMessage(head("0xs1", 90'000'000 + JUMP_BASE * 2 + JUMP_PER_SEC * 2 + 11, t), t + 3) == Why::Jump);
+}
+
+static void stale() {
+    const int64_t t = 1000;
+    // Подтвердил в t+3: STALE_SEC на первый блок — от подтверждения.
+    Session s(t, 0, 0);
+    CHECK(s.onMessage(R"({"id":1,"result":"0x38"})", t) == Why::None);
+    CHECK(s.onMessage(R"({"id":2,"result":"0xs1"})", t + 3) == Why::None);
+    CHECK(s.onTick(t + 3 + STALE_SEC) == Why::None);
+    CHECK(s.onTick(t + 4 + STALE_SEC) == Why::Stale);
+    // Блок продлевает жизнь узла.
+    CHECK(s.onMessage(head("0xs1", 7, t + 10), t + 10) == Why::None);
+    CHECK(s.onTick(t + 10 + STALE_SEC) == Why::None);
+    CHECK(s.onTick(t + 11 + STALE_SEC) == Why::Stale);
+    // Повторное подтверждение не продлевает: без блоков узел мёртв.
+    CHECK(s.onMessage(R"({"id":2,"result":"0xs1"})", t + 20) == Why::None);
+    CHECK(s.onTick(t + 11 + STALE_SEC) == Why::Stale);
+    // Чужие блоки (не та подписка) тоже не продлевают.
+    Session u = ready(t);
+    CHECK(u.onMessage(head("0xs9", 7, t + 10), t + 10) == Why::None);
+    CHECK(u.onTick(t + 1 + STALE_SEC) == Why::Stale);
+}
+
+// Случайные сообщения: из настоящих — порча байтов, обрезка, склейка.
+// Никаких исключений; лучший номер не убывает; принятый блок — только свежий.
+static void props() {
+    std::mt19937_64 rng(31);
+    const int64_t t = 1'800'000'000;
+    const std::vector<std::string> seeds = {head("0xs1", 100, t), R"({"id":1,"result":"0x38"})", R"({"id":2,"result":"0xs1"})",
+                                            R"({"id":2,"error":{"message":"x"}})", head("0xs1", 101, t - 5)};
+    for (int round = 0; round < 3000; ++round) {
+        Session s = ready(t, static_cast<int64_t>(rng() % 200), t - static_cast<int64_t>(rng() % 100));
+        int64_t top = s.top();
+        for (int k = 0; k < 20; ++k) {
+            std::string m = seeds[rng() % seeds.size()];
+            switch (rng() % 4) {
+                case 0: m[rng() % m.size()] = static_cast<char>(rng() % 256); break;
+                case 1: m.resize(rng() % m.size()); break;
+                case 2: m += seeds[rng() % seeds.size()]; break;
+                default: break;
+            }
+            const uint64_t before = s.blocks();
+            const Why w = s.onMessage(m, t + k);
+            CHECK(s.top() >= top);
+            if (s.blocks() > before) CHECK(w == Why::None);
+            top = s.top();
+            if (w != Why::None) break;
+        }
+    }
+}
+
+int main() {
+    numbers();
+    urls();
+    waits();
+    frames();
+    texts();
+    hello();
+    refusals();
+    blocks();
+    clocks();
+    stale();
+    props();
+    if (g_fail) {
+        std::cerr << "ws_heads: провалов " << g_fail << std::endl;
+        return 1;
+    }
+    std::cout << "ws_heads: все проверки прошли" << std::endl;
+    return 0;
+}

@@ -1,4 +1,4 @@
-# Статический анализ файлов оплаты (tests/run.sh, CI). Остальной код бота
+# Статический анализ файлов оплаты и ws_heads (tests/run.sh, CI). Остальной код бота
 # пока не проверяется: правила включаются по файлу, когда он прошёл ревизию.
 # std::endl оставлен намеренно: под systemd stdout буферизуется блоками, и
 # без сброса строка о выдаче Премиума появилась бы в журнале с опозданием.
@@ -29,5 +29,5 @@ Checks: >
   -modernize-use-std-print,
   -performance-avoid-endl
 WarningsAsErrors: '*'
-HeaderFilterRegex: '(premium.*|safe_http)\.h$'
+HeaderFilterRegex: '(premium.*|safe_http|ws_heads.*)\.h$'
 FormatStyle: none
