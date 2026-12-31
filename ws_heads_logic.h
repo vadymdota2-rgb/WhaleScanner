@@ -47,6 +47,7 @@ inline constexpr size_t MAX_URLS = 8;
 inline constexpr size_t MAX_URL = 512;
 inline constexpr size_t MAX_SUB_ID = 128;     // номер подписки длиннее — не номер
 inline constexpr int WAIT_MAX_SEC = 30;
+inline constexpr int DRAIN_MAX = 256;         // кусков кадров за один разбор: потом — сроки и остановка
 
 // При входе узлу — два запроса сразу: какая сеть и подписка на блоки.
 // Ответы приходят в любом порядке: узнаём их по номеру запроса.
@@ -168,14 +169,17 @@ inline constexpr auto WHY_TEXT = std::to_array<const char*>({
     "узел отстал", "блок из будущего", "невозможный номер блока", "слишком большое сообщение", "соединение закрыто"});
 [[nodiscard]] inline const char* whyText(Why w) { return WHY_TEXT[static_cast<size_t>(w)]; }
 
-// Одна сессия с узлом. top/topAt — лучший известный номер блока и когда он
-// пришёл (с прошлых сессий): невозможный скачок номера считается от него.
+// Одна сессия с узлом. Время — двух видов: mono — монотонные секунды
+// (паузы и сроки: перевод часов сервера их не сдвигает), wall — настенные
+// секунды UTC (только чтобы сравнить с меткой времени блока). top/topAt —
+// лучший известный номер блока и когда (mono) он пришёл, с прошлых сессий:
+// невозможный скачок номера считается от него.
 class Session {
 public:
-    Session(int64_t now, int64_t top, int64_t topAt) : start_(now), top_(top), topAt_(topAt), aliveAt_(now) {}
+    Session(int64_t mono, int64_t top, int64_t topAt) : start_(mono), top_(top), topAt_(topAt), aliveAt_(mono) {}
 
     // Сообщение узла. Разбор — без исключений: мусор пропускается.
-    [[nodiscard]] Why onMessage(std::string_view msg, int64_t now) {
+    [[nodiscard]] Why onMessage(std::string_view msg, int64_t wall, int64_t mono) {
         const auto j = nlohmann::json::parse(msg, nullptr, false);
         if (!j.is_object()) return Why::None;
         if (const auto e = j.find("error"); e != j.end() && !e->is_null()) {
@@ -185,14 +189,14 @@ public:
         }
         const auto id = j.find("id");
         const auto res = j.find("result");
-        if (id != j.end() && id->is_number_integer() && res != j.end()) return answer(id->get<int64_t>(), *res, now);
-        return notice(j, now);
+        if (id != j.end() && id->is_number_integer() && res != j.end()) return answer(id->get<int64_t>(), *res, mono);
+        return notice(j, wall, mono);
     }
 
-    // Проверка по часам — между сообщениями.
-    [[nodiscard]] Why onTick(int64_t now) const {
-        if (!ready()) return now - start_ > HELLO_SEC ? Why::Silent : Why::None;
-        return now - aliveAt_ > STALE_SEC ? Why::Stale : Why::None;
+    // Проверка сроков — между сообщениями (mono).
+    [[nodiscard]] Why onTick(int64_t mono) const {
+        if (!ready()) return mono - start_ > HELLO_SEC ? Why::Silent : Why::None;
+        return mono - aliveAt_ > STALE_SEC ? Why::Stale : Why::None;
     }
 
     [[nodiscard]] bool ready() const { return chainOk_ && !sub_.empty(); }
@@ -201,7 +205,7 @@ public:
     [[nodiscard]] const std::string& note() const { return note_; }
 
 private:
-    Why answer(int64_t id, const nlohmann::json& res, int64_t now) {
+    Why answer(int64_t id, const nlohmann::json& res, int64_t mono) {
         if (id == ID_CHAIN) {
             const auto chain = res.is_string() ? hexNum(res.get<std::string>()) : std::nullopt;
             if (chain != CHAIN_BSC) {
@@ -219,13 +223,13 @@ private:
         }
         if (ready() && !readyOnce_) {
             readyOnce_ = true;
-            aliveAt_ = now;  // с подтверждения — STALE_SEC на первый блок
+            aliveAt_ = mono;  // с подтверждения — STALE_SEC на первый блок
         }
         return Why::None;
     }
 
     // Уведомление о блоке — только по нашей подписке и после подтверждения сети.
-    Why notice(const nlohmann::json& j, int64_t now) {
+    Why notice(const nlohmann::json& j, int64_t wall, int64_t mono) {
         const auto m = j.find("method");
         const auto p = j.find("params");
         if (!ready() || m == j.end() || *m != "eth_subscription" || p == j.end() || !p->is_object()) return Why::None;
@@ -235,14 +239,14 @@ private:
         const auto num = field(*head, "number");
         const auto ts = field(*head, "timestamp");
         if (!num || !ts || *num <= 0) return Why::None;
-        if (*ts > now + FUTURE_SEC) return Why::Future;
-        if (now - *ts > LAG_SEC) return Why::Lagging;
-        if (top_ > 0 && *num > top_ + JUMP_BASE + JUMP_PER_SEC * std::max<int64_t>(0, now - topAt_)) return Why::Jump;
+        if (*ts > wall + FUTURE_SEC) return Why::Future;
+        if (wall - *ts > LAG_SEC) return Why::Lagging;
+        if (top_ > 0 && *num > top_ + JUMP_BASE + JUMP_PER_SEC * std::max<int64_t>(0, mono - topAt_)) return Why::Jump;
         ++blocks_;
-        aliveAt_ = now;
+        aliveAt_ = mono;
         if (*num > top_) {
             top_ = *num;
-            topAt_ = now;
+            topAt_ = mono;
         }
         return Why::None;
     }
@@ -254,8 +258,8 @@ private:
 
     int64_t start_;
     int64_t top_;
-    int64_t topAt_;
-    int64_t aliveAt_;         // подтверждение подписки или последний свежий блок
+    int64_t topAt_;           // mono
+    int64_t aliveAt_;         // mono: подтверждение подписки или последний свежий блок
     bool readyOnce_ = false;
     uint64_t blocks_ = 0;
     bool chainOk_ = false;

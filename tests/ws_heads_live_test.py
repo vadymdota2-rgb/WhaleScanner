@@ -275,6 +275,13 @@ def closes(c: Conn, node: Node) -> None:
         # drops — тот же узел, но рвёт TCP без кадра закрытия
 
 
+def floods(c: Conn, node: Node) -> None:
+    """Сеть и подписку не подтверждает, шлёт мусор без пауз — сколько влезет."""
+    burst = frame(1, b'{"x":1}') * 4000
+    while not node.stop and not c.closed:
+        c.send(burst)
+
+
 def no_upgrade(c: Conn, node: Node) -> None:
     """Сценарий-метка: Node.one сам держит TLS и молчит на переход."""
 
@@ -365,7 +372,7 @@ class Live(unittest.TestCase):
     def cert(self, name: str = "good") -> tuple[str, str]:
         return f"{self.tmp}/{name}.crt", f"{self.tmp}/{name}.key"
 
-    def drive(self, urls: str | None, secs: float, ca: bool = True) -> tuple[list[tuple[int, int, int, str]], str, int]:
+    def drive(self, urls: str | None, secs: float, ca: bool = True, idle: bool = True) -> tuple[list[tuple[int, int, int, str]], str, int]:
         env = {**os.environ, "WS_HEADS_TEST_CA": self.cert()[0]} if ca else dict(os.environ)
         env.pop("WHALE_WS_URL", None)
         if urls is not None:
@@ -381,7 +388,8 @@ class Live(unittest.TestCase):
         # Холостого цикла нет: поток спит в poll, а не крутится (под
         # санитайзерами и покрытием всё медленнее — предел с запасом).
         cpu = (cpu1.ru_utime - cpu0.ru_utime) + (cpu1.ru_stime - cpu0.ru_stime)
-        self.assertLess(cpu, 0.35 * wall + 0.3, f"процессор занят {cpu:.2f} с из {wall:.2f} с — холостой цикл")
+        if idle:
+            self.assertLess(cpu, 0.35 * wall + 0.3, f"процессор занят {cpu:.2f} с из {wall:.2f} с — холостой цикл")
         rows, stop = [], -1
         for ln in r.stdout.splitlines():
             if ln.startswith("@ "):
@@ -471,6 +479,26 @@ class Live(unittest.TestCase):
         first = next(r[0] for r in rows if r[1])
         self.assertGreater(first, 5000, "молчащего узла ждут HELLO_SEC")
         self.assertTrue(rows[-1][1])
+
+    def test_flood_does_not_hold_the_thread(self) -> None:
+        # Узел шлёт мусор без пауз: разбор идёт порциями, между ними — сроки и
+        # остановка. Не подтвердил сеть за 5 с — другой узел.
+        nodes = [Node(floods, self.cert()), Node(honest(30), self.cert())]
+        try:
+            rows, log, _ = self.drive(",".join(n.url for n in nodes), 10, idle=False)
+        finally:
+            for n in nodes:
+                n.close()
+        self.assertIn(f"127.0.0.1:{nodes[0].port}: не подтвердил сеть и подписку", log)
+        first = next(r[0] for r in rows if r[1])
+        self.assertGreater(first, 4500)
+        self.assertLess(first, 9000)
+        # И остановка посреди потока мусора — не дольше 1,5 с (проверяет drive).
+        node = Node(floods, self.cert())
+        try:
+            self.drive(node.url, 2.5, idle=False)
+        finally:
+            node.close()
 
     def test_upgrade_never_answered(self) -> None:
         # TLS принят, на переход к WebSocket узел молчит: через 10 с — другой узел.

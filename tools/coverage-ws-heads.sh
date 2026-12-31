@@ -40,7 +40,7 @@ ALLOWED = {
         "без WHALE_WS_URL — узлы по умолчанию в интернете: проверка наружу не ходит",
     "const wsheads::UrlList list = wsheads::parseUrls(env != nullptr ? std::string_view(env) : wsheads::DEFAULT_URLS);":
         "то же",
-    "nowSec() - g_freshAt.load(std::memory_order_relaxed) <= wsheads::STALE_SEC;":
+    "monoSec() - g_freshAt.load(std::memory_order_relaxed) <= wsheads::STALE_SEC;":
         "страховка на случай зависшего потока: живой поток снимает g_live раньше",
 }
 s = json.load(open(sys.argv[1]))["data"][0]["files"][0]["summary"]
@@ -52,7 +52,12 @@ for k, title in (("lines", "строк"), ("functions", "функций")):
     bad |= c != n
 seen = set()
 for ln in open(sys.argv[2], encoding="utf-8"):
-    m = re.search(r"Branch \((\d+):\d+\): \[True: (\d+), False: (\d+)\]", ln)
+    # Счётчики llvm-cov бывают и «2.46M», «1.2k»: ноль — только ровно «0».
+    m = re.search(r"Branch \((\d+):\d+\): \[True: ([\d.]+[kMGT]?), False: ([\d.]+[kMGT]?)\]", ln)
+    if "Branch (" in ln and not m:
+        print(f"НЕ РАЗОБРАНА строка llvm-cov: {ln.strip()}")
+        bad = True
+        continue
     if not m or (m.group(2) != "0" and m.group(3) != "0"):
         continue
     line = src[int(m.group(1)) - 1].strip()

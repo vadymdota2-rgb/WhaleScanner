@@ -35,9 +35,9 @@ static std::string head(const std::string& sub, int64_t num, int64_t ts) {
 // Сессия после обоих подтверждений (сеть 56, подписка «0xs1») в момент t.
 static Session ready(int64_t t, int64_t top = 0, int64_t topAt = 0) {
     Session s(t, top, topAt);
-    CHECK(s.onMessage(R"({"jsonrpc":"2.0","id":2,"result":"0xs1"})", t) == Why::None);
+    CHECK(s.onMessage(R"({"jsonrpc":"2.0","id":2,"result":"0xs1"})", t, t) == Why::None);
     CHECK(!s.ready());
-    CHECK(s.onMessage(R"({"jsonrpc":"2.0","id":1,"result":"0x38"})", t) == Why::None);
+    CHECK(s.onMessage(R"({"jsonrpc":"2.0","id":1,"result":"0x38"})", t, t) == Why::None);
     CHECK(s.ready());
     return s;
 }
@@ -57,6 +57,7 @@ static void limits() {
     CHECK(MAX_URL == 512);
     CHECK(MAX_SUB_ID == 128);
     CHECK(WAIT_MAX_SEC == 30);
+    CHECK(DRAIN_MAX == 256);
     CHECK(ID_CHAIN == 1 && ID_SUB == 2);
     CHECK(ASK_CHAIN.find(R"("id":1,)") != std::string_view::npos && ASK_SUB.find(R"("id":2,)") != std::string_view::npos);
 }
@@ -187,66 +188,66 @@ static void hello() {
     CHECK(s.onTick(101 + HELLO_SEC) == Why::Silent);
     // Подтвердил только сеть — тоже молчит.
     Session c(100, 0, 0);
-    CHECK(c.onMessage(R"({"id":1,"result":"0x38"})", 100) == Why::None);
+    CHECK(c.onMessage(R"({"id":1,"result":"0x38"})", 100, 100) == Why::None);
     CHECK(!c.ready() && c.onTick(106) == Why::Silent);
     // Только подписку — тоже.
     Session u(100, 0, 0);
-    CHECK(u.onMessage(R"({"id":2,"result":"0xs"})", 100) == Why::None);
+    CHECK(u.onMessage(R"({"id":2,"result":"0xs"})", 100, 100) == Why::None);
     CHECK(!u.ready() && u.onTick(106) == Why::Silent);
     // Не та сеть.
     Session w(0, 0, 0);
-    CHECK(w.onMessage(R"({"id":1,"result":"0x1"})", 0) == Why::WrongChain && w.note() == "сеть 1");
+    CHECK(w.onMessage(R"({"id":1,"result":"0x1"})", 0, 0) == Why::WrongChain && w.note() == "сеть 1");
     Session w2(0, 0, 0);
-    CHECK(w2.onMessage(R"({"id":1,"result":56})", 0) == Why::WrongChain && w2.note() == "ответ без номера сети");
+    CHECK(w2.onMessage(R"({"id":1,"result":56})", 0, 0) == Why::WrongChain && w2.note() == "ответ без номера сети");
     Session w3(0, 0, 0);
-    CHECK(w3.onMessage(R"({"id":1,"result":"0xzz"})", 0) == Why::WrongChain);
+    CHECK(w3.onMessage(R"({"id":1,"result":"0xzz"})", 0, 0) == Why::WrongChain);
     // Подписка без номера, с номером-объектом, со слишком длинным.
     for (const std::string& r : {std::string(R"("")"), std::string("{}"), std::string("7"),
                                  "\"" + std::string(MAX_SUB_ID + 1, 's') + "\""}) {
         Session x(0, 0, 0);
-        CHECK(x.onMessage(R"({"id":2,"result":)" + r + "}", 0) == Why::Rejected && x.note() == "ответ без номера подписки");
+        CHECK(x.onMessage(R"({"id":2,"result":)" + r + "}", 0, 0) == Why::Rejected && x.note() == "ответ без номера подписки");
     }
     Session y(0, 0, 0);
-    CHECK(y.onMessage(R"({"id":2,"result":")" + std::string(MAX_SUB_ID, 's') + "\"}", 0) == Why::None);
+    CHECK(y.onMessage(R"({"id":2,"result":")" + std::string(MAX_SUB_ID, 's') + "\"}", 0, 0) == Why::None);
     // Чужой номер запроса и номер строкой — мимо.
     Session z(0, 0, 0);
-    CHECK(z.onMessage(R"({"id":3,"result":"0x38"})", 0) == Why::None);
-    CHECK(z.onMessage(R"({"id":"1","result":"0x38"})", 0) == Why::None);
-    CHECK(z.onMessage(R"({"id":1.0,"result":"0x38"})", 0) == Why::None);
-    CHECK(z.onMessage(R"({"id":1})", 0) == Why::None);
+    CHECK(z.onMessage(R"({"id":3,"result":"0x38"})", 0, 0) == Why::None);
+    CHECK(z.onMessage(R"({"id":"1","result":"0x38"})", 0, 0) == Why::None);
+    CHECK(z.onMessage(R"({"id":1.0,"result":"0x38"})", 0, 0) == Why::None);
+    CHECK(z.onMessage(R"({"id":1})", 0, 0) == Why::None);
     CHECK(!z.ready());
 }
 
 static void refusals() {
     Session s(0, 0, 0);
-    CHECK(s.onMessage(R"({"id":2,"error":{"code":-32029,"message":"Too Many Requests"}})", 0) == Why::Rejected);
+    CHECK(s.onMessage(R"({"id":2,"error":{"code":-32029,"message":"Too Many Requests"}})", 0, 0) == Why::Rejected);
     CHECK(s.note() == "Too Many Requests");
     Session t(0, 0, 0);
-    CHECK(t.onMessage(R"({"error":"нет"})", 0) == Why::Rejected && t.note() == "без текста");
+    CHECK(t.onMessage(R"({"error":"нет"})", 0, 0) == Why::Rejected && t.note() == "без текста");
     Session u(0, 0, 0);
-    CHECK(u.onMessage(R"({"error":{"code":1}})", 0) == Why::Rejected && u.note() == "без текста");
+    CHECK(u.onMessage(R"({"error":{"code":1}})", 0, 0) == Why::Rejected && u.note() == "без текста");
     Session v(0, 0, 0);
-    CHECK(v.onMessage(R"({"error":{"message":7}})", 0) == Why::Rejected && v.note() == "без текста");
+    CHECK(v.onMessage(R"({"error":{"message":7}})", 0, 0) == Why::Rejected && v.note() == "без текста");
     // Управляющие знаки — пробелом, длина — до 160 байт: в журнал не пролезет чужая строка.
     Session w(0, 0, 0);
-    CHECK(w.onMessage(R"({"error":{"message":"a\nb\u001b[31m)" + std::string(300, 'x') + "\"}}", 0) == Why::Rejected);
+    CHECK(w.onMessage(R"({"error":{"message":"a\nb\u001b[31m)" + std::string(300, 'x') + "\"}}", 0, 0) == Why::Rejected);
     CHECK(w.note().rfind("a b [31m", 0) == 0 && w.note().find('\n') == std::string::npos && w.note().size() <= 160 + 3);
     // «error»: null — не отказ (так пишут некоторые узлы в удачном ответе).
     Session n(0, 0, 0);
-    CHECK(n.onMessage(R"({"id":1,"error":null,"result":"0x38"})", 0) == Why::None);
+    CHECK(n.onMessage(R"({"id":1,"error":null,"result":"0x38"})", 0, 0) == Why::None);
     // Мусор — мимо, без исключений.
     for (const char* junk : {"", "x", "[]", "1", "\"s\"", "null", "{", R"({"id":1,"result":)", "\xff\xfe"})
-        CHECK(n.onMessage(junk, 0) == Why::None);
+        CHECK(n.onMessage(junk, 0, 0) == Why::None);
 }
 
 static void blocks() {
     const int64_t t = 1'800'000'000;
     Session s = ready(t);
     CHECK(s.blocks() == 0 && s.top() == 0);
-    CHECK(s.onMessage(head("0xs1", 500, t), t) == Why::None);
+    CHECK(s.onMessage(head("0xs1", 500, t), t, t) == Why::None);
     CHECK(s.blocks() == 1 && s.top() == 500);
     // Номер ниже лучшего (узел чуть позади, повтор высоты) — живой узел, лучший не падает.
-    CHECK(s.onMessage(head("0xs1", 499, t), t + 1) == Why::None);
+    CHECK(s.onMessage(head("0xs1", 499, t), t + 1, t + 1) == Why::None);
     CHECK(s.blocks() == 2 && s.top() == 500);
     // Чужая подписка, не тот метод, кривые поля — мимо.
     const size_t before = s.blocks();
@@ -264,74 +265,111 @@ static void blocks() {
                                  std::string(R"({"method":"eth_subscription","params":{"subscription":"0xs1","result":{"number":501,"timestamp":"0x1"}}})"),
                                  std::string(R"({"method":"eth_subscription","params":{"subscription":"0xs1","result":{"number":"0x1f5","timestamp":"1"}}})"),
                                  head("0xs1", 0, t)})
-        CHECK(s.onMessage(m, t + 1) == Why::None);
+        CHECK(s.onMessage(m, t + 1, t + 1) == Why::None);
     CHECK(s.blocks() == before && s.top() == 500);
     // До подтверждения сети блоки не считаются.
     Session early(t, 0, 0);
-    CHECK(early.onMessage(R"({"id":2,"result":"0xs1"})", t) == Why::None);
-    CHECK(early.onMessage(head("0xs1", 9, t), t) == Why::None && early.blocks() == 0);
+    CHECK(early.onMessage(R"({"id":2,"result":"0xs1"})", t, t) == Why::None);
+    CHECK(early.onMessage(head("0xs1", 9, t), t, t) == Why::None && early.blocks() == 0);
 }
 
 static void clocks() {
     const int64_t t = 1'800'000'000;
     // Метка блока: на FUTURE_SEC впереди — ещё верим, дальше — нет.
     Session f = ready(t);
-    CHECK(f.onMessage(head("0xs1", 10, t + FUTURE_SEC), t) == Why::None && f.blocks() == 1);
-    CHECK(f.onMessage(head("0xs1", 11, t + FUTURE_SEC + 1), t) == Why::Future);
+    CHECK(f.onMessage(head("0xs1", 10, t + FUTURE_SEC), t, t) == Why::None && f.blocks() == 1);
+    CHECK(f.onMessage(head("0xs1", 11, t + FUTURE_SEC + 1), t, t) == Why::Future);
     // Отставание: LAG_SEC — ещё свежий, дальше — узел отстал.
     Session l = ready(t);
-    CHECK(l.onMessage(head("0xs1", 10, t - LAG_SEC), t) == Why::None && l.blocks() == 1);
-    CHECK(l.onMessage(head("0xs1", 11, t - LAG_SEC - 1), t) == Why::Lagging);
+    CHECK(l.onMessage(head("0xs1", 10, t - LAG_SEC), t, t) == Why::None && l.blocks() == 1);
+    CHECK(l.onMessage(head("0xs1", 11, t - LAG_SEC - 1), t, t) == Why::Lagging);
     // Скачок номера от лучшего известного: JUMP_BASE + JUMP_PER_SEC в секунду.
     Session j = ready(t, 1000, t - 10);
-    CHECK(j.onMessage(head("0xs1", 1000 + JUMP_BASE + JUMP_PER_SEC * 10, t), t) == Why::None);
+    CHECK(j.onMessage(head("0xs1", 1000 + JUMP_BASE + JUMP_PER_SEC * 10, t), t, t) == Why::None);
     Session j2 = ready(t, 1000, t - 10);
-    CHECK(j2.onMessage(head("0xs1", 1001 + JUMP_BASE + JUMP_PER_SEC * 10, t), t) == Why::Jump && j2.top() == 1000);
+    CHECK(j2.onMessage(head("0xs1", 1001 + JUMP_BASE + JUMP_PER_SEC * 10, t), t, t) == Why::Jump && j2.top() == 1000);
     // Часы сервера отошли назад — прошедшее время не отрицательное.
     Session j3 = ready(t, 1000, t + 50);
-    CHECK(j3.onMessage(head("0xs1", 1000 + JUMP_BASE, t), t) == Why::None);
+    CHECK(j3.onMessage(head("0xs1", 1000 + JUMP_BASE, t), t, t) == Why::None);
     Session j4 = ready(t, 1000, t + 50);
-    CHECK(j4.onMessage(head("0xs1", 1001 + JUMP_BASE, t), t) == Why::Jump);
+    CHECK(j4.onMessage(head("0xs1", 1001 + JUMP_BASE, t), t, t) == Why::Jump);
     // Лучшего ещё нет (запуск) — скачок не проверить, любой номер (и при
     // недавнем времени лучшего).
     Session j6 = ready(t, 0, t);
-    CHECK(j6.onMessage(head("0xs1", 90'000'000, t), t) == Why::None && j6.top() == 90'000'000);
+    CHECK(j6.onMessage(head("0xs1", 90'000'000, t), t, t) == Why::None && j6.top() == 90'000'000);
     // Тот же номер, что лучший, не сдвигает время лучшего: запас на скачок — от первого.
     Session j7 = ready(t, 1000, t - 10);
-    CHECK(j7.onMessage(head("0xs1", 1000, t), t) == Why::None && j7.top() == 1000);
-    CHECK(j7.onMessage(head("0xs1", 1000 + JUMP_BASE + JUMP_PER_SEC * 10, t), t) == Why::None);
+    CHECK(j7.onMessage(head("0xs1", 1000, t), t, t) == Why::None && j7.top() == 1000);
+    CHECK(j7.onMessage(head("0xs1", 1000 + JUMP_BASE + JUMP_PER_SEC * 10, t), t, t) == Why::None);
     // Лучший — 1: проверка уже есть.
     Session j8 = ready(t, 1, t);
-    CHECK(j8.onMessage(head("0xs1", 2 + JUMP_BASE, t), t) == Why::Jump);
+    CHECK(j8.onMessage(head("0xs1", 2 + JUMP_BASE, t), t, t) == Why::Jump);
     // Блок номер 1 — настоящий номер.
     Session one = ready(t);
-    CHECK(one.onMessage(head("0xs1", 1, t), t) == Why::None && one.blocks() == 1 && one.top() == 1);
+    CHECK(one.onMessage(head("0xs1", 1, t), t, t) == Why::None && one.blocks() == 1 && one.top() == 1);
     Session j5 = ready(t, 0, 0);
-    CHECK(j5.onMessage(head("0xs1", 90'000'000, t), t) == Why::None && j5.top() == 90'000'000);
+    CHECK(j5.onMessage(head("0xs1", 90'000'000, t), t, t) == Why::None && j5.top() == 90'000'000);
     // После принятого блока скачок считается от него.
-    CHECK(j5.onMessage(head("0xs1", 90'000'000 + JUMP_BASE + JUMP_PER_SEC * 2, t), t + 2) == Why::None);
-    CHECK(j5.onMessage(head("0xs1", 90'000'000 + JUMP_BASE * 2 + JUMP_PER_SEC * 2 + 11, t), t + 3) == Why::Jump);
+    CHECK(j5.onMessage(head("0xs1", 90'000'000 + JUMP_BASE + JUMP_PER_SEC * 2, t), t + 2, t + 2) == Why::None);
+    CHECK(j5.onMessage(head("0xs1", 90'000'000 + JUMP_BASE * 2 + JUMP_PER_SEC * 2 + 11, t), t + 3, t + 3) == Why::Jump);
 }
 
 static void stale() {
     const int64_t t = 1000;
     // Подтвердил в t+3: STALE_SEC на первый блок — от подтверждения.
     Session s(t, 0, 0);
-    CHECK(s.onMessage(R"({"id":1,"result":"0x38"})", t) == Why::None);
-    CHECK(s.onMessage(R"({"id":2,"result":"0xs1"})", t + 3) == Why::None);
+    CHECK(s.onMessage(R"({"id":1,"result":"0x38"})", t, t) == Why::None);
+    CHECK(s.onMessage(R"({"id":2,"result":"0xs1"})", t + 3, t + 3) == Why::None);
     CHECK(s.onTick(t + 3 + STALE_SEC) == Why::None);
     CHECK(s.onTick(t + 4 + STALE_SEC) == Why::Stale);
     // Блок продлевает жизнь узла.
-    CHECK(s.onMessage(head("0xs1", 7, t + 10), t + 10) == Why::None);
+    CHECK(s.onMessage(head("0xs1", 7, t + 10), t + 10, t + 10) == Why::None);
     CHECK(s.onTick(t + 10 + STALE_SEC) == Why::None);
     CHECK(s.onTick(t + 11 + STALE_SEC) == Why::Stale);
     // Повторное подтверждение не продлевает: без блоков узел мёртв.
-    CHECK(s.onMessage(R"({"id":2,"result":"0xs1"})", t + 20) == Why::None);
+    CHECK(s.onMessage(R"({"id":2,"result":"0xs1"})", t + 20, t + 20) == Why::None);
     CHECK(s.onTick(t + 11 + STALE_SEC) == Why::Stale);
     // Чужие блоки (не та подписка) тоже не продлевают.
     Session u = ready(t);
-    CHECK(u.onMessage(head("0xs9", 7, t + 10), t + 10) == Why::None);
+    CHECK(u.onMessage(head("0xs9", 7, t + 10), t + 10, t + 10) == Why::None);
     CHECK(u.onTick(t + 1 + STALE_SEC) == Why::Stale);
+}
+
+// Два вида времени: метку блока сравнивают с настенными часами (wall), сроки
+// и скачок номера считают по монотонным (mono). Перевод часов сервера сроки
+// не сдвигает.
+static void twoClocks() {
+    const int64_t wall = 1'800'000'000;
+    // mono — секунды с запуска (маленькие): блок со свежей настенной меткой принят.
+    Session s(100, 0, 0);
+    CHECK(s.onMessage(R"({"id":1,"result":"0x38"})", wall, 100) == Why::None);
+    CHECK(s.onMessage(R"({"id":2,"result":"0xs1"})", wall, 100) == Why::None);
+    CHECK(s.onMessage(head("0xs1", 50, wall), wall, 101) == Why::None && s.blocks() == 1);
+    // Настенные часы ушли на час назад — метка блока «из будущего» по ним…
+    CHECK(s.onMessage(head("0xs1", 51, wall), wall - 3600, 102) == Why::Future);
+    // …а на час вперёд — блок «отстал»; сроки при этом — только по mono.
+    Session l(100, 0, 0);
+    CHECK(l.onMessage(R"({"id":1,"result":"0x38"})", wall, 100) == Why::None);
+    CHECK(l.onMessage(R"({"id":2,"result":"0xs1"})", wall, 100) == Why::None);
+    CHECK(l.onMessage(head("0xs1", 50, wall), wall + 3600, 101) == Why::Lagging);
+    // Молчание — по mono: настенные часы в onTick не участвуют вовсе.
+    Session q(100, 0, 0);
+    CHECK(q.onMessage(R"({"id":1,"result":"0x38"})", wall, 100) == Why::None);
+    CHECK(q.onMessage(R"({"id":2,"result":"0xs1"})", wall, 100) == Why::None);
+    CHECK(q.onMessage(head("0xs1", 50, wall), wall, 101) == Why::None);
+    CHECK(q.onTick(101 + STALE_SEC) == Why::None);
+    CHECK(q.onTick(102 + STALE_SEC) == Why::Stale);
+    CHECK(q.onTick(100 + HELLO_SEC) == Why::None);
+    // Скачок номера — по mono: запас растёт с монотонными секундами.
+    Session j(500, 1000, 490);
+    CHECK(j.onMessage(R"({"id":1,"result":"0x38"})", wall, 500) == Why::None);
+    CHECK(j.onMessage(R"({"id":2,"result":"0xs1"})", wall, 500) == Why::None);
+    CHECK(j.onMessage(head("0xs1", 1000 + JUMP_BASE + JUMP_PER_SEC * 10, wall), wall, 500) == Why::None);
+    Session j2(500, 1000, 490);
+    CHECK(j2.onMessage(R"({"id":1,"result":"0x38"})", wall, 500) == Why::None);
+    CHECK(j2.onMessage(R"({"id":2,"result":"0xs1"})", wall, 500) == Why::None);
+    // (по настенным часам запас был бы огромным: от 490 «секунд» до 1,8 млрд)
+    CHECK(j2.onMessage(head("0xs1", 1001 + JUMP_BASE + JUMP_PER_SEC * 10, wall), wall, 500) == Why::Jump);
 }
 
 // Случайные сообщения: из настоящих — порча байтов, обрезка, склейка.
@@ -353,7 +391,7 @@ static void props() {
                 default: break;
             }
             const uint64_t before = s.blocks();
-            const Why w = s.onMessage(m, t + k);
+            const Why w = s.onMessage(m, t + k, t + k);
             CHECK(s.top() >= top);
             if (s.blocks() > before) CHECK(w == Why::None);
             top = s.top();
@@ -374,6 +412,7 @@ int main() {
     blocks();
     clocks();
     stale();
+    twoClocks();
     props();
     if (g_fail) {
         std::cerr << "ws_heads: провалов " << g_fail << std::endl;

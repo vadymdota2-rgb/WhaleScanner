@@ -92,6 +92,15 @@ class Policy(unittest.TestCase):
         self.assertNotIn("ws_heads_logic.h", main)
         self.assertNotIn("wsheads::", main)
 
+    def test_clocks(self) -> None:
+        # Настенные часы — только чтобы сравнить с меткой блока: сроки и паузы —
+        # по монотонным (перевод часов сервера их не сдвигает).
+        src = code(read("ws_heads.cpp"))
+        self.assertEqual(src.count("time(nullptr)"), 1)
+        self.assertEqual(src.count("wallSec()"), 2, "wallSec — определение и одно место: onMessage")
+        self.assertIn("s.onMessage(asm_.take(), wallSec(), monoSec())", src)
+        self.assertNotIn("system_clock", src)
+
     def test_no_shared_globals(self) -> None:
         # Модуль не зависит от running из main.cpp: остановка — только stopWsBsc.
         src = code(read("ws_heads.cpp"))

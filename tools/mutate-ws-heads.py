@@ -42,12 +42,13 @@ TIMING = "время ожидания: поведение то же, тесты 
 EQUIV: dict = {
     ("ws_heads.cpp", "constexpr int POLL_MS = 500;           // ожидание данных узла: заодно и шаг проверки часов и остановки", "500→501@24"): TIMING,
     ("ws_heads.cpp", "constexpr long HANDSHAKE_SEC = 10;     // TCP, TLS и переход на WebSocket — не дольше", "10→11@31"): TIMING,
-    ("ws_heads.cpp", "std::atomic<int64_t> g_headAt{0};      // когда он пришёл", "0→1@30"):
+    ("ws_heads.cpp", "std::atomic<int64_t> g_headAt{0};      // когда он пришёл (mono)", "0→1@30"):
         "время лучшего блока нужно правилу скачка только при номере больше нуля, а он тогда уже записан вместе со временем",
-    ("ws_heads.cpp", "std::atomic<int64_t> g_freshAt{0};     // когда пришёл последний свежий блок (любой, не только новый лучший)", "0→1@31"):
+    ("ws_heads.cpp", "std::atomic<int64_t> g_freshAt{0};     // когда пришёл последний свежий блок, любой (mono)", "0→1@31"):
         "до первого блока g_live ложно — время свежести не читается",
     ("ws_heads.cpp", "std::atomic<bool> g_live{false};       // сессия с узлом идёт и узел подтверждён", "false→true@25"):
-        "до первого блока g_freshAt = 0: wsHeadsOk всё равно ложно (вторая проверка — свежесть)",
+        "до первого блока g_freshAt = 0, а монотонные часы идут с загрузки системы: wsHeadsOk ложно и по свежести "
+        "(в первые 15 с после загрузки — истинно, но номер 0, и main.cpp всё равно спрашивает HTTP)",
     ("ws_heads.cpp", "std::atomic<bool> g_stop{false};", "false→true@25"):
         "startWsBsc сбрасывает флаг перед запуском потока",
     ("ws_heads.cpp", "return g_stop.load(std::memory_order_relaxed) ? 1 : 0;", "1→2@48"):
@@ -61,7 +62,7 @@ EQUIV: dict = {
         "кадр в 60–90 байт libcurl берёт целиком: ответ OK и «ушло всё» всегда вместе",
     ("ws_heads.cpp", "std::array<char, size_t{16} << 10U> buf{};  // 16 КБ за раз", "16→17@24"):
         "размер куска чтения: сборщик склеивает куски любого размера",
-    ("ws_heads.cpp", "std::array<char, size_t{16} << 10U> buf{};  // 16 КБ за раз ⏎ for (;;) { ⏎ size_t n = 0;", "0→1@11"):
+    ("ws_heads.cpp", "std::array<char, size_t{16} << 10U> buf{};  // 16 КБ за раз ⏎ for (int i = 0; i < wsheads::DRAIN_MAX; ++i) { ⏎ size_t n = 0;", "0→1@11"):
         "начальное значение перезаписывает curl_ws_recv",
     ("ws_heads.cpp", "if (rc != CURLE_OK || meta == nullptr || (meta->flags & CURLWS_CLOSE) != 0) return wsheads::Why::Closed;", " || → && @18"):
         "при ответе OK libcurl всегда даёт описание кадра (meta не пусто): левая часть решает одна",
@@ -74,7 +75,11 @@ EQUIV: dict = {
     ("ws_heads_logic.h", "if (fails <= 0 || n == 0) return 1;", " <= → < @9"):
         "при fails = 0 ниже выходит 1 << 0 = 1 — тот же ответ",
     ("ws_heads.cpp", "for (int i = 0; i < wait * 1000 / POLL_MS && !g_stop.load(std::memory_order_relaxed); ++i)", "1000→1001@27"): TIMING,
-    ("ws_heads.cpp", "nowSec() - g_freshAt.load(std::memory_order_relaxed) <= wsheads::STALE_SEC;", " <= → < @52"):
+    ("ws_heads.cpp", "for (int i = 0; i < wsheads::DRAIN_MAX; ++i) {", " < → <= @17"):
+        "кусков за один разбор на один больше — разбор так же порциями",
+    ("ws_heads.cpp", "for (int i = 0; i < wsheads::DRAIN_MAX; ++i) {", "0→1@13"):
+        "кусков за один разбор на один меньше — разбор так же порциями",
+    ("ws_heads.cpp", "monoSec() - g_freshAt.load(std::memory_order_relaxed) <= wsheads::STALE_SEC;", " <= → < @53"):
         "граница в одну секунду: сессия сама кончается раньше (STALE_SEC без блоков — Stale)",
     ("ws_heads.cpp", 'return g_active < g_urls.size() ? wsheads::hostOf(g_urls[g_active]) : "—";', " < → <= @15"):
         "g_active — либо номер узла из списка, либо SIZE_MAX: равным размеру списка он не бывает",

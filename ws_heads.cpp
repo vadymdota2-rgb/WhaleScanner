@@ -29,8 +29,8 @@ constexpr int POLL_MS = 500;           // ожидание данных узла
 constexpr long HANDSHAKE_SEC = 10;     // TCP, TLS и переход на WebSocket — не дольше
 
 std::atomic<int64_t> g_head{0};        // лучший принятый номер блока
-std::atomic<int64_t> g_headAt{0};      // когда он пришёл
-std::atomic<int64_t> g_freshAt{0};     // когда пришёл последний свежий блок (любой, не только новый лучший)
+std::atomic<int64_t> g_headAt{0};      // когда он пришёл (mono)
+std::atomic<int64_t> g_freshAt{0};     // когда пришёл последний свежий блок, любой (mono)
 std::atomic<bool> g_live{false};       // сессия с узлом идёт и узел подтверждён
 std::atomic<bool> g_stop{false};
 std::thread g_thread;
@@ -39,7 +39,13 @@ std::mutex g_mu;                       // список узлов и номер 
 std::vector<std::string> g_urls;
 size_t g_active = SIZE_MAX;
 
-int64_t nowSec() { return int64_t{time(nullptr)}; }
+// Настенные секунды UTC — только чтобы сравнить с меткой времени блока.
+int64_t wallSec() { return int64_t{time(nullptr)}; }
+// Монотонные секунды — для сроков и пауз: перевод часов сервера (NTP,
+// перенос машины) их не сдвигает.
+int64_t monoSec() {
+    return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 // Пока идёт соединение (до HANDSHAKE_SEC), остановка бота его прерывает.
 int onProgress(void* /*user*/, curl_off_t /*dlTotal*/, curl_off_t /*dlNow*/, curl_off_t /*ulTotal*/, curl_off_t /*ulNow*/) {
@@ -62,10 +68,12 @@ bool sendText(CURL* c, std::string_view text) {
     return curl_ws_send(c, text.data(), text.size(), &sent, 0, CURLWS_TEXT) == CURLE_OK && sent == text.size();
 }
 
-// Всё, что узел уже прислал, — в правила. PING libcurl отвечает сам.
+// То, что узел уже прислал, — в правила. PING libcurl отвечает сам. Не
+// больше DRAIN_MAX кусков за раз: узел, который шлёт без пауз, не отнимет у
+// потока сроки (молчание, нет блоков) и остановку.
 wsheads::Why drain(CURL* c, wsheads::Assembler& asm_, wsheads::Session& s) {
     std::array<char, size_t{16} << 10U> buf{};  // 16 КБ за раз
-    for (;;) {
+    for (int i = 0; i < wsheads::DRAIN_MAX; ++i) {
         size_t n = 0;
         const curl_ws_frame* meta = nullptr;
         const CURLcode rc = curl_ws_recv(c, buf.data(), buf.size(), &n, &meta);
@@ -77,17 +85,18 @@ wsheads::Why drain(CURL* c, wsheads::Assembler& asm_, wsheads::Session& s) {
         const auto out = asm_.feed(text, cont, static_cast<uint64_t>(meta->bytesleft), std::string_view(buf.data(), n));
         if (out == wsheads::Assembler::Out::TooBig) return wsheads::Why::TooBig;
         if (out == wsheads::Assembler::Out::Message) {
-            const auto why = s.onMessage(asm_.take(), nowSec());
+            const auto why = s.onMessage(asm_.take(), wallSec(), monoSec());
             if (why != wsheads::Why::None) return why;
         }
     }
+    return wsheads::Why::None;
 }
 
 // Свежие блоки сессии — наружу, для main.cpp.
 void publish(const wsheads::Session& s, uint64_t& seen) {
     if (s.blocks() == seen) return;
     seen = s.blocks();
-    const int64_t now = nowSec();
+    const int64_t now = monoSec();
     if (s.top() > g_head.load(std::memory_order_relaxed)) {
         g_head.store(s.top(), std::memory_order_relaxed);
         g_headAt.store(now, std::memory_order_relaxed);
@@ -129,7 +138,7 @@ uint64_t session(const std::string& url, size_t idx) {
         const std::lock_guard<std::mutex> l(g_mu);
         g_active = idx;
     }
-    wsheads::Session s(nowSec(), g_head.load(std::memory_order_relaxed), g_headAt.load(std::memory_order_relaxed));
+    wsheads::Session s(monoSec(), g_head.load(std::memory_order_relaxed), g_headAt.load(std::memory_order_relaxed));
     wsheads::Assembler asm_;
     wsheads::Why why = wsheads::Why::Closed;
     uint64_t seen = 0;
@@ -139,7 +148,7 @@ uint64_t session(const std::string& url, size_t idx) {
         while (why == wsheads::Why::None && !g_stop.load(std::memory_order_relaxed)) {
             why = drain(c, asm_, s);
             publish(s, seen);
-            if (why == wsheads::Why::None) why = s.onTick(nowSec());
+            if (why == wsheads::Why::None) why = s.onTick(monoSec());
             if (why == wsheads::Why::None) waitData(c, POLL_MS);
         }
     }
@@ -204,7 +213,7 @@ void stopWsBsc() {
 
 bool wsHeadsOk() {
     return g_live.load(std::memory_order_relaxed) &&
-           nowSec() - g_freshAt.load(std::memory_order_relaxed) <= wsheads::STALE_SEC;
+           monoSec() - g_freshAt.load(std::memory_order_relaxed) <= wsheads::STALE_SEC;
 }
 
 int64_t wsHeadsLatest() { return g_head.load(std::memory_order_relaxed); }

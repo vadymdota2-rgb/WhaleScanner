@@ -46,14 +46,14 @@ void addresses(std::string_view s) {
 void session(std::string_view data) {
     const int64_t t = 1'800'000'000;
     wsheads::Session s(t, 1000, t - 10);
-    (void)s.onMessage(R"({"id":1,"result":"0x38"})", t);
-    (void)s.onMessage(R"({"id":2,"result":"0xs1"})", t);
+    (void)s.onMessage(R"({"id":1,"result":"0x38"})", t, t);
+    (void)s.onMessage(R"({"id":2,"result":"0xs1"})", t, t);
     int64_t top = s.top();
     size_t i = 0;
     while (i < data.size()) {
         const size_t j = std::min(data.find('\n', i), data.size());
         const uint64_t before = s.blocks();
-        const wsheads::Why w = s.onMessage(data.substr(i, j - i), t + static_cast<int64_t>(i % 30));
+        const wsheads::Why w = s.onMessage(data.substr(i, j - i), t + static_cast<int64_t>(i % 30), t + static_cast<int64_t>(i % 30));
         require(s.top() >= top, "лучший номер не убывает");
         require(s.blocks() == before || w == wsheads::Why::None, "принятый блок не кончает сессию");
         for (const char c : s.note()) require(static_cast<unsigned char>(c) >= 0x20U && c != 0x7F, "пометка без управляющих знаков");
