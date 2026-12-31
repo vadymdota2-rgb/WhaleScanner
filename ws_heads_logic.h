@@ -61,12 +61,10 @@ inline constexpr std::string_view ASK_SUB = R"({"jsonrpc":"2.0","id":2,"method":
     if (s.size() < 3 || s.size() > 17 || s[0] != '0' || (s[1] != 'x' && s[1] != 'X')) return std::nullopt;
     int64_t v = 0;
     for (const char c : s.substr(2)) {
-        int d = 0;
-        if (c >= '0' && c <= '9') d = c - '0';
-        else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
-        else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+        const char l = static_cast<char>(c | 0x20);  // A–F → a–f; цифры не меняются
+        if (c >= '0' && c <= '9') v = v * 16 + (c - '0');
+        else if (l >= 'a' && l <= 'f') v = v * 16 + (l - 'a' + 10);
         else return std::nullopt;
-        v = v * 16 + d;
     }
     return v;
 }
@@ -121,6 +119,9 @@ struct UrlList {
     return out;
 }
 
+// Неудач подряд после сессии: был хоть один свежий блок — счёт с нуля.
+[[nodiscard]] inline int failsAfter(int fails, uint64_t blocks) { return blocks > 0 ? 0 : fails + 1; }
+
 // Пауза перед следующей попыткой. fails — неудачных сессий подряд (без
 // единого принятого блока), n — узлов. Первый круг по узлам — через
 // секунду, дальше 2, 4, 8, 16, 30 с за каждый целый неудачный круг: узел,
@@ -162,16 +163,16 @@ private:
 // Почему сессия кончилась (или None — продолжаем).
 enum class Why : uint8_t { None, Rejected, WrongChain, Silent, Stale, Lagging, Future, Jump, TooBig, Closed };
 
-inline constexpr std::array<const char*, 10> WHY_TEXT = {
+inline constexpr auto WHY_TEXT = std::to_array<const char*>({
     "", "узел отказал", "не та сеть", "не подтвердил сеть и подписку", "нет новых блоков",
-    "узел отстал", "блок из будущего", "невозможный номер блока", "слишком большое сообщение", "соединение закрыто"};
+    "узел отстал", "блок из будущего", "невозможный номер блока", "слишком большое сообщение", "соединение закрыто"});
 [[nodiscard]] inline const char* whyText(Why w) { return WHY_TEXT[static_cast<size_t>(w)]; }
 
 // Одна сессия с узлом. top/topAt — лучший известный номер блока и когда он
 // пришёл (с прошлых сессий): невозможный скачок номера считается от него.
 class Session {
 public:
-    Session(int64_t now, int64_t top, int64_t topAt) : start_(now), top_(top), topAt_(topAt) {}
+    Session(int64_t now, int64_t top, int64_t topAt) : start_(now), top_(top), topAt_(topAt), aliveAt_(now) {}
 
     // Сообщение узла. Разбор — без исключений: мусор пропускается.
     [[nodiscard]] Why onMessage(std::string_view msg, int64_t now) {
@@ -254,7 +255,7 @@ private:
     int64_t start_;
     int64_t top_;
     int64_t topAt_;
-    int64_t aliveAt_ = 0;     // подтверждение подписки или последний свежий блок
+    int64_t aliveAt_;         // подтверждение подписки или последний свежий блок
     bool readyOnce_ = false;
     uint64_t blocks_ = 0;
     bool chainOk_ = false;

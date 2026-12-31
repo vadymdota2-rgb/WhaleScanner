@@ -480,6 +480,17 @@ class Live(unittest.TestCase):
             self.assertLessEqual(len(node.conns), 3, f"{len(node.conns)} попыток за 4,5 с")
             self.assertFalse(any(r[1] for r in rows))
 
+    def test_backoff_schedule(self) -> None:
+        # Два узла, оба отказывают: попытки по кругу через 1, 2, 2, 4 с —
+        # за 6,5 с ровно четыре (по две на узел), следующая — около 9-й секунды.
+        nodes = [Node(refuses, self.cert()), Node(refuses, self.cert())]
+        try:
+            self.drive(",".join(n.url for n in nodes), 6.5)
+        finally:
+            for n in nodes:
+                n.close()
+        self.assertEqual([len(n.conns) for n in nodes], [2, 2])
+
     def test_node_gone_means_not_ok(self) -> None:
         # Узел дал блоки и закрылся, дальше отказывает: «живого узла» больше
         # нет сразу, а не через 15 с.

@@ -17,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <curl/curl.h>
@@ -95,8 +96,8 @@ void publish(const wsheads::Session& s, uint64_t& seen) {
     g_live.store(true, std::memory_order_relaxed);
 }
 
-// Одна сессия с узлом; true — был хоть один свежий блок.
-bool session(const std::string& url, size_t idx) {
+// Одна сессия с узлом; ответ — сколько свежих блоков за неё пришло.
+uint64_t session(const std::string& url, size_t idx) {
     const std::string host = wsheads::hostOf(url);
     // curl_easy_init мог не выделить память — тогда все вызовы ниже с nullptr
     // отвечают «плохой аргумент», и сессия кончается как «нет соединения».
@@ -119,7 +120,7 @@ bool session(const std::string& url, size_t idx) {
     if (rc != CURLE_OK) {
         std::cerr << "[WS] " << host << ": нет соединения — " << curl_easy_strerror(rc) << std::endl;
         curl_easy_cleanup(c);
-        return false;
+        return 0;
     }
     {
         const std::lock_guard<std::mutex> l(g_mu);
@@ -145,22 +146,19 @@ bool session(const std::string& url, size_t idx) {
         std::cerr << "[WS] " << host << ": " << wsheads::whyText(why)
                   << (s.note().empty() ? "" : " — " + s.note()) << ", блоков за сессию " << s.blocks() << std::endl;
     }
-    return s.blocks() > 0;
+    return s.blocks();
 }
 
 void loop() {
     int fails = 0;
     size_t next = 0;
     while (!g_stop.load(std::memory_order_relaxed)) {
-        std::string url;
-        size_t n = 0;
-        {
+        const auto [url, n] = [&] {
             const std::lock_guard<std::mutex> l(g_mu);
-            n = g_urls.size();
-            url = g_urls[next % n];
-        }
+            return std::pair{g_urls[next % g_urls.size()], g_urls.size()};
+        }();
         const size_t idx = next % n;
-        fails = session(url, idx) ? 0 : fails + 1;
+        fails = wsheads::failsAfter(fails, session(url, idx));
         next = idx + 1;
         const int wait = wsheads::waitSec(fails, n);
         for (int i = 0; i < wait * 1000 / POLL_MS && !g_stop.load(std::memory_order_relaxed); ++i)

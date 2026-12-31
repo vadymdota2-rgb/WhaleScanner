@@ -67,11 +67,12 @@ EQUIV: dict = {
         "при ответе OK libcurl всегда даёт описание кадра (meta не пусто): левая часть решает одна",
     ("ws_heads.cpp", "if (s.top() > g_head.load(std::memory_order_relaxed)) {", " > → >= @11"):
         "тот же номер — перезаписывается тем же, меняется только время лучшего блока (нужно лишь правилу скачка, +1 с)",
-    ("ws_heads.cpp", " ⏎ void loop() { ⏎ int fails = 0;", "0→1@12"):
-        "первая неудача считается второй: пауза первого круга по узлам — та же секунда",
-    ("ws_heads.cpp", "fails = session(url, idx) ? 0 : fails + 1;", "0→1@28"):
-        "после удачной сессии пауза waitSec(1, n) = 1 с при n ≥ 2 — как при 0; при одном узле — 2 с вместо 1",
     ("ws_heads.cpp", "for (int i = 0; i < wait * 1000 / POLL_MS && !g_stop.load(std::memory_order_relaxed); ++i)", " < → <= @17"): TIMING,
+    ("ws_heads.cpp", "for (int i = 0; i < wait * 1000 / POLL_MS && !g_stop.load(std::memory_order_relaxed); ++i)", "0→1@13"): TIMING,
+    ("ws_heads_logic.h", "while (i < s.size()) {", " < → <= @8"):
+        "при i = длине строки кусок пуст и пропускается — тот же итог",
+    ("ws_heads_logic.h", "if (fails <= 0 || n == 0) return 1;", " <= → < @9"):
+        "при fails = 0 ниже выходит 1 << 0 = 1 — тот же ответ",
     ("ws_heads.cpp", "for (int i = 0; i < wait * 1000 / POLL_MS && !g_stop.load(std::memory_order_relaxed); ++i)", "1000→1001@27"): TIMING,
     ("ws_heads.cpp", "nowSec() - g_freshAt.load(std::memory_order_relaxed) <= wsheads::STALE_SEC;", " <= → < @52"):
         "граница в одну секунду: сессия сама кончается раньше (STALE_SEC без блоков — Stale)",

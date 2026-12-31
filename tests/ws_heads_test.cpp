@@ -42,16 +42,36 @@ static Session ready(int64_t t, int64_t top = 0, int64_t topAt = 0) {
     return s;
 }
 
+// Пределы — те, что записаны в docs/ws-heads.md: тесты ниже берут их по
+// имени, а здесь сверяются сами числа.
+static void limits() {
+    CHECK(CHAIN_BSC == 56);
+    CHECK(HELLO_SEC == 5);
+    CHECK(STALE_SEC == 15);
+    CHECK(LAG_SEC == 60);
+    CHECK(FUTURE_SEC == 120);
+    CHECK(JUMP_BASE == 1000);
+    CHECK(JUMP_PER_SEC == 5);
+    CHECK(MAX_MESSAGE == 262144);
+    CHECK(MAX_URLS == 8);
+    CHECK(MAX_URL == 512);
+    CHECK(MAX_SUB_ID == 128);
+    CHECK(WAIT_MAX_SEC == 30);
+    CHECK(ID_CHAIN == 1 && ID_SUB == 2);
+    CHECK(ASK_CHAIN.find(R"("id":1,)") != std::string_view::npos && ASK_SUB.find(R"("id":2,)") != std::string_view::npos);
+}
+
 static void numbers() {
     CHECK(hexNum("0x0") == 0);
     CHECK(hexNum("0x38") == 56);
     CHECK(hexNum("0X1f") == 31);
     CHECK(hexNum("0xABCdef") == 0xabcdef);
+    CHECK(hexNum("0xF") == 15 && hexNum("0xf") == 15 && hexNum("0x9") == 9 && hexNum("0xA") == 10 && hexNum("0xa") == 10);
     CHECK(hexNum("0x0000000000000a") == 10);
     CHECK(hexNum("0xfffffffffffffff") == (int64_t{1} << 60) - 1);  // 15 знаков — предел
     CHECK(!hexNum("0x1000000000000000"));                            // 16 — уже нет
     for (const char* bad : {"", "0", "0x", "38", "x38", "1x10", "0y10", "00x1", "0x-1", "0x 1", "0x1 ", "0xg", "0xG",
-                            "0x/", "0x:", "0x@", "0x`", "0x1.5"})
+                            "0x/", "0x:", "0x@", "0x`", "0x1.5", "0xG", "0xg", "0x\x10", "0x\x80", "0x\xc6", "0xz"})
         CHECK(!hexNum(bad));
     std::mt19937_64 rng(7);
     for (int i = 0; i < 20000; ++i) {
@@ -71,7 +91,7 @@ static void urls() {
     CHECK(hostOf("https://h") == "?");
     CHECK(hostOf("wss:/h") == "?");
 
-    for (const char* good : {"wss://bsc-rpc.publicnode.com", "wss://rpc-bsc.blockmachine.io", "wss://H0.example:8443/ws/KEY?x=1&y=%20",
+    for (const char* good : {"wss://az.AZ-09", "wss://bsc-rpc.publicnode.com", "wss://rpc-bsc.blockmachine.io", "wss://H0.example:8443/ws/KEY?x=1&y=%20",
                              "wss://127.0.0.1:9/", "wss://a"})
         CHECK(urlOk(good));
     for (const char* bad : {"", "ws://h", "https://h", "wss://", "wss:///x", "wss://:443", "wss://h:", "wss://h:4a",
@@ -97,6 +117,10 @@ static void urls() {
 }
 
 static void waits() {
+    CHECK(failsAfter(3, 1) == 0);  // хоть один блок — удача
+    CHECK(failsAfter(3, 0) == 4);
+    CHECK(failsAfter(0, 0) == 1);
+    CHECK(failsAfter(0, 7) == 0);
     CHECK(waitSec(0, 2) == 1);   // узел работал и замолчал — снова через секунду
     CHECK(waitSec(-1, 2) == 1);
     CHECK(waitSec(5, 0) == 1);
@@ -153,6 +177,7 @@ static void texts() {
         for (size_t k = 0; k < i; ++k) CHECK(std::string(whyText(all[i])) != whyText(all[k]));
     }
     CHECK(std::string(whyText(Why::Jump)) == "невозможный номер блока");
+    CHECK(WHY_TEXT.size() == all.size() + 1);  // по строке на каждую причину и пустая для None
 }
 
 static void hello() {
@@ -267,7 +292,20 @@ static void clocks() {
     CHECK(j3.onMessage(head("0xs1", 1000 + JUMP_BASE, t), t) == Why::None);
     Session j4 = ready(t, 1000, t + 50);
     CHECK(j4.onMessage(head("0xs1", 1001 + JUMP_BASE, t), t) == Why::Jump);
-    // Лучшего ещё нет (запуск) — скачок не проверить, любой номер.
+    // Лучшего ещё нет (запуск) — скачок не проверить, любой номер (и при
+    // недавнем времени лучшего).
+    Session j6 = ready(t, 0, t);
+    CHECK(j6.onMessage(head("0xs1", 90'000'000, t), t) == Why::None && j6.top() == 90'000'000);
+    // Тот же номер, что лучший, не сдвигает время лучшего: запас на скачок — от первого.
+    Session j7 = ready(t, 1000, t - 10);
+    CHECK(j7.onMessage(head("0xs1", 1000, t), t) == Why::None && j7.top() == 1000);
+    CHECK(j7.onMessage(head("0xs1", 1000 + JUMP_BASE + JUMP_PER_SEC * 10, t), t) == Why::None);
+    // Лучший — 1: проверка уже есть.
+    Session j8 = ready(t, 1, t);
+    CHECK(j8.onMessage(head("0xs1", 2 + JUMP_BASE, t), t) == Why::Jump);
+    // Блок номер 1 — настоящий номер.
+    Session one = ready(t);
+    CHECK(one.onMessage(head("0xs1", 1, t), t) == Why::None && one.blocks() == 1 && one.top() == 1);
     Session j5 = ready(t, 0, 0);
     CHECK(j5.onMessage(head("0xs1", 90'000'000, t), t) == Why::None && j5.top() == 90'000'000);
     // После принятого блока скачок считается от него.
@@ -325,6 +363,7 @@ static void props() {
 }
 
 int main() {
+    limits();
     numbers();
     urls();
     waits();
