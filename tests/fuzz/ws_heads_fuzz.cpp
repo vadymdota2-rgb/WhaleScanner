@@ -7,12 +7,14 @@
 //   ./ws_heads_fuzz -max_total_time=60 tests/fuzz/ws_corpus
 //
 // Вход — байты из чужих рук: сообщения узла, адреса из окружения, куски
-// кадров. На любом входе — ни падения, ни исключения, ни ошибки памяти, и
+// кадров, текст сбоя. На любом входе — ни падения, ни исключения, ни ошибки памяти, и
 // каждое правило держит свой инвариант. Нарушение — abort с причиной.
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <span>
 #include <string>
 #include <string_view>
 #include "../../ws_heads_logic.h"
@@ -78,6 +80,20 @@ void frames(const uint8_t* d, size_t n) {
     }
 }
 
+// Текст сбоя без выделения памяти: то же, что logSafe, и никогда за край
+// буфера (за краем — метки, они не тронуты).
+void faults(std::string_view s) {
+    std::array<char, 80> b{};
+    for (size_t room = 0; room <= 64; room += 7) {
+        b.fill('#');
+        const size_t max = s.empty() ? 0 : static_cast<unsigned char>(s[0]) % 70;
+        const size_t n = wsheads::clip(std::span<char>(b).first(room), s, max);
+        require(n <= room, "не больше места");
+        for (size_t i = room; i < b.size(); ++i) require(b[i] == '#', "за край буфера — ни байта");
+        if (room >= max + 3) require(std::string_view(b.data(), n) == premium::logSafe(s, max), "как logSafe");
+    }
+}
+
 }  // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
@@ -85,5 +101,6 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     addresses(s);
     session(s);
     frames(data, size);
+    faults(s);
     return 0;
 }

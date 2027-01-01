@@ -6,6 +6,7 @@
 // Ошибка здесь стоит дорого в обе стороны: поверили узлу зря — бот
 // сканирует несуществующие или устаревшие блоки; не поверили живому — бот
 // зря спрашивает номер по HTTP.
+#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
@@ -45,6 +46,7 @@ static Session ready(int64_t t, int64_t top = 0, int64_t topAt = 0) {
 // Пределы — те, что записаны в docs/ws-heads.md: тесты ниже берут их по
 // имени, а здесь сверяются сами числа.
 static void limits() {
+    CHECK(FAULT_MAX == 300);
     CHECK(CHAIN_BSC == 56);
     CHECK(HELLO_SEC == 5);
     CHECK(STALE_SEC == 15);
@@ -401,6 +403,43 @@ static void logGate() {
     CHECK(m.admit("k2", 7) == 0);                        // а k2 ещё помнится
 }
 
+// Текст сбоя в буфер без памяти: то же, что logSafe, и никогда за край буфера.
+static std::string clipped(size_t room, std::string_view s, size_t max) {
+    std::vector<char> b(room + 8, '#');
+    const size_t n = clip(std::span<char>(b).first(room), s, max);
+    CHECK(n <= room);
+    for (size_t i = room; i < b.size(); ++i) CHECK(b[i] == '#');
+    return {b.data(), n};
+}
+
+static void clips() {
+    CHECK(clipped(10, "ab", 5) == "ab");
+    CHECK(clipped(10, "a\nb\x7f\x1f ~", 8) == "a b   ~");          // управляющие и DEL — пробелом
+    CHECK(clipped(10, "\x80\xff", 8) == "\x80\xff");                 // прочие байты — как есть
+    CHECK(clipped(10, "abcde", 5) == "abcde");                      // ровно max — без «…»
+    CHECK(clipped(10, "abcdef", 5) == "abcde…");
+    CHECK(clipped(10, "яяя", 3) == "я…");                           // середина буквы — назад к её началу
+    CHECK(clipped(10, "яяя", 4) == "яя…");
+    CHECK(clipped(10, "яяя", 1) == "…");
+    CHECK(clipped(10, "", 0).empty());
+    CHECK(clipped(10, "a", 0) == "…");
+    CHECK(clipped(2, "abc", 100).empty());                          // «…» не влезает — ничего
+    CHECK(clipped(3, "abc", 100) == "…");
+    CHECK(clipped(3, "ab", 100) == "…");                            // max урезан до места: 0 байт
+    CHECK(clipped(5, "abcdefgh", 100) == "ab…");
+    CHECK(clipped(5, "ab", 100) == "ab");
+    std::mt19937_64 rng(7);
+    const std::array<std::string_view, 6> parts = {"a", "я", "€", "😀", "\n", "\x80"};
+    for (int round = 0; round < 20000; ++round) {
+        std::string s;
+        for (size_t k = rng() % 40; k > 0; --k) s += parts[rng() % parts.size()];
+        const size_t max = rng() % 50;
+        CHECK(clipped(max + 3, s, max) == premium::logSafe(s, max));
+        CHECK(clipped(max + 3 + rng() % 5, s, max) == premium::logSafe(s, max));
+        (void)clipped(rng() % 8, s, rng() % 50);
+    }
+}
+
 // Мера потока: куски кадров и байты за одну секунду (mono), любые.
 static void flood() {
     Session s(0, 0, 0);
@@ -467,6 +506,7 @@ int main() {
     twoClocks();
     flood();
     logGate();
+    clips();
     props();
     if (g_fail) {
         std::cerr << "ws_heads: провалов " << g_fail << std::endl;

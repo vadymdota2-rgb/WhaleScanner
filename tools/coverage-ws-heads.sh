@@ -40,6 +40,8 @@ ALLOWED = {
         "без WHALE_WS_URL — узлы по умолчанию в интернете: проверка наружу не ходит",
     "const wsheads::UrlList list = wsheads::parseUrls(env != nullptr ? std::string_view(env) : wsheads::DEFAULT_URLS);":
         "то же",
+    'if (!atExit) { say(std::cerr, "[WS] выключено: не принят обработчик выхода (atexit)"); return; }':
+        "atexit отказывает, только когда кончилась память под обработчики",
     "monoSec() - g_freshAt.load(std::memory_order_relaxed) <= wsheads::STALE_SEC;":
         "страховка на случай зависшего потока: живой поток снимает g_live раньше",
 }

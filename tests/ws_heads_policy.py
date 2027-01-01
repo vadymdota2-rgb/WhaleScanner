@@ -119,6 +119,22 @@ class Policy(unittest.TestCase):
         self.assertIn("const Bye bye(c);", src)   # кадр закрытия при любом выходе из сессии
         self.assertIn("const NotLive guard;", src)
         self.assertIn("curl_easy_setopt(c, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);", src)
+        # std::exit при живом потоке: поток останавливает обработчик atexit,
+        # поставленный до запуска потока (иначе поток не запускается).
+        start = src.split("void startThread() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertLess(start.index("std::atexit(stopThread)"), start.index("g_thread = std::thread(loop);"))
+        self.assertEqual(src.count("std::thread("), 1)
+
+    def test_log_lines_whole(self) -> None:
+        # Строка журнала — одной записью (say или logFault): из нескольких «<<»
+        # она могла бы перемешаться со строками других потоков бота.
+        src = code(read("ws_heads.cpp"))
+        for bad in ("std::cout <<", "std::cerr <<", "std::endl", "printf("):
+            self.assertNotIn(bad, src)
+        self.assertEqual(src.count(".write("), 2, "пишут только say и logFault")
+        fault = src.split("void logFault(", 1)[1].split("\n}\n", 1)[0]
+        for alloc in ("std::string ", "std::string(", "new ", "+ ", "std::to_string", "std::vector"):
+            self.assertNotIn(alloc, fault, "logFault — без выделения памяти")
 
     def test_clocks(self) -> None:
         # Настенные часы — только чтобы сравнить с меткой блока: сроки и паузы —

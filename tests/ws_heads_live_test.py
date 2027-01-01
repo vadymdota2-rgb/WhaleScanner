@@ -389,7 +389,7 @@ class Live(unittest.TestCase):
         return f"{self.tmp}/{name}.crt", f"{self.tmp}/{name}.key"
 
     def drive(self, urls: str | None, secs: float, ca: bool = True, idle: bool = True,
-              fault: str = "") -> tuple[list[tuple[int, int, int, str]], str, int]:
+              fault: str = "", leave: bool = False) -> tuple[list[tuple[int, int, int, str]], str, int]:
         env = {**os.environ, "WS_HEADS_TEST_CA": self.cert()[0]} if ca else dict(os.environ)
         env.pop("WS_HEADS_TEST_FAULT", None)
         if fault:
@@ -401,10 +401,11 @@ class Live(unittest.TestCase):
             env["LLVM_PROFILE_FILE"] = os.path.join(os.environ["WS_HEADS_PROFILE_DIR"], "live-%p.profraw")
         cpu0 = resource.getrusage(resource.RUSAGE_CHILDREN)
         wall0 = time.monotonic()
-        r = subprocess.run([self.exe, str(secs)], capture_output=True, text=True, env=env, timeout=secs + 30, check=False)
+        r = subprocess.run([self.exe, str(secs), *(["exit"] if leave else [])], capture_output=True, text=True, env=env,
+                           timeout=secs + 30, check=False)
         wall = time.monotonic() - wall0
         cpu1 = resource.getrusage(resource.RUSAGE_CHILDREN)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 3 if leave else 0, r.stdout + r.stderr)
         # Холостого цикла нет: поток спит в poll, а не крутится (под
         # санитайзерами и покрытием всё медленнее — предел с запасом).
         cpu = (cpu1.ru_utime - cpu0.ru_utime) + (cpu1.ru_stime - cpu0.ru_stime)
@@ -420,6 +421,10 @@ class Live(unittest.TestCase):
                 self.assertEqual(ln.split()[2], "0", "после остановки узел не может быть живым")
         log = r.stdout + r.stderr
         self.assertNotIn(KEY, log, "ключ из адреса узла попал в журнал")
+        if leave:
+            self.assertIn("@exit\n", log)
+            self.assertLess(wall, secs + 2, "выход ждал поток дольше ~1 с")
+            return rows, log, stop
         self.assertGreaterEqual(stop, 0)
         self.assertLess(stop, 1500, "остановка дольше 1,5 с")
         return rows, log, stop
@@ -546,7 +551,9 @@ class Live(unittest.TestCase):
             rows, log, _ = self.drive(node.url, 4.5, fault="session")
         finally:
             node.close()
-        self.assertIn("[WS] сбой в сессии: сбой для проверки?подделка — дальше по кругу", log)
+        # Одной строкой, без перевода строки из текста сбоя; длинный текст —
+        # до FAULT_MAX = 300 байт по границе буквы и «…» (49 байт + 125 «я»).
+        self.assertRegex(log, "(?m)^\\[WS\\] сбой в сессии: сбой для проверки подделка" + "я" * 125 + "… — дальше по кругу$")
         self.assertNotIn("\nподделка", log)
         self.assertEqual(len(node.conns), 2)
         # Номер блока появился (publish) — и сразу сбой: дальше пауза без
@@ -567,7 +574,7 @@ class Live(unittest.TestCase):
             rows, log, _ = self.drive(node.url, 2.5, fault="thread")
         finally:
             node.close()
-        self.assertIn("[WS] поток не запущен: не std::exception — номер блока по HTTP", log)
+        self.assertRegex(log, "(?m)^\\[WS\\] поток не запущен: не std::exception — номер блока по HTTP$")
         self.assertEqual(log.count("[WS] узлов: 1:"), 2)
         self.assertEqual(len(node.conns), 1)
         self.assertTrue(rows[-1][1])
@@ -601,12 +608,29 @@ class Live(unittest.TestCase):
     def test_stop_while_handshake_hangs(self) -> None:
         node = Node(silent, self.cert(), tls=False)
         try:
-            rows, _, stop = self.drive(node.url, 1.5, ca=False)
+            rows, log, stop = self.drive(node.url, 1.5, ca=False)
         finally:
             node.close()
         self.assertEqual(node.conns, [None])
         self.assertFalse(any(r[1] for r in rows))
         self.assertLess(stop, 1500)
+        # Соединение прервала остановка бота — это не отказ узла.
+        self.assertNotIn("нет соединения", log)
+        self.assertIn("@fail \n", log)
+
+    def test_exit_without_stop(self) -> None:
+        # std::exit при живом потоке (в боте — не открылась база после запуска
+        # слежения): поток останавливается сам, код выхода — заданный, а не
+        # падение в std::terminate; соединение закрыто кадром закрытия.
+        node = Node(honest(1), self.cert())
+        try:
+            rows, log, _ = self.drive(node.url, 2, leave=True)
+        finally:
+            node.close()
+        self.assertTrue(rows[-1][1])
+        self.assertNotIn("@stop", log)
+        self.assertEqual(len(node.conns), 1)
+        self.assertIn(b"\x03\xe8", node.conns[0].closes)
 
     def test_failures_back_off(self) -> None:
         # Узел отказывает или не проходит проверку сертификата: повторы — через

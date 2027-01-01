@@ -16,6 +16,8 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <span>
+#include <stdexcept>  // std::runtime_error — в сборке живой проверки
 #include <string>
 #include <string_view>
 #include <thread>
@@ -35,7 +37,6 @@ std::atomic<int64_t> g_headAt{0};      // когда он пришёл (mono)
 std::atomic<int64_t> g_freshAt{0};     // когда пришёл последний свежий блок, любой (mono)
 std::atomic<bool> g_live{false};       // сессия с узлом идёт и узел подтверждён
 std::atomic<bool> g_stop{false};
-std::thread g_thread;
 
 std::mutex g_mu;                       // список узлов, номер нынешнего, последний отказ
 std::vector<std::string> g_urls;
@@ -44,6 +45,16 @@ std::string g_lastFail;                // «узел: причина» — дл�
 int64_t g_lastFailAt;                  // mono; пишется вместе с g_lastFail
 
 wsheads::LogGate g_gate;               // только поток модуля
+
+std::thread g_thread;
+
+// Строка журнала — одной записью: потоков в боте много, и строка, собранная
+// из нескольких «<<», могла бы перемешаться с чужой.
+void say(std::ostream& out, std::string line) {
+    line += '\n';
+    out.write(line.data(), static_cast<std::streamsize>(line.size()));
+    out.flush();
+}
 
 // Настенные секунды UTC — только чтобы сравнить с меткой времени блока.
 int64_t wallSec() { return int64_t{time(nullptr)}; }
@@ -62,6 +73,14 @@ bool testFault(std::string_view where) {
     const char* f = std::getenv("WS_HEADS_TEST_FAULT");  // NOLINT(concurrency-mt-unsafe)
     return f != nullptr && where == f && !once.exchange(true);
 }
+
+// Текст сбоя — с переводом строки (в журнал он не должен её внести) и
+// длиннее FAULT_MAX кириллицей (обрезка — по границе буквы).
+std::string testFaultText() {
+    std::string m = "сбой для проверки\nподделка";
+    while (m.size() < 800) m += "я";
+    return m;
+}
 #endif
 
 // Пойманное исключение — в журнал: «[WS] <prefix>: <текст> — <tail>». Без
@@ -75,9 +94,21 @@ void logFault(const char* prefix, const char* tail) noexcept {
         what = e.what();
     } catch (...) {  // NOLINT(bugprone-empty-catch): текст уже задан выше
     }
-    std::cerr << "[WS] " << prefix << ": ";
-    for (const char* p = what; *p != '\0'; ++p) std::cerr << (static_cast<unsigned char>(*p) < 0x20U ? '?' : *p);
-    std::cerr << " — " << tail << std::endl;
+    // Строка — в буфер на стеке и одной записью (без выделения памяти).
+    std::array<char, 512> line{};
+    size_t n = 0;
+    const auto add = [&](std::string_view part, size_t max) {
+        n += wsheads::clip(std::span<char>(line).first(line.size() - 1).subspan(n), part, max);
+    };
+    add("[WS] ", SIZE_MAX);
+    add(prefix, SIZE_MAX);
+    add(": ", SIZE_MAX);
+    add(what, wsheads::FAULT_MAX);
+    add(" — ", SIZE_MAX);
+    add(tail, SIZE_MAX);
+    line[n++] = '\n';
+    std::cerr.write(line.data(), static_cast<std::streamsize>(n));
+    std::cerr.flush();
 }
 
 // Строка журнала о узле — через g_gate: тот же узел и та же причина — не
@@ -89,7 +120,7 @@ void note(std::ostream& out, const std::string& host, const std::string& what, b
         g_lastFailAt = monoSec();
     }
     const uint64_t times = g_gate.admit(host + '\n' + what, monoSec());
-    if (times != 0) out << wsheads::logLine(host, what, times) << std::endl;
+    if (times != 0) say(out, wsheads::logLine(host, what, times));
 }
 
 // Пока идёт соединение (до HANDSHAKE_SEC), остановка бота его прерывает.
@@ -208,7 +239,8 @@ uint64_t session(const std::string& url, size_t idx) {
 #endif
     const CURLcode rc = curl_easy_perform(c);
     if (rc != CURLE_OK) {
-        note(std::cerr, host, std::string("нет соединения — ") + curl_easy_strerror(rc), true);
+        // Соединение прервала остановка бота — это не отказ узла.
+        if (!g_stop.load(std::memory_order_relaxed)) note(std::cerr, host, std::string("нет соединения — ") + curl_easy_strerror(rc), true);
         return 0;
     }
     const Bye bye(c);
@@ -228,7 +260,7 @@ uint64_t session(const std::string& url, size_t idx) {
             why = drain(c, asm_, s);
             publish(s, seen);
 #ifdef WS_HEADS_TEST
-            if (s.blocks() > 0 && testFault("session")) throw std::runtime_error("сбой для проверки\nподделка");
+            if (s.blocks() > 0 && testFault("session")) throw std::runtime_error(testFaultText());
 #endif
             if (why == wsheads::Why::None) why = s.onTick(monoSec());
             if (why == wsheads::Why::None) waitData(c, POLL_MS);
@@ -268,17 +300,22 @@ void loop() {
     }
 }
 
+void stopThread() {
+    g_stop.store(true, std::memory_order_relaxed);
+    if (g_thread.joinable()) g_thread.join();
+}
+
 void startThread() {
     if (g_thread.joinable()) return;
     const char* env = std::getenv("WHALE_WS_URL");  // NOLINT(concurrency-mt-unsafe): окружение не меняется
     if (env != nullptr && *env == '\0') {
-        std::cout << "[WS] выключено (WHALE_WS_URL пуст)" << std::endl;
+        say(std::cout, "[WS] выключено (WHALE_WS_URL пуст)");
         return;
     }
     const wsheads::UrlList list = wsheads::parseUrls(env != nullptr ? std::string_view(env) : wsheads::DEFAULT_URLS);
-    if (list.dropped > 0) std::cerr << "[WS] отброшено адресов: " << list.dropped << " (только wss://, без повторов, до 8)" << std::endl;
+    if (list.dropped > 0) say(std::cerr, "[WS] отброшено адресов: " + std::to_string(list.dropped) + " (только wss://, без повторов, до 8)");
     if (list.ok.empty()) {
-        std::cerr << "[WS] выключено: в WHALE_WS_URL нет годного адреса" << std::endl;
+        say(std::cerr, "[WS] выключено: в WHALE_WS_URL нет годного адреса");
         return;
     }
     {
@@ -286,9 +323,17 @@ void startThread() {
         g_urls = list.ok;
         g_active = SIZE_MAX;
     }
-    std::cout << "[WS] узлов: " << list.ok.size() << ":";
-    for (const auto& u : list.ok) std::cout << " " << wsheads::hostOf(u);
-    std::cout << std::endl;
+    std::string nodes = "[WS] узлов: " + std::to_string(list.ok.size()) + ":";
+    for (const auto& u : list.ok) nodes += " " + wsheads::hostOf(u);
+    say(std::cout, nodes);
+    // std::exit при живом потоке (в боте — не открылась база, нет токена):
+    // сначала остановить поток. Иначе он работал бы дальше, пока рушатся
+    // глобальные переменные, а разрушение работающего std::thread — это
+    // std::terminate, падение вместо кода выхода. Обработчики atexit идут в
+    // обратном порядке, а этот ставится после curl_global_init — поток
+    // кончает работу до очистки OpenSSL.
+    static const bool atExit = std::atexit(stopThread) == 0;
+    if (!atExit) { say(std::cerr, "[WS] выключено: не принят обработчик выхода (atexit)"); return; }
     g_stop.store(false, std::memory_order_relaxed);
 #ifdef WS_HEADS_TEST
     if (testFault("thread")) throw "проверка";  // и не std::exception: чужой код может бросить что угодно
@@ -309,17 +354,16 @@ void startWsBsc() noexcept {
 }
 
 void stopWsBsc() {
-    g_stop.store(true, std::memory_order_relaxed);
-    if (g_thread.joinable()) g_thread.join();
+    stopThread();
     g_live.store(false, std::memory_order_relaxed);
 }
 
-bool wsHeadsOk() {
+bool wsHeadsOk() noexcept {
     return g_live.load(std::memory_order_relaxed) &&
            monoSec() - g_freshAt.load(std::memory_order_relaxed) <= wsheads::STALE_SEC;
 }
 
-int64_t wsHeadsLatest() { return g_head.load(std::memory_order_relaxed); }
+int64_t wsHeadsLatest() noexcept { return g_head.load(std::memory_order_relaxed); }
 
 std::string wsHeadsActiveLabel() {
     const std::lock_guard<std::mutex> l(g_mu);

@@ -6,6 +6,7 @@
 //   ws_heads_live <секунд>  — запустить слежение, каждые 100 мс печатать
 //   «@ мс ok номер узел», потом «@fail <последний отказ>», остановить и
 //   напечатать «@stop мс ok».
+//   ws_heads_live <секунд> exit — то же, но вместо остановки — std::exit(3).
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
@@ -27,6 +28,12 @@ int main(int argc, char** argv) {
         std::cout << "@ " << ms() << " " << (wsHeadsOk() ? 1 : 0) << " " << wsHeadsLatest() << " " << wsHeadsActiveLabel()
                   << std::endl;
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    if (argc > 2 && std::string(argv[2]) == "exit") {
+        // Выход без stopWsBsc при живом потоке — как std::exit в боте, когда
+        // после запуска слежения не открылась база.
+        std::cout << "@exit" << std::endl;
+        std::exit(3);
     }
     std::cout << "@fail " << wsHeadsLastFailure() << std::endl;
     const auto s0 = ms();

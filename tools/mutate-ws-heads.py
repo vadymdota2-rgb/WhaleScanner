@@ -78,6 +78,8 @@ EQUIV: dict = {
     ("ws_heads.cpp", "for (int i = 0; i < wait * 1000 / POLL_MS && !g_stop.load(std::memory_order_relaxed); ++i)", "0→1@13"): TIMING,
     ("ws_heads_logic.h", "while (i < s.size()) {", " < → <= @8"):
         "при i = длине строки кусок пуст и пропускается — тот же итог",
+    ("ws_heads_logic.h", "dst[i] = c < 0x20U || c == 0x7FU ? ' ' : s[i];", " < → <= @10"):
+        "0x20 — сам пробел: замена его пробелом — тот же текст",
     ("ws_heads_logic.h", "if (fails <= 0 || n == 0) return 1;", " <= → < @9"):
         "при fails = 0 ниже выходит 1 << 0 = 1 — тот же ответ",
     ("ws_heads.cpp", "for (int i = 0; i < wait * 1000 / POLL_MS && !g_stop.load(std::memory_order_relaxed); ++i)", "1000→1001@27"): TIMING,
@@ -87,6 +89,12 @@ EQUIV: dict = {
         "кусков за один разбор на один меньше — разбор так же порциями",
     ("ws_heads.cpp", "monoSec() - g_freshAt.load(std::memory_order_relaxed) <= wsheads::STALE_SEC;", " <= → < @53"):
         "граница в одну секунду: сессия сама кончается раньше (STALE_SEC без блоков — Stale)",
+    ("ws_heads.cpp", 'while (m.size() < 800) m += "я";', " < → <= @15"): "текст сбоя для проверки всё так же длиннее FAULT_MAX",
+    ("ws_heads.cpp", 'while (m.size() < 800) m += "я";', "800→801@18"): "текст сбоя для проверки всё так же длиннее FAULT_MAX",
+    ("ws_heads.cpp", "std::array<char, 512> line{};", "512→513@17"):
+        "строка сбоя не длиннее ~400 байт (FAULT_MAX и свои слова): буфер до края не доходит",
+    ("ws_heads.cpp", "n += wsheads::clip(std::span<char>(line).first(line.size() - 1).subspan(n), part, max);", "1→2@61"):
+        "то же: запас под перевод строки не нужен больше одного байта, но и край не достигается",
     ("ws_heads.cpp", 'return g_active < g_urls.size() ? wsheads::hostOf(g_urls[g_active]) : "—";', " < → <= @15"):
         "g_active — либо номер узла из списка, либо SIZE_MAX: равным размеру списка он не бывает",
 }

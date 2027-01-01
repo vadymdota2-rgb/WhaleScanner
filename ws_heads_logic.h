@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -178,6 +179,27 @@ private:
     std::string out = "[WS] " + std::string(host) + ": " + std::string(what);
     if (times > 1) out += " (случаев с прошлой записи: " + std::to_string(times) + ")";
     return out;
+}
+
+// Текст сбоя — в журнал так же, как logSafe(s, max) (управляющие знаки —
+// пробелом, обрезка по границе знака UTF-8 и «…»), но в готовый буфер и без
+// выделения памяти: сбоем может быть и сама нехватка памяти. max урезается,
+// чтобы с «…» влезть в dst; вернуть — сколько байт записано.
+inline constexpr size_t FAULT_MAX = 300;
+[[nodiscard]] inline size_t clip(std::span<char> dst, std::string_view s, size_t max) noexcept {
+    constexpr std::string_view MORE = "…";
+    if (dst.size() < MORE.size()) return 0;
+    max = std::min(max, dst.size() - MORE.size());
+    const bool cut = s.size() > max;
+    size_t n = cut ? max : s.size();
+    while (cut && n > 0 && (static_cast<unsigned char>(s[n]) & 0xC0U) == 0x80U) --n;
+    for (size_t i = 0; i < n; ++i) {
+        const auto c = static_cast<unsigned char>(s[i]);
+        dst[i] = c < 0x20U || c == 0x7FU ? ' ' : s[i];
+    }
+    if (!cut) return n;
+    std::copy(MORE.begin(), MORE.end(), dst.begin() + static_cast<std::ptrdiff_t>(n));
+    return n + MORE.size();
 }
 
 // Кадр WebSocket → сообщение. libcurl отдаёт кадр кусками: text — вид
