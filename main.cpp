@@ -2522,6 +2522,8 @@ bool handleOwnerCommand(const std::string& cid, const std::string& txt) {
                 << (wsHeadsLatest() > 0
                         ? (std::string(" · last ") + std::to_string(wsHeadsLatest()))
                         : "");
+            // Почему нет узла: текст узла — в HTML экранированным.
+            if (const std::string lf = wsHeadsLastFailure(); !lf.empty()) ss2 << "\n   последний отказ: " << escapeHtml(lf);
         }
         ss2 << rpcSlowSummary();
         {

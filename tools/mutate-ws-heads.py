@@ -51,6 +51,10 @@ EQUIV: dict = {
         "(в первые 15 с после загрузки — истинно, но номер 0, и main.cpp всё равно спрашивает HTTP)",
     ("ws_heads.cpp", "int fails = 0; ⏎ size_t next = 0; ⏎ size_t n = 1;", "1→2@11"):
         "n до первого списка: список копируется в начале круга — без него (нет памяти) пауза и номер узла считаются от 2, а не от 1; и только до первой удачной копии",
+    ("ws_heads.cpp", "Bye& operator=(Bye&&) = delete; ⏎ ~Bye() { ⏎ size_t sent = 0;", "0→1@14"):
+        "начальное значение перезаписывает curl_ws_send (и ответ не нужен)",
+    ("ws_heads.cpp", 'curl_ws_send(c_, "\\x03\\xe8", 2, &sent, 0, CURLWS_CLOSE);', "0→1@39"):
+        "fragsize читается только с CURLWS_OFFSET",
     ("ws_heads.cpp", "std::atomic<bool> g_stop{false};", "false→true@25"):
         "startWsBsc сбрасывает флаг перед запуском потока",
     ("ws_heads.cpp", "return g_stop.load(std::memory_order_relaxed) ? 1 : 0;", "1→2@48"):

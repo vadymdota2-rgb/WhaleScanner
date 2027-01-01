@@ -90,11 +90,17 @@ class Policy(unittest.TestCase):
     def test_contract_with_main(self) -> None:
         h = code(read("ws_heads.h"))
         funcs = re.findall(r"^\s*[\w:<>]+\s+(\w+)\(\)(?: noexcept)?;", h, flags=re.M)
-        self.assertEqual(sorted(funcs), sorted(["startWsBsc", "stopWsBsc", "wsHeadsOk", "wsHeadsLatest", "wsHeadsActiveLabel"]))
+        self.assertEqual(sorted(funcs), sorted(["startWsBsc", "stopWsBsc", "wsHeadsOk", "wsHeadsLatest", "wsHeadsActiveLabel",
+                                                "wsHeadsLastFailure"]))
         main = read("main.cpp")
         self.assertIn('#include "ws_heads.h"', main)
         self.assertNotIn("ws_heads_logic.h", main)
         self.assertNotIn("wsheads::", main)
+        # Последний отказ — с текстом узла: в /stats (HTML) — только экранированным.
+        uses = re.findall(r"wsHeadsLastFailure\(\)[^;]*;", main)
+        self.assertTrue(uses)
+        self.assertIn("escapeHtml(lf)", main)
+        self.assertEqual(main.count("wsHeadsLastFailure()"), 1)
 
     def test_never_kills_the_bot(self) -> None:
         # Сбой внутри модуля не выходит наружу: иначе std::terminate уронил бы
@@ -110,6 +116,7 @@ class Policy(unittest.TestCase):
         self.assertIn("void startWsBsc() noexcept;", code(read("ws_heads.h")))
         self.assertIn("using Handle = std::unique_ptr<CURL, decltype(&curl_easy_cleanup)>;", src)
         self.assertEqual(src.count("curl_easy_cleanup"), 2, "соединение закрывает только Handle")
+        self.assertIn("const Bye bye(c);", src)   # кадр закрытия при любом выходе из сессии
         self.assertIn("const NotLive guard;", src)
         self.assertIn("curl_easy_setopt(c, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);", src)
 

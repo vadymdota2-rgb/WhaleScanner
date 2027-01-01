@@ -60,6 +60,7 @@ class Conn:
         self.buf = b""
         self.texts: list[str] = []
         self.pongs: list[bytes] = []
+        self.closes: list[bytes] = []   # кадры закрытия от клиента (полезная нагрузка — код)
         self.closed = False
 
     def handshake(self) -> bool:
@@ -106,6 +107,7 @@ class Conn:
             elif op == 10:
                 self.pongs.append(data)
             elif op == 8:
+                self.closes.append(data)
                 self.closed = True
 
     def send(self, data: bytes) -> bool:
@@ -434,6 +436,8 @@ class Live(unittest.TestCase):
         self.assertIn("узел отказал — Too Many Requests [ПОДДЕЛКА] строка", log)  # одной строкой
         self.assertNotIn("\n[ПОДДЕЛКА]", log)
         self.assertIn("не та сеть — сеть 1", log)
+        # Последний отказ — для /stats: узел, причина, давность.
+        self.assertRegex(log, rf"@fail 127\.0\.0\.1:{nodes[1].port}: не та сеть — сеть 1, блоков не было \(\d+ с назад\)\n")
         self.assertEqual(len(nodes[0].conns), 1)
         self.assertEqual(len(nodes[1].conns), 1)
         c = good.conns[0]
@@ -462,6 +466,9 @@ class Live(unittest.TestCase):
                 n.close()
         self.assertIn("невозможный номер блока", log)
         self.assertIn("узел отстал", log)
+        # Уходя с узла — кадр закрытия с кодом 1000 (RFC 6455).
+        self.assertEqual(nodes[0].conns[0].closes, [b"\x03\xe8"])
+        self.assertEqual(nodes[1].conns[0].closes, [b"\x03\xe8"])
         nums = [r[2] for r in rows]
         self.assertLess(max(nums), 900_000)
         self.assertIn(1002, nums)
@@ -480,7 +487,8 @@ class Live(unittest.TestCase):
         self.assertIn(f"127.0.0.1:{nodes[0].port}: нет соединения", log)
         self.assertEqual(nodes[0].conns, [None], "чужому сертификату поверили")
         self.assertIn("слишком большое сообщение", log)
-        self.assertEqual(log.count("соединение закрыто, блоков за сессию 2"), 2)  # кадром закрытия и обрывом
+        for n in nodes[2:5]:  # один блок и закрытие, кадр закрытия, обрыв без кадра
+            self.assertIn(f"127.0.0.1:{n.port}: соединение закрыто, блоки были", log)
         self.assertTrue(any(r[2] == 400 for r in rows), "единственный блок сессии не дошёл до бота")
         self.assertTrue(any(r[2] == 501 for r in rows))
         self.assertNotIn("отброшено", log)
@@ -526,7 +534,7 @@ class Live(unittest.TestCase):
         finally:
             for n in nodes:
                 n.close()
-        self.assertRegex(log, rf"127\.0\.0\.1:{nodes[0].port}: поток без меры, блоков за сессию [1-9]")
+        self.assertRegex(log, rf"127\.0\.0\.1:{nodes[0].port}: поток без меры, блоки были")
         self.assertTrue(rows[-1][1] and rows[-1][3] == f"127.0.0.1:{nodes[1].port}")
 
     def test_fault_inside_session_does_not_kill(self) -> None:
@@ -586,6 +594,7 @@ class Live(unittest.TestCase):
         finally:
             node.close()
         self.assertEqual(len(node.conns), 1, "сессию оборвало")
+        self.assertEqual(node.conns[0].closes, [b"\x03\xe8"], "остановка — без кадра закрытия")
         self.assertTrue(all(r[1] for r in rows if r[0] > 1500))
         self.assertNotIn("соединение закрыто", log)
 
@@ -605,11 +614,15 @@ class Live(unittest.TestCase):
         for script, cert in ((refuses, "good"), (honest(1), "evil")):
             node = Node(script, self.cert(cert))
             try:
-                rows, _, _ = self.drive(node.url, 4.5)
+                rows, log, _ = self.drive(node.url, 4.5)
             finally:
                 node.close()
             self.assertGreaterEqual(len(node.conns), 2)
             self.assertLessEqual(len(node.conns), 3, f"{len(node.conns)} попыток за 4,5 с")
+            # Тот же узел, та же причина — в журнал один раз (дальше — раз в 10 минут с числом).
+            lines = [ln for ln in log.splitlines() if ln.startswith(f"[WS] 127.0.0.1:{node.port}: ")]
+            self.assertTrue(lines)
+            self.assertEqual(len(lines), len(set(lines)), log)
             self.assertFalse(any(r[1] for r in rows))
 
     def test_backoff_schedule(self) -> None:
@@ -634,11 +647,12 @@ class Live(unittest.TestCase):
         self.assertTrue(any(r[1] and r[2] == 302 for r in rows))
         gone = next(r[0] for r in rows if r[2] == 302) + 1500
         self.assertTrue(all(r[1] == 0 for r in rows if r[0] > gone), "после закрытия узел всё ещё «живой»")
-        self.assertIn("соединение закрыто, блоков за сессию 3", log)
+        self.assertIn("соединение закрыто, блоки были", log)
 
     def test_disabled_and_bad_lists(self) -> None:
         rows, log, _ = self.drive("", 0.3)
         self.assertIn("выключено (WHALE_WS_URL пуст)", log)
+        self.assertIn("@fail \n", log)
         self.assertTrue(rows and all(r[1] == 0 and r[2] == 0 and r[3] == "—" for r in rows))
         rows, log, _ = self.drive("ws://127.0.0.1:1/x, https://h ;wss://bad_host;junk", 0.3)
         self.assertIn("отброшено адресов: 4", log)

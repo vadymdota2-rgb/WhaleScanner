@@ -139,6 +139,47 @@ struct UrlList {
     return rounds >= 5 ? WAIT_MAX_SEC : 1 << rounds;
 }
 
+// Одна и та же строка журнала (узел и причина) — не чаще раза в
+// LOG_EVERY_SEC (mono): при многодневном отказе узла журнал не растёт на
+// тысячи одинаковых строк. admit — сколько раз случилось с прошлой записи
+// (вместе с этим), если пора писать; 0 — промолчать. Ключей — не больше
+// LOG_KEYS (старые забываются: худшее — лишняя строка).
+inline constexpr int64_t LOG_EVERY_SEC = 600;
+inline constexpr size_t LOG_KEYS = 64;
+class LogGate {
+public:
+    [[nodiscard]] uint64_t admit(std::string_view key, int64_t mono) {
+        for (auto& e : items_) {
+            if (e.key != key) continue;
+            ++e.count;
+            if (mono - e.at < LOG_EVERY_SEC) return 0;
+            e.at = mono;
+            const uint64_t c = e.count;
+            e.count = 0;
+            return c;
+        }
+        if (items_.size() >= LOG_KEYS) items_.erase(items_.begin());
+        items_.push_back({std::string(key), mono, 0});
+        return 1;
+    }
+
+private:
+    struct Item {
+        std::string key;
+        int64_t at;
+        uint64_t count;  // случаев после последней записи
+    };
+    std::vector<Item> items_;
+};
+
+// Строка журнала о узле: «[WS] узел: что», а если с прошлой записи это
+// случилось не один раз — и число случаев.
+[[nodiscard]] inline std::string logLine(std::string_view host, std::string_view what, uint64_t times) {
+    std::string out = "[WS] " + std::string(host) + ": " + std::string(what);
+    if (times > 1) out += " (случаев с прошлой записи: " + std::to_string(times) + ")";
+    return out;
+}
+
 // Кадр WebSocket → сообщение. libcurl отдаёт кадр кусками: text — вид
 // сообщения (он есть в каждом кадре и куске сообщения), cont — после этого
 // кадра сообщение продолжится, left — байт этого кадра ещё впереди.

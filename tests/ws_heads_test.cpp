@@ -60,6 +60,8 @@ static void limits() {
     CHECK(DRAIN_MAX == 256);
     CHECK(FLOOD_CHUNKS == 500);
     CHECK(FLOOD_BYTES == 1048576);
+    CHECK(LOG_EVERY_SEC == 600);
+    CHECK(LOG_KEYS == 64);
     CHECK(ID_CHAIN == 1 && ID_SUB == 2);
     CHECK(ASK_CHAIN.find(R"("id":1,)") != std::string_view::npos && ASK_SUB.find(R"("id":2,)") != std::string_view::npos);
 }
@@ -376,6 +378,29 @@ static void twoClocks() {
     CHECK(j2.onMessage(head("0xs1", 1001 + JUMP_BASE + JUMP_PER_SEC * 10, wall), wall, 500) == Why::Jump);
 }
 
+// Повтор строки журнала: первая — сразу, дальше молчание LOG_EVERY_SEC, потом
+// строка с числом случаев; ключи — отдельно; памяти — не больше LOG_KEYS.
+static void logGate() {
+    LogGate g;
+    CHECK(g.admit("a", 100) == 1);
+    CHECK(g.admit("a", 101) == 0);
+    CHECK(g.admit("b", 101) == 1);                       // другой ключ — сразу
+    CHECK(g.admit("a", 100 + LOG_EVERY_SEC - 1) == 0);
+    CHECK(g.admit("a", 100 + LOG_EVERY_SEC) == 3);       // три случая с прошлой записи, вместе с этим
+    CHECK(g.admit("a", 100 + LOG_EVERY_SEC + 1) == 0);
+    CHECK(g.admit("a", 100 + 2 * LOG_EVERY_SEC) == 2);
+    CHECK(g.admit("a", 100 + 3 * LOG_EVERY_SEC) == 1);   // без пропусков — снова один
+    CHECK(logLine("h:1", "узел отказал", 1) == "[WS] h:1: узел отказал");
+    CHECK(logLine("h", "x", 2) == "[WS] h: x (случаев с прошлой записи: 2)");
+    CHECK(logLine("h", "x", 0) == "[WS] h: x");
+    LogGate m;
+    for (size_t i = 0; i < LOG_KEYS; ++i) CHECK(m.admit("k" + std::to_string(i), 5) == 1);
+    CHECK(m.admit("k0", 6) == 0);                        // все LOG_KEYS ключей помнятся
+    CHECK(m.admit("new", 6) == 1);                       // новый вытесняет самый старый…
+    CHECK(m.admit("k0", 7) == 1);                        // …k0 забыт: снова «первый раз»
+    CHECK(m.admit("k2", 7) == 0);                        // а k2 ещё помнится
+}
+
 // Мера потока: куски кадров и байты за одну секунду (mono), любые.
 static void flood() {
     Session s(0, 0, 0);
@@ -441,6 +466,7 @@ int main() {
     stale();
     twoClocks();
     flood();
+    logGate();
     props();
     if (g_fail) {
         std::cerr << "ws_heads: провалов " << g_fail << std::endl;

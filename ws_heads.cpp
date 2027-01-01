@@ -37,9 +37,13 @@ std::atomic<bool> g_live{false};       // сессия с узлом идёт и
 std::atomic<bool> g_stop{false};
 std::thread g_thread;
 
-std::mutex g_mu;                       // список узлов и номер нынешнего
+std::mutex g_mu;                       // список узлов, номер нынешнего, последний отказ
 std::vector<std::string> g_urls;
 size_t g_active = SIZE_MAX;
+std::string g_lastFail;                // «узел: причина» — для /stats (пусто — отказов не было)
+int64_t g_lastFailAt = 0;              // mono
+
+wsheads::LogGate g_gate;               // только поток модуля
 
 // Настенные секунды UTC — только чтобы сравнить с меткой времени блока.
 int64_t wallSec() { return int64_t{time(nullptr)}; }
@@ -74,6 +78,18 @@ void logFault(const char* prefix, const char* tail) noexcept {
     std::cerr << "[WS] " << prefix << ": ";
     for (const char* p = what; *p != '\0'; ++p) std::cerr << (static_cast<unsigned char>(*p) < 0x20U ? '?' : *p);
     std::cerr << " — " << tail << std::endl;
+}
+
+// Строка журнала о узле — через g_gate: тот же узел и та же причина — не
+// чаще раза в 10 минут, с числом случаев; и запомнить как последний отказ.
+void note(std::ostream& out, const std::string& host, const std::string& what, bool failure) {
+    if (failure) {
+        const std::lock_guard<std::mutex> l(g_mu);
+        g_lastFail = host + ": " + what;
+        g_lastFailAt = monoSec();
+    }
+    const uint64_t times = g_gate.admit(host + '\n' + what, monoSec());
+    if (times != 0) out << wsheads::logLine(host, what, times) << std::endl;
 }
 
 // Пока идёт соединение (до HANDSHAKE_SEC), остановка бота его прерывает.
@@ -139,6 +155,23 @@ void publish(const wsheads::Session& s, uint64_t& seen) {
 // Соединение закрывается и «живого узла» нет при любом выходе из сессии —
 // и при исключении посреди неё.
 using Handle = std::unique_ptr<CURL, decltype(&curl_easy_cleanup)>;
+// Уходя с узла (любая причина, и остановка бота), — кадр закрытия с кодом
+// 1000, как велит RFC 6455; ответа не ждём, отказ отправки не важен.
+class Bye {
+public:
+    explicit Bye(CURL* h) : c_(h) {}
+    Bye(const Bye&) = delete;
+    Bye& operator=(const Bye&) = delete;
+    Bye(Bye&&) = delete;
+    Bye& operator=(Bye&&) = delete;
+    ~Bye() {
+        size_t sent = 0;
+        curl_ws_send(c_, "\x03\xe8", 2, &sent, 0, CURLWS_CLOSE);
+    }
+
+private:
+    CURL* c_;
+};
 struct NotLive {
     NotLive() = default;
     NotLive(const NotLive&) = delete;
@@ -175,9 +208,10 @@ uint64_t session(const std::string& url, size_t idx) {
 #endif
     const CURLcode rc = curl_easy_perform(c);
     if (rc != CURLE_OK) {
-        std::cerr << "[WS] " << host << ": нет соединения — " << curl_easy_strerror(rc) << std::endl;
+        note(std::cerr, host, std::string("нет соединения — ") + curl_easy_strerror(rc), true);
         return 0;
     }
+    const Bye bye(c);
     {
         const std::lock_guard<std::mutex> l(g_mu);
         g_active = idx;
@@ -188,7 +222,7 @@ uint64_t session(const std::string& url, size_t idx) {
     wsheads::Why why = wsheads::Why::Closed;
     uint64_t seen = 0;
     if (sendText(c, wsheads::ASK_CHAIN) && sendText(c, wsheads::ASK_SUB)) {
-        std::cout << "[WS] " << host << ": соединено, жду сеть и подписку" << std::endl;
+        note(std::cout, host, "соединено, жду сеть и подписку", false);
         why = wsheads::Why::None;
         while (why == wsheads::Why::None && !g_stop.load(std::memory_order_relaxed)) {
             why = drain(c, asm_, s);
@@ -201,8 +235,8 @@ uint64_t session(const std::string& url, size_t idx) {
         }
     }
     if (why != wsheads::Why::None) {
-        std::cerr << "[WS] " << host << ": " << wsheads::whyText(why)
-                  << (s.note().empty() ? "" : " — " + s.note()) << ", блоков за сессию " << s.blocks() << std::endl;
+        note(std::cerr, host, std::string(wsheads::whyText(why)) + (s.note().empty() ? "" : " — " + s.note()) +
+             (s.blocks() > 0 ? ", блоки были" : ", блоков не было"), true);
     }
     return s.blocks();
 }
@@ -290,4 +324,10 @@ int64_t wsHeadsLatest() { return g_head.load(std::memory_order_relaxed); }
 std::string wsHeadsActiveLabel() {
     const std::lock_guard<std::mutex> l(g_mu);
     return g_active < g_urls.size() ? wsheads::hostOf(g_urls[g_active]) : "—";
+}
+
+std::string wsHeadsLastFailure() {
+    const std::lock_guard<std::mutex> l(g_mu);
+    if (g_lastFail.empty()) return "";
+    return g_lastFail + " (" + std::to_string(monoSec() - g_lastFailAt) + " с назад)";
 }
