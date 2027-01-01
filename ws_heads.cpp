@@ -46,6 +46,7 @@ int64_t g_lastFailAt;                  // mono; пишется вместе с g
 
 wsheads::LogGate g_gate;               // только поток модуля
 
+std::mutex g_threadMu;                 // запуск и остановка потока — по одному (и из обработчика выхода)
 std::thread g_thread;
 
 // Строка журнала — одной записью: потоков в боте много, и строка, собранная
@@ -66,7 +67,8 @@ int64_t monoSec() {
 
 #ifdef WS_HEADS_TEST
 // Только в сборке живой проверки: WS_HEADS_TEST_FAULT=session — первая
-// сессия с блоком бросает исключение; =thread — поток «не создаётся».
+// сессия с блоком бросает исключение; =thread — поток «не создаётся»;
+// =setopt — libcurl «не принимает» настройку в первой сессии.
 // В боте этого кода нет.
 bool testFault(std::string_view where) {
     static std::atomic<bool> once{false};
@@ -220,28 +222,36 @@ struct NotLive {
 // Одна сессия с узлом; ответ — сколько свежих блоков за неё пришло.
 uint64_t session(const std::string& url, size_t idx) {
     const std::string host = wsheads::hostOf(url);
-    // curl_easy_init мог не выделить память — тогда все вызовы ниже с nullptr
-    // отвечают «плохой аргумент», и сессия кончается как «нет соединения».
     const Handle h(curl_easy_init(), curl_easy_cleanup);
     CURL* c = h.get();
-    curl_easy_setopt(c, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(c, CURLOPT_CONNECT_ONLY, 2L);       // 2 — WebSocket: рукопожатие делает libcurl
-    curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "wss");   // только шифрованный WebSocket, без перенаправлений
+    // Каждая настройка должна быть принята: без одной из них (libcurl без
+    // нужной возможности, нет памяти под соединение — тогда c пусто и всё
+    // отвечает «плохой аргумент») соединение было бы другим, чем задумано, —
+    // лучше никакого.
+    int refused = 0;
+    refused += curl_easy_setopt(c, CURLOPT_URL, url.c_str()) != CURLE_OK;
+    refused += curl_easy_setopt(c, CURLOPT_CONNECT_ONLY, 2L) != CURLE_OK;      // 2 — WebSocket: рукопожатие делает libcurl
+    refused += curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "wss") != CURLE_OK;  // только шифрованный WebSocket, без перенаправлений
     // В режиме CONNECT_ONLY предел действует только на curl_easy_perform (TCP,
     // TLS и ответ узла на переход к WebSocket): идущую сессию он не обрывает.
     // Без него узел, принявший TLS и молчащий на переход, держал бы поток вечно.
-    curl_easy_setopt(c, CURLOPT_TIMEOUT, HANDSHAKE_SEC);
-    curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 1L);
-    curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 2L);
-    curl_easy_setopt(c, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);  // не ниже TLS 1.2
-    curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
-    curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, onProgress);
+    refused += curl_easy_setopt(c, CURLOPT_TIMEOUT, HANDSHAKE_SEC) != CURLE_OK;
+    refused += curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L) != CURLE_OK;
+    refused += curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 1L) != CURLE_OK;
+    refused += curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 2L) != CURLE_OK;
+    refused += curl_easy_setopt(c, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2) != CURLE_OK;  // не ниже TLS 1.2
+    refused += curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L) != CURLE_OK;
+    refused += curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, onProgress) != CURLE_OK;
 #ifdef WS_HEADS_TEST
     // Только в сборке живой проверки (tests/ws_heads_live_test.py): свой
     // корневой сертификат узла-обманщика на 127.0.0.1. В боте этой строки нет.
-    if (const char* ca = std::getenv("WS_HEADS_TEST_CA")) curl_easy_setopt(c, CURLOPT_CAINFO, ca);  // NOLINT(concurrency-mt-unsafe)
+    if (const char* ca = std::getenv("WS_HEADS_TEST_CA")) refused += curl_easy_setopt(c, CURLOPT_CAINFO, ca) != CURLE_OK;  // NOLINT(concurrency-mt-unsafe)
+    if (testFault("setopt")) ++refused;
 #endif
+    if (refused != 0) {
+        note(std::cerr, host, "настройка не принята", "libcurl не принял настроек соединения: " + std::to_string(refused), true);
+        return 0;
+    }
     const CURLcode rc = curl_easy_perform(c);
     if (rc != CURLE_OK) {
         // Соединение прервала остановка бота — это не отказ узла.
@@ -310,11 +320,13 @@ void loop() {
 }
 
 void stopThread() {
+    const std::lock_guard<std::mutex> one(g_threadMu);
     g_stop.store(true, std::memory_order_relaxed);
     if (g_thread.joinable()) g_thread.join();
 }
 
 void startThread() {
+    const std::lock_guard<std::mutex> one(g_threadMu);
     if (g_thread.joinable()) return;
     const char* env = std::getenv("WHALE_WS_URL");  // NOLINT(concurrency-mt-unsafe): окружение не меняется
     if (env != nullptr && *env == '\0') {

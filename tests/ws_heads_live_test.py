@@ -439,6 +439,9 @@ class Live(unittest.TestCase):
             if ln.startswith("@ "):
                 _, ms, ok, num, label = ln.split(" ", 4)
                 rows.append((int(ms), int(ok), int(num), label))
+            elif ln.startswith("@files "):
+                before, after = (int(x) for x in ln.split()[1:])
+                self.assertEqual(after, before, "после остановки открытых файлов больше, чем до запуска")
             elif ln.startswith("@stop "):
                 stop = int(ln.split()[1])
                 self.assertEqual(ln.split()[2], "0", "после остановки узел не может быть живым")
@@ -446,10 +449,12 @@ class Live(unittest.TestCase):
         self.assertNotIn(KEY, log, "ключ из адреса узла попал в журнал")
         if leave:
             self.assertIn("@exit\n", log)
+            self.assertNotIn("@files", log)
             self.assertLess(wall, secs + 2, "выход ждал поток дольше ~1 с")
             return rows, log, stop
         self.assertGreaterEqual(stop, 0)
         self.assertLess(stop, 1500, "остановка дольше 1,5 с")
+        self.assertIn("@files ", log)
         return rows, log, stop
 
     def test_refusal_wrong_chain_then_honest(self) -> None:
@@ -678,6 +683,34 @@ class Live(unittest.TestCase):
             self.assertTrue(lines)
             self.assertEqual(len(lines), len(set(lines)), log)
             self.assertFalse(any(r[1] for r in rows))
+
+    def test_many_sessions_keep_no_files(self) -> None:
+        # Много сессий подряд (узел закрывает, рвёт TCP, не проходит проверку
+        # сертификата): открытые файлы не копятся — каждое соединение
+        # закрыто (drive сверяет их число до запуска и после остановки).
+        nodes = [Node(closes, self.cert()), Node(drops, self.cert()), Node(honest(1), self.cert("evil"))]
+        try:
+            self.drive(",".join(n.url for n in nodes), 7)
+        finally:
+            for n in nodes:
+                n.close()
+        self.assertGreaterEqual(sum(len(n.conns) for n in nodes), 5)
+
+    def test_setopt_refused_means_no_connection(self) -> None:
+        # libcurl не принял настройку (в первой сессии): соединения нет, в
+        # журнал и в /stats — причина; следующая сессия — как обычно.
+        node = Node(honest(1), self.cert())
+        try:
+            rows, log, _ = self.drive(node.url, 3.5, fault="setopt")
+        finally:
+            node.close()
+        self.assertIn(f"[WS] 127.0.0.1:{node.port}: libcurl не принял настроек соединения: 1\n", log)
+        self.assertEqual(len(node.conns), 1, "с непринятой настройкой соединяться нельзя")
+        self.assertIn(f"@fail 127.0.0.1:{node.port}: libcurl не принял настроек соединения: 1 (", log)  # для /stats
+        # Это неудачная сессия: один узел — следующая попытка через 2 с, а не через 1.
+        first = next(r[0] for r in rows if r[1])
+        self.assertGreater(first, 1700)
+        self.assertTrue(rows[-1][1])
 
     def test_first_block_is_logged(self) -> None:
         # Первый блок сессии — строка «блоки идут» с его номером (по журналу

@@ -5,15 +5,24 @@
 //
 //   ws_heads_live <секунд>  — запустить слежение, каждые 100 мс печатать
 //   «@ мс ok номер узел», потом «@fail <последний отказ>», остановить и
-//   напечатать «@stop мс ok».
+//   напечатать «@stop мс ok» и «@files до после» (открытых файлов).
 //   ws_heads_live <секунд> exit — то же, но вместо остановки — std::exit(3).
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <string>
 #include <thread>
 #include <curl/curl.h>
 #include "../ws_heads.h"
+
+// Открытых файлов процесса (соединения — тоже файлы): после остановки —
+// столько же, сколько до запуска, сколько бы сессий ни было.
+static long openFiles() {
+    long n = 0;
+    for ([[maybe_unused]] const auto& e : std::filesystem::directory_iterator("/proc/self/fd")) ++n;
+    return n;
+}
 
 int main(int argc, char** argv) {
     const double secs = argc > 1 ? std::atof(argv[1]) : 3.0;
@@ -22,6 +31,7 @@ int main(int argc, char** argv) {
     auto ms = [&] {
         return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
     };
+    const long files0 = openFiles();
     startWsBsc();
     startWsBsc();  // второй вызов при живом потоке — ничего
     while (ms() < static_cast<long long>(secs * 1000)) {
@@ -40,6 +50,7 @@ int main(int argc, char** argv) {
     stopWsBsc();
     std::cout << "@stop " << ms() - s0 << " " << (wsHeadsOk() ? 1 : 0) << std::endl;
     stopWsBsc();  // повторная остановка — ничего
+    std::cout << "@files " << files0 << " " << openFiles() << std::endl;
     curl_global_cleanup();
     return 0;
 }

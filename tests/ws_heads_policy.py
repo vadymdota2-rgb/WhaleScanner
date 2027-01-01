@@ -61,14 +61,17 @@ class Policy(unittest.TestCase):
 
     def test_tls_and_protocol(self) -> None:
         src = code(read("ws_heads.cpp"))
-        self.assertIn('curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "wss");', src)
-        self.assertIn("curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 1L);", src)
-        self.assertIn("curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 2L);", src)
+        self.assertIn('refused += curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "wss") != CURLE_OK;', src)
+        # Каждая настройка соединения проверена: не принята — не соединяться.
+        self.assertEqual(src.count("curl_easy_setopt("), src.count("refused += curl_easy_setopt("))
+        self.assertLess(src.index("if (refused != 0) {"), src.index("curl_easy_perform(c)"))
+        self.assertIn("refused += curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 1L) != CURLE_OK;", src)
+        self.assertIn("refused += curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 2L) != CURLE_OK;", src)
         self.assertNotRegex(src, r"VERIFY(PEER|HOST),\s*0")
         self.assertNotIn("FOLLOWLOCATION", src)
         # Предел на всё соединение вместе с переходом к WebSocket: без него узел,
         # принявший TLS и молчащий на переход, держал бы поток вечно.
-        self.assertIn("curl_easy_setopt(c, CURLOPT_TIMEOUT, HANDSHAKE_SEC);", src)
+        self.assertIn("refused += curl_easy_setopt(c, CURLOPT_TIMEOUT, HANDSHAKE_SEC) != CURLE_OK;", src)
         self.assertNotIn("ws://", read("ws_heads_logic.h").split("DEFAULT_URLS")[1].split(";")[0])
 
     def test_url_never_logged(self) -> None:
@@ -118,7 +121,7 @@ class Policy(unittest.TestCase):
         self.assertEqual(src.count("curl_easy_cleanup"), 2, "соединение закрывает только Handle")
         self.assertIn("const Bye bye(c);", src)   # кадр закрытия при любом выходе из сессии
         self.assertIn("const NotLive guard;", src)
-        self.assertIn("curl_easy_setopt(c, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);", src)
+        self.assertIn("refused += curl_easy_setopt(c, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2) != CURLE_OK;", src)
         # std::exit при живом потоке: поток останавливает обработчик atexit,
         # поставленный до запуска потока (иначе поток не запускается).
         start = src.split("void startThread() {", 1)[1].split("\n}\n", 1)[0]
