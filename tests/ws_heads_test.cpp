@@ -53,7 +53,7 @@ static void limits() {
     CHECK(LAG_SEC == 60);
     CHECK(FUTURE_SEC == 120);
     CHECK(JUMP_BASE == 1000);
-    CHECK(JUMP_PER_SEC == 5);
+    CHECK(JUMP_PER_SEC == 50);
     CHECK(MAX_MESSAGE == 262144);
     CHECK(MAX_URLS == 8);
     CHECK(MAX_URL == 512);
@@ -317,9 +317,17 @@ static void clocks() {
     CHECK(one.onMessage(head("0xs1", 1, t), t, t) == Why::None && one.blocks() == 1 && one.top() == 1);
     Session j5 = ready(t, 0, 0);
     CHECK(j5.onMessage(head("0xs1", 90'000'000, t), t, t) == Why::None && j5.top() == 90'000'000);
+    // Сеть быстрее нынешней (10 блоков в секунду) и час без узла: честный
+    // номер принимается — иначе лучший номер не обновился бы никогда.
+    Session fast = ready(t + 3600, 1000, t);
+    CHECK(fast.onMessage(head("0xs1", 1000 + 10 * 3600, t + 3600), t + 3600, t + 3600) == Why::None);
     // После принятого блока скачок считается от него.
     CHECK(j5.onMessage(head("0xs1", 90'000'000 + JUMP_BASE + JUMP_PER_SEC * 2, t), t + 2, t + 2) == Why::None);
-    CHECK(j5.onMessage(head("0xs1", 90'000'000 + JUMP_BASE * 2 + JUMP_PER_SEC * 2 + 11, t), t + 3, t + 3) == Why::Jump);
+    CHECK(j5.onMessage(head("0xs1", 90'000'000 + JUMP_BASE * 2 + JUMP_PER_SEC * 3, t), t + 3, t + 3) == Why::None);
+    Session over = ready(t, 0, 0);
+    CHECK(over.onMessage(head("0xs1", 90'000'000, t), t, t) == Why::None);
+    CHECK(over.onMessage(head("0xs1", 90'000'000 + JUMP_BASE + JUMP_PER_SEC * 2, t), t + 2, t + 2) == Why::None);
+    CHECK(over.onMessage(head("0xs1", 90'000'000 + JUMP_BASE * 2 + JUMP_PER_SEC * 3 + 1, t), t + 3, t + 3) == Why::Jump);
 }
 
 static void stale() {
