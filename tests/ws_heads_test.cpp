@@ -50,7 +50,7 @@ static void limits() {
     CHECK(CHAIN_BSC == 56);
     CHECK(HELLO_SEC == 5);
     CHECK(STALE_SEC == 15);
-    CHECK(LAG_SEC == 60);
+    CHECK(LAG_SEC == 10);
     CHECK(FUTURE_SEC == 120);
     CHECK(JUMP_BASE == 1000);
     CHECK(JUMP_PER_SEC == 50);

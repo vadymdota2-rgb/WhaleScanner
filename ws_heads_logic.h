@@ -39,7 +39,12 @@ inline constexpr std::string_view DEFAULT_URLS = "wss://bsc-rpc.publicnode.com,w
 inline constexpr int64_t CHAIN_BSC = 56;      // eth_chainId BNB Smart Chain
 inline constexpr int64_t HELLO_SEC = 5;       // сеть и подписка не подтверждены за столько — другой узел
 inline constexpr int64_t STALE_SEC = 15;      // нового блока нет дольше — узел замолчал (блок BSC — меньше секунды)
-inline constexpr int64_t LAG_SEC = 60;        // блок старше по своей метке времени — узел отстал от сети
+// Блок старше по своей метке времени — узел отстал от сети, другой узел.
+// Здоровый узел отстаёт на десятки миллисекунд, блок — 0,45 с; при пределе
+// 60 с узел, отстающий на полминуты, считался живым, и алерты шли на
+// полминуты позже, чем по HTTP (ревизия 01.01.2027). Часы сервера сбились
+// больше чем на LAG_SEC — WebSocket не верит узлам, бот идёт по HTTP.
+inline constexpr int64_t LAG_SEC = 10;
 inline constexpr int64_t FUTURE_SEC = 120;    // метка блока впереди часов сервера — не верим
 inline constexpr int64_t JUMP_BASE = 1000;    // номер впереди лучшего известного больше чем на столько…
 // …плюс JUMP_PER_SEC блоков на каждую прошедшую секунду — порча. В сети
