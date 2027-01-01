@@ -390,10 +390,13 @@ static void flood() {
     Session h(0, 0, 0);
     CHECK(h.traffic(SIZE_MAX, 1) == Why::Flood);               // огромный кусок — без переполнения
     CHECK(h.traffic(0, 2) == Why::None);
-    Session z(0, 0, 0);
-    CHECK(z.traffic(0, 0) == Why::None);                       // секунда 0 — тоже секунда (не «ещё не было»)
-    for (int64_t i = 1; i < FLOOD_CHUNKS; ++i) CHECK(z.traffic(0, 0) == Why::None);
-    CHECK(z.traffic(0, 0) == Why::Flood);
+    // Счёт идёт с начала сессии: в её первую секунду — та же мера.
+    Session z(4, 0, 0);
+    for (int64_t i = 0; i < FLOOD_CHUNKS; ++i) CHECK(z.traffic(0, 4) == Why::None);
+    CHECK(z.traffic(0, 4) == Why::Flood);
+    Session y(9, 0, 0);
+    CHECK(y.traffic(FLOOD_BYTES, 9) == Why::None);
+    CHECK(y.traffic(1, 9) == Why::Flood);
 }
 
 // Случайные сообщения: из настоящих — порча байтов, обрезка, склейка.

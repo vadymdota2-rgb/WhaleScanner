@@ -183,7 +183,7 @@ inline constexpr auto WHY_TEXT = std::to_array<const char*>({
 // невозможный скачок номера считается от него.
 class Session {
 public:
-    Session(int64_t mono, int64_t top, int64_t topAt) : start_(mono), top_(top), topAt_(topAt), aliveAt_(mono) {}
+    Session(int64_t mono, int64_t top, int64_t topAt) : start_(mono), top_(top), topAt_(topAt), aliveAt_(mono), second_(mono) {}
 
     // Сообщение узла. Разбор — без исключений: мусор пропускается.
     [[nodiscard]] Why onMessage(std::string_view msg, int64_t wall, int64_t mono) {
@@ -283,7 +283,7 @@ private:
     int64_t aliveAt_;         // mono: подтверждение подписки или последний свежий блок
     bool readyOnce_ = false;
     uint64_t blocks_ = 0;
-    int64_t second_ = -1;     // секунда (mono), за которую считается поток
+    int64_t second_;          // секунда (mono), за которую считается поток; с начала сессии
     int64_t chunks_ = 0;
     int64_t bytes_ = 0;
     bool chainOk_ = false;

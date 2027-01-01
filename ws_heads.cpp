@@ -257,7 +257,7 @@ void startThread() {
     std::cout << std::endl;
     g_stop.store(false, std::memory_order_relaxed);
 #ifdef WS_HEADS_TEST
-    if (testFault("thread")) throw 42;  // и не std::exception: чужой код может бросить что угодно
+    if (testFault("thread")) throw "проверка";  // и не std::exception: чужой код может бросить что угодно
 #endif
     g_thread = std::thread(loop);
 }
