@@ -32,6 +32,7 @@ import tempfile
 import threading
 import time
 import unittest
+from collections.abc import Callable
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CURL_CONFIG = os.environ.get("CURL_CONFIG", "curl-config")
@@ -129,16 +130,21 @@ class Conn:
         return len(self.texts) >= 2
 
 
-def head(sub: str, n: int, ts: float | None = None) -> dict:
+def head(sub: str, n: int, ts: float | None = None) -> dict[str, object]:
     return {"jsonrpc": "2.0", "method": "eth_subscription",
             "params": {"subscription": sub, "result": {"number": hex(n), "timestamp": hex(int(ts or time.time())), "hash": "0x" + "ab" * 32}}}
+
+
+Script = Callable[["Conn", "Node"], None]   # что узел делает с клиентом
 
 
 class Node:
     """Узел на своём порту; script(conn, node) — что он делает с клиентом."""
 
-    def __init__(self, script, cert: tuple[str, str], tls: bool = True) -> None:
-        self.script, self.conns, self.stop = script, [], False
+    def __init__(self, script: Script, cert: tuple[str, str], tls: bool = True) -> None:
+        self.script = script
+        self.conns: list[Conn | None] = []
+        self.stop = False
         self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.ctx.load_cert_chain(*cert)
         self.tls = tls
@@ -151,6 +157,14 @@ class Node:
         self.url = f"wss://127.0.0.1:{self.port}/ws/{KEY}?token={KEY}"
         self.t = threading.Thread(target=self.serve, daemon=True)
         self.t.start()
+
+
+    def got(self, i: int) -> Conn:
+        """Соединение номер i, дошедшее до WebSocket (не None)."""
+        c = self.conns[i]
+        if c is None:
+            raise AssertionError(f"соединение {i} не дошло до WebSocket")
+        return c
 
     def serve(self) -> None:
         while not self.stop:
@@ -200,7 +214,7 @@ class Node:
         self.sock.close()
 
 
-def honest(start: int, sub: str = "0xs1", extras: bool = False):
+def honest(start: int, sub: str = "0xs1", extras: bool = False) -> Script:
     """Честный узел: ответы в обратном порядке, блок каждые 0,2 с."""
     def run(c: Conn, node: Node) -> None:
         if not c.requests():
@@ -396,15 +410,14 @@ class Live(unittest.TestCase):
     def cert(self, name: str = "good") -> tuple[str, str]:
         return f"{self.tmp}/{name}.crt", f"{self.tmp}/{name}.key"
 
-    def drive(self, urls: str | None, secs: float, ca: bool = True, idle: bool = True,
+    def drive(self, urls: str, secs: float, ca: bool = True, idle: bool = True,
               fault: str = "", leave: bool = False) -> tuple[list[tuple[int, int, int, str]], str, int]:
         env = {**os.environ, "WS_HEADS_TEST_CA": self.cert()[0]} if ca else dict(os.environ)
         env.pop("WS_HEADS_TEST_FAULT", None)
         if fault:
             env["WS_HEADS_TEST_FAULT"] = fault
-        env.pop("WHALE_WS_URL", None)
-        if urls is not None:
-            env["WHALE_WS_URL"] = urls
+        # Всегда свой список: узлы по умолчанию — в интернете, проверка туда не ходит.
+        env["WHALE_WS_URL"] = urls
         if os.environ.get("WS_HEADS_PROFILE_DIR"):  # покрытие: свой файл на каждый запуск
             env["LLVM_PROFILE_FILE"] = os.path.join(os.environ["WS_HEADS_PROFILE_DIR"], "live-%p.profraw")
         cpu0 = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -453,7 +466,7 @@ class Live(unittest.TestCase):
         self.assertRegex(log, rf"@fail 127\.0\.0\.1:{nodes[1].port}: не та сеть — сеть 1, блоков не было \(\d+ с назад\)\n")
         self.assertEqual(len(nodes[0].conns), 1)
         self.assertEqual(len(nodes[1].conns), 1)
-        c = good.conns[0]
+        c = good.got(0)
         self.assertEqual([json.loads(t) for t in c.texts[:2]],
                          [{"jsonrpc": "2.0", "id": 1, "method": "eth_chainId", "params": []},
                           {"jsonrpc": "2.0", "id": 2, "method": "eth_subscribe", "params": ["newHeads"]}])
@@ -480,8 +493,8 @@ class Live(unittest.TestCase):
         self.assertIn("невозможный номер блока", log)
         self.assertIn("узел отстал", log)
         # Уходя с узла — кадр закрытия с кодом 1000 (RFC 6455).
-        self.assertEqual(nodes[0].conns[0].closes, [b"\x03\xe8"])
-        self.assertEqual(nodes[1].conns[0].closes, [b"\x03\xe8"])
+        self.assertEqual(nodes[0].got(0).closes, [b"\x03\xe8"])
+        self.assertEqual(nodes[1].got(0).closes, [b"\x03\xe8"])
         nums = [r[2] for r in rows]
         self.assertLess(max(nums), 900_000)
         self.assertIn(1002, nums)
@@ -609,7 +622,7 @@ class Live(unittest.TestCase):
         finally:
             node.close()
         self.assertEqual(len(node.conns), 1, "сессию оборвало")
-        self.assertEqual(node.conns[0].closes, [b"\x03\xe8"], "остановка — без кадра закрытия")
+        self.assertEqual(node.got(0).closes, [b"\x03\xe8"], "остановка — без кадра закрытия")
         self.assertTrue(all(r[1] for r in rows if r[0] > 1500))
         self.assertNotIn("соединение закрыто", log)
 
@@ -638,7 +651,7 @@ class Live(unittest.TestCase):
         self.assertTrue(rows[-1][1])
         self.assertNotIn("@stop", log)
         self.assertEqual(len(node.conns), 1)
-        self.assertIn(b"\x03\xe8", node.conns[0].closes)
+        self.assertIn(b"\x03\xe8", node.got(0).closes)
 
     def test_failures_back_off(self) -> None:
         # Узел отказывает или не проходит проверку сертификата: повторы — через

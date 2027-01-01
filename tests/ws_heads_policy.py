@@ -56,8 +56,8 @@ class Policy(unittest.TestCase):
                     self.assertNotIn("WS_HEADS_TEST", ln, f"{f}: сборка бота с корнем проверки")
         for base, _, names in os.walk(os.path.join(ROOT, "deploy")):
             for n in names:
-                with open(os.path.join(base, n), encoding="utf-8", errors="replace") as f:
-                    self.assertNotIn("WS_HEADS_TEST", f.read(), f"{n}: корень проверки в выкате")
+                with open(os.path.join(base, n), encoding="utf-8", errors="replace") as fh:
+                    self.assertNotIn("WS_HEADS_TEST", fh.read(), f"{n}: корень проверки в выкате")
 
     def test_tls_and_protocol(self) -> None:
         src = code(read("ws_heads.cpp"))

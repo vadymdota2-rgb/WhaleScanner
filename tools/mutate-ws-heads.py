@@ -39,7 +39,7 @@ CXX = os.environ.get("CXX", "g++")
 TESTS = ["tests/ws_heads_test.cpp", "tests/ws_heads_live.cpp", "tests/ws_heads_live_test.py"]
 
 TIMING = "время ожидания: поведение то же, тесты на часах это не различают"
-EQUIV: dict = {
+EQUIV: dict[tuple[str, str, str], str] = {
     ("ws_heads.cpp", "constexpr int POLL_MS = 500;           // ожидание данных узла: заодно и шаг проверки часов и остановки", "500→501@24"): TIMING,
     ("ws_heads.cpp", "constexpr long HANDSHAKE_SEC = 10;     // TCP, TLS и переход на WebSocket — не дольше", "10→11@31"): TIMING,
     ("ws_heads.cpp", "std::atomic<int64_t> g_headAt{0};      // когда он пришёл (mono)", "0→1@30"):
@@ -134,7 +134,7 @@ def check(work: str, part: str) -> str:
     return "killed" if run.returncode else "survived"
 
 
-def run_one(args: tuple) -> str:
+def run_one(args: tuple[str, int, str, str]) -> str:
     path, n, new, part = args
     with tempfile.TemporaryDirectory() as work:
         setup(work)
@@ -165,8 +165,8 @@ def main() -> int:
             if (PARTS[p], src, label) not in EQUIV and (not a.k or a.k in src)]
     shard = os.environ.get("MUTATE_SHARD", "")
     if shard:
-        i, k = (int(x) for x in shard.split("/"))
-        todo = todo[i::k]
+        part_no, parts_of = (int(x) for x in shard.split("/"))
+        todo = todo[part_no::parts_of]
     if a.list:
         for path, n, _, label, src, _ in todo:
             print(f"{path}:{n + 1}: {label}  | {src[:90]}")

@@ -96,6 +96,29 @@ jobs:
       - name: Покрытие соединения — 100 % строк и функций, ветвления без новых пропусков
         run: bash tools/coverage-ws-heads.sh
 
+  # Python-части ws_heads (живой тест с узлами-обманщиками, правила кода,
+  # мутации) — тем же анализатором, что торговля, и строгими типами.
+  ws-heads-lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: "3.11"
+      - name: Анализатор Python
+        run: >-
+          pipx run ruff==0.15.8 check --target-version py310
+          --select E,F,W,B,UP,SIM,PL,RUF,S,BLE,I
+          --ignore E501,PLR2004,RUF001,RUF002,RUF003,S310,S603,S607,PLR0911,PLR0912,PLR0913,PLR0915,PLR0917
+          tests/ws_heads_live_test.py tests/ws_heads_policy.py tools/mutate-ws-heads.py
+      - name: Строгие типы (mypy --strict)
+        run: >-
+          pipx run mypy==1.11.2 --strict --python-version 3.10
+          tests/ws_heads_live_test.py tests/ws_heads_policy.py tools/mutate-ws-heads.py
+
   ws-heads-mutation:
     runs-on: ubuntu-latest
     timeout-minutes: 45
