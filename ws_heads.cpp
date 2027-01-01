@@ -35,7 +35,7 @@ constexpr long HANDSHAKE_SEC = 10;     // TCP, TLS и переход на WebSoc
 std::atomic<int64_t> g_head{0};        // лучший принятый номер блока
 std::atomic<int64_t> g_headAt{0};      // когда он пришёл (mono)
 std::atomic<int64_t> g_freshAt{0};     // когда пришёл последний свежий блок, любой (mono)
-std::atomic<bool> g_live{false};       // сессия с узлом идёт и узел подтверждён
+std::atomic<bool> g_live{false};       // сессия идёт, и от узла уже пришёл свежий блок
 std::atomic<bool> g_stop{false};
 
 std::mutex g_mu;                       // список узлов, номер нынешнего, последний отказ
@@ -114,8 +114,8 @@ void logFault(const char* prefix, const char* tail) noexcept {
 }
 
 // Строка журнала о узле — через g_gate: тот же узел и тот же вид причины
-// (kind — только наши слова) — не чаще раза в 10 минут, с числом случаев; и
-// запомнить как последний отказ. Текст узла в what в ключ не входит: узел,
+// (kind — только наши слова) — не чаще раза в 10 минут, с числом случаев;
+// failure — ещё и последний отказ для /stats. Текст узла в what в ключ не входит: узел,
 // отвечающий каждый раз по-новому, иначе писал бы строку при каждой попытке.
 void note(std::ostream& out, const std::string& host, const std::string& kind, const std::string& what, bool failure) {
     if (failure) {
@@ -161,7 +161,7 @@ wsheads::Why drain(CURL* c, wsheads::Assembler& asm_, wsheads::Session& s) {
         if (rc == CURLE_AGAIN) return wsheads::Why::None;
         if (rc != CURLE_OK || meta == nullptr || (meta->flags & CURLWS_CLOSE) != 0) return wsheads::Why::Closed;
         if (const auto why = s.traffic(n, monoSec()); why != wsheads::Why::None) return why;
-        // Двоичное и служебное (PONG) сборщик пропускает: text у них ложно.
+        // Двоичное и служебное (PING, PONG) сборщик пропускает: text у них ложно.
         const bool text = (meta->flags & CURLWS_TEXT) != 0;
         const bool cont = (meta->flags & CURLWS_CONT) != 0;
         const auto out = asm_.feed(text, cont, static_cast<uint64_t>(meta->bytesleft), std::string_view(buf.data(), n));
@@ -231,7 +231,7 @@ uint64_t session(const std::string& url, size_t idx) {
     int refused = 0;
     refused += curl_easy_setopt(c, CURLOPT_URL, url.c_str()) != CURLE_OK;
     refused += curl_easy_setopt(c, CURLOPT_CONNECT_ONLY, 2L) != CURLE_OK;      // 2 — WebSocket: рукопожатие делает libcurl
-    refused += curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "wss") != CURLE_OK;  // только шифрованный WebSocket, без перенаправлений
+    refused += curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "wss") != CURLE_OK;  // только шифрованный WebSocket (перенаправлений libcurl и так не делает)
     // В режиме CONNECT_ONLY предел действует только на curl_easy_perform (TCP,
     // TLS и ответ узла на переход к WebSocket): идущую сессию он не обрывает.
     // Без него узел, принявший TLS и молчащий на переход, держал бы поток вечно.
@@ -374,10 +374,8 @@ void startWsBsc() noexcept {
     }
 }
 
-void stopWsBsc() {
-    stopThread();
-    g_live.store(false, std::memory_order_relaxed);
-}
+// «Живого узла» после остановки нет: его снимает страж сессии (NotLive).
+void stopWsBsc() { stopThread(); }
 
 bool wsHeadsOk() noexcept {
     return g_live.load(std::memory_order_relaxed) &&

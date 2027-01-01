@@ -19,5 +19,5 @@ void stopWsBsc();   // остановить и дождаться потока (
 
 bool wsHeadsOk() noexcept;         // узел подтверждён и свежий блок был не позже 15 с назад
 int64_t wsHeadsLatest() noexcept;  // лучший принятый номер блока (0 — ещё не было)
-std::string wsHeadsActiveLabel();  // адрес нынешнего узла без пути («—» — ещё не было)
+std::string wsHeadsActiveLabel();  // сервер узла последней сессии, без пути («—» — ещё не было); нынешний — если wsHeadsOk()
 std::string wsHeadsLastFailure();  // «узел: причина (N с назад)» — последний отказ; пусто — не было. Текст узла — экранировать для HTML
