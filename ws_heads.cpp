@@ -272,9 +272,9 @@ uint64_t session(const std::string& url, size_t idx) {
         }
     }
     if (why != wsheads::Why::None) {
-        const std::string kind = std::string(wsheads::whyText(why)) + (s.blocks() > 0 ? ", блоки были" : ", блоков не было");
-        note(std::cerr, host, kind, std::string(wsheads::whyText(why)) + (s.note().empty() ? "" : " — " + s.note()) +
-             (s.blocks() > 0 ? ", блоки были" : ", блоков не было"), true);
+        const std::string reason = wsheads::whyText(why);
+        const char* had = s.blocks() > 0 ? ", блоки были" : ", блоков не было";
+        note(std::cerr, host, reason + had, reason + (s.note().empty() ? "" : " — " + s.note()) + had, true);
     }
     return s.blocks();
 }
