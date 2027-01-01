@@ -162,6 +162,8 @@ Requests, Please apply an OnFinality API key» — убран.
 
 ## Проверка на сервере
 
+Полная проверка для Claude на сервере — `docs/check-ws-server.md`. Коротко:
+
 ```bash
 journalctl -u whalescanner --since "-1 hour" --no-pager | grep '\[WS\]' | tail -n 20
 ```
