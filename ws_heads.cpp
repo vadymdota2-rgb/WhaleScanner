@@ -111,15 +111,17 @@ void logFault(const char* prefix, const char* tail) noexcept {
     std::cerr.flush();
 }
 
-// Строка журнала о узле — через g_gate: тот же узел и та же причина — не
-// чаще раза в 10 минут, с числом случаев; и запомнить как последний отказ.
-void note(std::ostream& out, const std::string& host, const std::string& what, bool failure) {
+// Строка журнала о узле — через g_gate: тот же узел и тот же вид причины
+// (kind — только наши слова) — не чаще раза в 10 минут, с числом случаев; и
+// запомнить как последний отказ. Текст узла в what в ключ не входит: узел,
+// отвечающий каждый раз по-новому, иначе писал бы строку при каждой попытке.
+void note(std::ostream& out, const std::string& host, const std::string& kind, const std::string& what, bool failure) {
     if (failure) {
         const std::lock_guard<std::mutex> l(g_mu);
         g_lastFail = host + ": " + what;
         g_lastFailAt = monoSec();
     }
-    const uint64_t times = g_gate.admit(host + '\n' + what, monoSec());
+    const uint64_t times = g_gate.admit(host + '\n' + kind, monoSec());
     if (times != 0) say(out, wsheads::logLine(host, what, times));
 }
 
@@ -240,7 +242,10 @@ uint64_t session(const std::string& url, size_t idx) {
     const CURLcode rc = curl_easy_perform(c);
     if (rc != CURLE_OK) {
         // Соединение прервала остановка бота — это не отказ узла.
-        if (!g_stop.load(std::memory_order_relaxed)) note(std::cerr, host, std::string("нет соединения — ") + curl_easy_strerror(rc), true);
+        if (!g_stop.load(std::memory_order_relaxed)) {
+            const std::string what = std::string("нет соединения — ") + curl_easy_strerror(rc);  // текст libcurl, не узла
+            note(std::cerr, host, what, what, true);
+        }
         return 0;
     }
     const Bye bye(c);
@@ -254,7 +259,7 @@ uint64_t session(const std::string& url, size_t idx) {
     wsheads::Why why = wsheads::Why::Closed;
     uint64_t seen = 0;
     if (sendText(c, wsheads::ASK_CHAIN) && sendText(c, wsheads::ASK_SUB)) {
-        note(std::cout, host, "соединено, жду сеть и подписку", false);
+        note(std::cout, host, "соединено", "соединено, жду сеть и подписку", false);
         why = wsheads::Why::None;
         while (why == wsheads::Why::None && !g_stop.load(std::memory_order_relaxed)) {
             why = drain(c, asm_, s);
@@ -267,7 +272,8 @@ uint64_t session(const std::string& url, size_t idx) {
         }
     }
     if (why != wsheads::Why::None) {
-        note(std::cerr, host, std::string(wsheads::whyText(why)) + (s.note().empty() ? "" : " — " + s.note()) +
+        const std::string kind = std::string(wsheads::whyText(why)) + (s.blocks() > 0 ? ", блоки были" : ", блоков не было");
+        note(std::cerr, host, kind, std::string(wsheads::whyText(why)) + (s.note().empty() ? "" : " — " + s.note()) +
              (s.blocks() > 0 ? ", блоки были" : ", блоков не было"), true);
     }
     return s.blocks();

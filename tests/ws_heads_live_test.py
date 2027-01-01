@@ -233,6 +233,14 @@ def refuses(c: Conn, node: Node) -> None:
         c.pump(1)
 
 
+def refuses_new_text(c: Conn, node: Node) -> None:
+    # Отказ с новым текстом при каждой попытке.
+    if c.requests():
+        for i in (1, 2):
+            c.text({"jsonrpc": "2.0", "id": i, "error": {"code": -32029, "message": f"Too Many Requests #{len(node.conns)}"}})
+        c.pump(1)
+
+
 def wrong_chain(c: Conn, node: Node) -> None:
     if c.requests():
         c.text({"jsonrpc": "2.0", "id": 1, "result": "0x1"})
@@ -650,6 +658,21 @@ class Live(unittest.TestCase):
             self.assertTrue(lines)
             self.assertEqual(len(lines), len(set(lines)), log)
             self.assertFalse(any(r[1] for r in rows))
+
+    def test_new_text_does_not_flood_log(self) -> None:
+        # Узел отказывает каждый раз другими словами: в журнал — одна строка
+        # (ключ повтора — узел и вид причины, не текст узла), а последний
+        # отказ для /stats — со свежим текстом.
+        node = Node(refuses_new_text, self.cert())
+        try:
+            _, log, _ = self.drive(node.url, 4.5)
+        finally:
+            node.close()
+        self.assertGreaterEqual(len(node.conns), 2)
+        lines = [ln for ln in log.splitlines() if ln.startswith(f"[WS] 127.0.0.1:{node.port}: узел отказал")]
+        self.assertEqual(lines, [f"[WS] 127.0.0.1:{node.port}: узел отказал — Too Many Requests #1, блоков не было"], log)
+        self.assertIn(f"@fail 127.0.0.1:{node.port}: узел отказал — Too Many Requests #{len(node.conns)}, блоков не было", log)
+        self.assertEqual(log.count(f"[WS] 127.0.0.1:{node.port}: соединено"), 1)
 
     def test_backoff_schedule(self) -> None:
         # Два узла, оба отказывают: попытки по кругу через 1, 2, 2, 4 с —
