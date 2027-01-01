@@ -172,9 +172,11 @@ wsheads::Why drain(CURL* c, wsheads::Assembler& asm_, wsheads::Session& s) {
     return wsheads::Why::None;
 }
 
-// Свежие блоки сессии — наружу, для main.cpp.
-void publish(const wsheads::Session& s, uint64_t& seen) {
+// Свежие блоки сессии — наружу, для main.cpp. Первые блоки сессии — одной
+// строкой в журнал: по нему видно, что блоки идут (дальше они не пишутся).
+void publish(const wsheads::Session& s, uint64_t& seen, const std::string& host) {
     if (s.blocks() == seen) return;
+    const bool first = seen == 0;
     seen = s.blocks();
     const int64_t now = monoSec();
     if (s.top() > g_head.load(std::memory_order_relaxed)) {
@@ -183,6 +185,7 @@ void publish(const wsheads::Session& s, uint64_t& seen) {
     }
     g_freshAt.store(now, std::memory_order_relaxed);
     g_live.store(true, std::memory_order_relaxed);
+    if (first) note(std::cout, host, "блоки идут", "блоки идут, лучший № " + std::to_string(s.top()), false);
 }
 
 // Соединение закрывается и «живого узла» нет при любом выходе из сессии —
@@ -263,7 +266,7 @@ uint64_t session(const std::string& url, size_t idx) {
         why = wsheads::Why::None;
         while (why == wsheads::Why::None && !g_stop.load(std::memory_order_relaxed)) {
             why = drain(c, asm_, s);
-            publish(s, seen);
+            publish(s, seen, host);
 #ifdef WS_HEADS_TEST
             if (s.blocks() > 0 && testFault("session")) throw std::runtime_error(testFaultText());
 #endif

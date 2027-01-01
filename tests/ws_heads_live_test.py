@@ -22,6 +22,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import resource
 import shutil
 import socket
@@ -214,8 +215,9 @@ class Node:
         self.sock.close()
 
 
-def honest(start: int, sub: str = "0xs1", extras: bool = False) -> Script:
-    """Честный узел: ответы в обратном порядке, блок каждые 0,2 с."""
+def honest(start: int, sub: str = "0xs1", extras: bool = False, first_pause: float = 0.2) -> Script:
+    """Честный узел: ответы в обратном порядке, блок каждые 0,2 с (после
+    первого — first_pause)."""
     def run(c: Conn, node: Node) -> None:
         if not c.requests():
             return
@@ -236,7 +238,7 @@ def honest(start: int, sub: str = "0xs1", extras: bool = False) -> Script:
             if not ok:
                 return
             i += 1
-            c.pump(0.2)
+            c.pump(first_pause if i == 1 else 0.2)
     return run
 
 
@@ -458,6 +460,11 @@ class Live(unittest.TestCase):
             for n in nodes:
                 n.close()
         good = nodes[2]
+        # Первый блок сессии — одна строка в журнале: по нему видно, что блоки идут.
+        went = re.findall(rf"^\[WS\] 127\.0\.0\.1:{good.port}: блоки идут, лучший № (\d+)$", log, re.M)
+        self.assertEqual(len(went), 1, log)
+        self.assertGreaterEqual(int(went[0]), 1000)
+        self.assertNotIn(f"127.0.0.1:{nodes[0].port}: блоки идут", log)
         self.assertIn("отброшено адресов: 1 ", log)
         self.assertIn("узел отказал — Too Many Requests [ПОДДЕЛКА] строка", log)  # одной строкой
         self.assertNotIn("\n[ПОДДЕЛКА]", log)
@@ -671,6 +678,19 @@ class Live(unittest.TestCase):
             self.assertTrue(lines)
             self.assertEqual(len(lines), len(set(lines)), log)
             self.assertFalse(any(r[1] for r in rows))
+
+    def test_first_block_is_logged(self) -> None:
+        # Первый блок сессии — строка «блоки идут» с его номером (по журналу
+        # видно, что блоки идут); следующие блоки в журнал не пишутся. После
+        # первого блока узел молчит 1,5 с — номер в строке однозначен.
+        node = Node(honest(5000, first_pause=1.5), self.cert())
+        try:
+            rows, log, _ = self.drive(node.url, 3)
+        finally:
+            node.close()
+        went = re.findall(rf"^\[WS\] 127\.0\.0\.1:{node.port}: (блоки идут.*)$", log, re.M)
+        self.assertEqual(went, ["блоки идут, лучший № 5000"], log)
+        self.assertGreater(rows[-1][2], 5000)
 
     def test_new_text_does_not_flood_log(self) -> None:
         # Узел отказывает каждый раз другими словами: в журнал — одна строка
