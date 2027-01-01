@@ -403,12 +403,12 @@ static void logGate() {
     CHECK(m.admit("k2", 7) == 0);                        // а k2 ещё помнится
 }
 
-// Текст сбоя в буфер без памяти: то же, что logSafe, и никогда за край буфера.
+// Текст сбоя в буфер без памяти: то же, что logSafe, и ни байта дальше написанного.
 static std::string clipped(size_t room, std::string_view s, size_t max) {
     std::vector<char> b(room + 8, '#');
     const size_t n = clip(std::span<char>(b).first(room), s, max);
     CHECK(n <= room);
-    for (size_t i = room; i < b.size(); ++i) CHECK(b[i] == '#');
+    for (size_t i = n; i < b.size(); ++i) CHECK(b[i] == '#');  // дальше написанного — ни байта
     return {b.data(), n};
 }
 

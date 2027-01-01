@@ -89,7 +89,7 @@ void faults(std::string_view s) {
         const size_t max = s.empty() ? 0 : static_cast<unsigned char>(s[0]) % 70;
         const size_t n = wsheads::clip(std::span<char>(b).first(room), s, max);
         require(n <= room, "не больше места");
-        for (size_t i = room; i < b.size(); ++i) require(b[i] == '#', "за край буфера — ни байта");
+        for (size_t i = n; i < b.size(); ++i) require(b[i] == '#', "дальше написанного — ни байта");
         if (room >= max + 3) require(std::string_view(b.data(), n) == premium::logSafe(s, max), "как logSafe");
     }
 }
