@@ -282,6 +282,20 @@ def floods(c: Conn, node: Node) -> None:
         c.send(burst)
 
 
+def noisy(c: Conn, node: Node) -> None:
+    """Подтверждает и шлёт настоящие блоки, а между ними — мусор без пауз."""
+    if not c.requests():
+        return
+    c.text({"jsonrpc": "2.0", "id": 1, "result": "0x38"})
+    c.text({"jsonrpc": "2.0", "id": 2, "result": "0xn"})
+    junk = frame(1, b'{"x":1}') * 2000
+    n = 4000
+    while not node.stop and not c.closed:
+        c.text(head("0xn", n))
+        n += 1
+        c.send(junk)
+
+
 def no_upgrade(c: Conn, node: Node) -> None:
     """Сценарий-метка: Node.one сам держит TLS и молчит на переход."""
 
@@ -372,8 +386,12 @@ class Live(unittest.TestCase):
     def cert(self, name: str = "good") -> tuple[str, str]:
         return f"{self.tmp}/{name}.crt", f"{self.tmp}/{name}.key"
 
-    def drive(self, urls: str | None, secs: float, ca: bool = True, idle: bool = True) -> tuple[list[tuple[int, int, int, str]], str, int]:
+    def drive(self, urls: str | None, secs: float, ca: bool = True, idle: bool = True,
+              fault: str = "") -> tuple[list[tuple[int, int, int, str]], str, int]:
         env = {**os.environ, "WS_HEADS_TEST_CA": self.cert()[0]} if ca else dict(os.environ)
+        env.pop("WS_HEADS_TEST_FAULT", None)
+        if fault:
+            env["WS_HEADS_TEST_FAULT"] = fault
         env.pop("WHALE_WS_URL", None)
         if urls is not None:
             env["WHALE_WS_URL"] = urls
@@ -481,24 +499,70 @@ class Live(unittest.TestCase):
         self.assertTrue(rows[-1][1])
 
     def test_flood_does_not_hold_the_thread(self) -> None:
-        # Узел шлёт мусор без пауз: разбор идёт порциями, между ними — сроки и
-        # остановка. Не подтвердил сеть за 5 с — другой узел.
+        # Узел шлёт мусор без пауз: поток без меры — сразу другой узел (а не
+        # через 5 с молчания); разбор при этом идёт порциями.
         nodes = [Node(floods, self.cert()), Node(honest(30), self.cert())]
         try:
-            rows, log, _ = self.drive(",".join(n.url for n in nodes), 10, idle=False)
+            rows, log, _ = self.drive(",".join(n.url for n in nodes), 5, idle=False)
         finally:
             for n in nodes:
                 n.close()
-        self.assertIn(f"127.0.0.1:{nodes[0].port}: не подтвердил сеть и подписку", log)
+        self.assertIn(f"127.0.0.1:{nodes[0].port}: поток без меры", log)
         first = next(r[0] for r in rows if r[1])
-        self.assertGreater(first, 4500)
-        self.assertLess(first, 9000)
+        self.assertLess(first, 4000)
         # И остановка посреди потока мусора — не дольше 1,5 с (проверяет drive).
         node = Node(floods, self.cert())
         try:
             self.drive(node.url, 2.5, idle=False)
         finally:
             node.close()
+
+    def test_blocks_with_junk_flood(self) -> None:
+        # Узел шлёт настоящие блоки вперемешку с потоком мусора: блоки держали бы
+        # сессию, а мусор — ядро процессора. Мера потока — другой узел.
+        nodes = [Node(noisy, self.cert()), Node(honest(5000), self.cert())]
+        try:
+            rows, log, _ = self.drive(",".join(n.url for n in nodes), 5, idle=False)
+        finally:
+            for n in nodes:
+                n.close()
+        self.assertRegex(log, rf"127\.0\.0\.1:{nodes[0].port}: поток без меры, блоков за сессию [1-9]")
+        self.assertTrue(rows[-1][1] and rows[-1][3] == f"127.0.0.1:{nodes[1].port}")
+
+    def test_fault_inside_session_does_not_kill(self) -> None:
+        # Исключение посреди сессии (в боте — например, нет памяти): бот жив,
+        # соединение закрыто (под ASan утечка — провал), «живого узла» нет,
+        # через паузу — снова узел. Текст сбоя — одной строкой.
+        node = Node(honest(1), self.cert())
+        try:
+            rows, log, _ = self.drive(node.url, 4.5, fault="session")
+        finally:
+            node.close()
+        self.assertIn("[WS] сбой в сессии: сбой для проверки?подделка — дальше по кругу", log)
+        self.assertNotIn("\nподделка", log)
+        self.assertEqual(len(node.conns), 2)
+        # Номер блока появился (publish) — и сразу сбой: дальше пауза без
+        # «живого узла» до следующей сессии.
+        first = next(i for i, r in enumerate(rows) if r[2] > 0)
+        back = next(i for i, r in enumerate(rows) if i > first and r[1])
+        gap = [r[0] for r in rows[first:back] if not r[1]]
+        self.assertTrue(gap, "после сбоя узел остался «живым»")
+        # Сбой — неудачная сессия: пауза 2 с (как после отказа), а не 1 с.
+        self.assertGreater(gap[-1] - gap[0], 1600)
+        self.assertTrue(rows[-1][1])
+
+    def test_thread_start_failure_does_not_kill(self) -> None:
+        # Поток не создался: бот жив, номер блока — по HTTP. Следующий запуск
+        # (проверка зовёт startWsBsc дважды) — уже удачный.
+        node = Node(honest(1), self.cert())
+        try:
+            rows, log, _ = self.drive(node.url, 2.5, fault="thread")
+        finally:
+            node.close()
+        self.assertIn("[WS] поток не запущен: не std::exception — номер блока по HTTP", log)
+        self.assertEqual(log.count("[WS] узлов: 1:"), 2)
+        self.assertEqual(len(node.conns), 1)
+        self.assertTrue(rows[-1][1])
 
     def test_upgrade_never_answered(self) -> None:
         # TLS принят, на переход к WebSocket узел молчит: через 10 с — другой узел.

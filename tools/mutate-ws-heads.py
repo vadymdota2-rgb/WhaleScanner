@@ -49,6 +49,8 @@ EQUIV: dict = {
     ("ws_heads.cpp", "std::atomic<bool> g_live{false};       // сессия с узлом идёт и узел подтверждён", "false→true@25"):
         "до первого блока g_freshAt = 0, а монотонные часы идут с загрузки системы: wsHeadsOk ложно и по свежести "
         "(в первые 15 с после загрузки — истинно, но номер 0, и main.cpp всё равно спрашивает HTTP)",
+    ("ws_heads.cpp", "int fails = 0; ⏎ size_t next = 0; ⏎ size_t n = 1;", "1→2@11"):
+        "n до первого списка: список копируется в начале круга — без него (нет памяти) пауза и номер узла считаются от 2, а не от 1; и только до первой удачной копии",
     ("ws_heads.cpp", "std::atomic<bool> g_stop{false};", "false→true@25"):
         "startWsBsc сбрасывает флаг перед запуском потока",
     ("ws_heads.cpp", "return g_stop.load(std::memory_order_relaxed) ? 1 : 0;", "1→2@48"):

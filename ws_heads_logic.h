@@ -48,6 +48,12 @@ inline constexpr size_t MAX_URL = 512;
 inline constexpr size_t MAX_SUB_ID = 128;     // номер подписки длиннее — не номер
 inline constexpr int WAIT_MAX_SEC = 30;
 inline constexpr int DRAIN_MAX = 256;         // кусков кадров за один разбор: потом — сроки и остановка
+// Поток без меры — атака или поломка узла: в сети — 2–3 заголовка в секунду
+// (~7 КБ/с). Больше FLOOD_CHUNKS кусков кадров или FLOOD_BYTES байт за одну
+// секунду (любых: текст, двоичные, служебные) — другой узел. Иначе узел, что
+// шлёт настоящие блоки вперемешку с мусором, держал бы ядро процессора без конца.
+inline constexpr int64_t FLOOD_CHUNKS = 500;
+inline constexpr int64_t FLOOD_BYTES = int64_t{1} << 20;
 
 // При входе узлу — два запроса сразу: какая сеть и подписка на блоки.
 // Ответы приходят в любом порядке: узнаём их по номеру запроса.
@@ -162,11 +168,12 @@ private:
 };
 
 // Почему сессия кончилась (или None — продолжаем).
-enum class Why : uint8_t { None, Rejected, WrongChain, Silent, Stale, Lagging, Future, Jump, TooBig, Closed };
+enum class Why : uint8_t { None, Rejected, WrongChain, Silent, Stale, Lagging, Future, Jump, TooBig, Flood, Closed };
 
 inline constexpr auto WHY_TEXT = std::to_array<const char*>({
     "", "узел отказал", "не та сеть", "не подтвердил сеть и подписку", "нет новых блоков",
-    "узел отстал", "блок из будущего", "невозможный номер блока", "слишком большое сообщение", "соединение закрыто"});
+    "узел отстал", "блок из будущего", "невозможный номер блока", "слишком большое сообщение", "поток без меры",
+    "соединение закрыто"});
 [[nodiscard]] inline const char* whyText(Why w) { return WHY_TEXT[static_cast<size_t>(w)]; }
 
 // Одна сессия с узлом. Время — двух видов: mono — монотонные секунды
@@ -191,6 +198,20 @@ public:
         const auto res = j.find("result");
         if (id != j.end() && id->is_number_integer() && res != j.end()) return answer(id->get<int64_t>(), *res, mono);
         return notice(j, wall, mono);
+    }
+
+    // Каждый пришедший кусок кадра (любой): мера потока за текущую секунду (mono).
+    [[nodiscard]] Why traffic(size_t bytes, int64_t mono) {
+        if (mono != second_) {
+            second_ = mono;
+            chunks_ = 0;
+            bytes_ = 0;
+        }
+        ++chunks_;
+        const auto room = static_cast<size_t>(FLOOD_BYTES - bytes_);  // bytes_ не больше FLOOD_BYTES: прибавляем, только если влезает
+        if (chunks_ > FLOOD_CHUNKS || bytes > room) return Why::Flood;
+        bytes_ += static_cast<int64_t>(bytes);
+        return Why::None;
     }
 
     // Проверка сроков — между сообщениями (mono).
@@ -262,6 +283,9 @@ private:
     int64_t aliveAt_;         // mono: подтверждение подписки или последний свежий блок
     bool readyOnce_ = false;
     uint64_t blocks_ = 0;
+    int64_t second_ = -1;     // секунда (mono), за которую считается поток
+    int64_t chunks_ = 0;
+    int64_t bytes_ = 0;
     bool chainOk_ = false;
     std::string sub_;
     std::string note_;

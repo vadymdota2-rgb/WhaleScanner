@@ -58,6 +58,8 @@ static void limits() {
     CHECK(MAX_SUB_ID == 128);
     CHECK(WAIT_MAX_SEC == 30);
     CHECK(DRAIN_MAX == 256);
+    CHECK(FLOOD_CHUNKS == 500);
+    CHECK(FLOOD_BYTES == 1048576);
     CHECK(ID_CHAIN == 1 && ID_SUB == 2);
     CHECK(ASK_CHAIN.find(R"("id":1,)") != std::string_view::npos && ASK_SUB.find(R"("id":2,)") != std::string_view::npos);
 }
@@ -172,12 +174,14 @@ static void frames() {
 static void texts() {
     CHECK(std::string(whyText(Why::None)).empty());
     const std::vector<Why> all = {Why::Rejected, Why::WrongChain, Why::Silent, Why::Stale, Why::Lagging,
-                                  Why::Future, Why::Jump, Why::TooBig, Why::Closed};
+                                  Why::Future, Why::Jump, Why::TooBig, Why::Flood, Why::Closed};
     for (size_t i = 0; i < all.size(); ++i) {
         CHECK(!std::string(whyText(all[i])).empty());
         for (size_t k = 0; k < i; ++k) CHECK(std::string(whyText(all[i])) != whyText(all[k]));
     }
     CHECK(std::string(whyText(Why::Jump)) == "невозможный номер блока");
+    CHECK(std::string(whyText(Why::Flood)) == "поток без меры");
+    CHECK(std::string(whyText(Why::Closed)) == "соединение закрыто");
     CHECK(WHY_TEXT.size() == all.size() + 1);  // по строке на каждую причину и пустая для None
 }
 
@@ -372,6 +376,26 @@ static void twoClocks() {
     CHECK(j2.onMessage(head("0xs1", 1001 + JUMP_BASE + JUMP_PER_SEC * 10, wall), wall, 500) == Why::Jump);
 }
 
+// Мера потока: куски кадров и байты за одну секунду (mono), любые.
+static void flood() {
+    Session s(0, 0, 0);
+    for (int64_t i = 0; i < FLOOD_CHUNKS; ++i) CHECK(s.traffic(10, 7) == Why::None);
+    CHECK(s.traffic(10, 7) == Why::Flood);                     // 501-й кусок за секунду
+    CHECK(s.traffic(10, 8) == Why::None);                      // новая секунда — счёт заново
+    Session b(0, 0, 0);
+    CHECK(b.traffic(FLOOD_BYTES - 1, 3) == Why::None);
+    CHECK(b.traffic(1, 3) == Why::None);                       // ровно мегабайт — можно
+    CHECK(b.traffic(1, 3) == Why::Flood);                      // байт сверху — нет
+    CHECK(b.traffic(FLOOD_BYTES, 2) == Why::None);             // часы «назад» — тоже другая секунда
+    Session h(0, 0, 0);
+    CHECK(h.traffic(SIZE_MAX, 1) == Why::Flood);               // огромный кусок — без переполнения
+    CHECK(h.traffic(0, 2) == Why::None);
+    Session z(0, 0, 0);
+    CHECK(z.traffic(0, 0) == Why::None);                       // секунда 0 — тоже секунда (не «ещё не было»)
+    for (int64_t i = 1; i < FLOOD_CHUNKS; ++i) CHECK(z.traffic(0, 0) == Why::None);
+    CHECK(z.traffic(0, 0) == Why::Flood);
+}
+
 // Случайные сообщения: из настоящих — порча байтов, обрезка, склейка.
 // Никаких исключений; лучший номер не убывает; принятый блок — только свежий.
 static void props() {
@@ -413,6 +437,7 @@ int main() {
     clocks();
     stale();
     twoClocks();
+    flood();
     props();
     if (g_fail) {
         std::cerr << "ws_heads: провалов " << g_fail << std::endl;

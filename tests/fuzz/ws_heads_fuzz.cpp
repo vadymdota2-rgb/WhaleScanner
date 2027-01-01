@@ -52,6 +52,7 @@ void session(std::string_view data) {
     size_t i = 0;
     while (i < data.size()) {
         const size_t j = std::min(data.find('\n', i), data.size());
+        (void)s.traffic(j - i, t + static_cast<int64_t>(i % 3));  // мера потока — без переполнения на любом входе
         const uint64_t before = s.blocks();
         const wsheads::Why w = s.onMessage(data.substr(i, j - i), t + static_cast<int64_t>(i % 30), t + static_cast<int64_t>(i % 30));
         require(s.top() >= top, "лучший номер не убывает");

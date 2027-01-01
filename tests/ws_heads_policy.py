@@ -41,11 +41,15 @@ class Policy(unittest.TestCase):
     def test_test_root_only_in_test_build(self) -> None:
         src = read("ws_heads.cpp")
         blocks = re.findall(r"#ifdef WS_HEADS_TEST\n(.*?)#endif", src, flags=re.S)
-        self.assertEqual(len(blocks), 1)
-        self.assertIn("WS_HEADS_TEST_CA", blocks[0])
+        # Корень проверки, подмена сбоя и обе точки сбоя — только в сборке проверки.
+        self.assertEqual(len(blocks), 4)
+        self.assertTrue(any("WS_HEADS_TEST_CA" in b for b in blocks))
+        self.assertTrue(any("WS_HEADS_TEST_FAULT" in b for b in blocks))
         outside = re.sub(r"#ifdef WS_HEADS_TEST\n.*?#endif", "", src, flags=re.S)
-        self.assertNotIn("WS_HEADS_TEST_CA", outside)
+        self.assertNotIn("WS_HEADS_TEST", outside)
         self.assertNotIn("CURLOPT_CAINFO", outside)
+        self.assertNotIn("testFault", outside)
+        self.assertNotRegex(code(outside), r"\bthrow\b[^;]", "в боте модуль сам ничего не бросает")
         for f in ("build.sh", ".github/workflows/tests.yml", "tests/run.sh"):
             for ln in read(f).split("\n"):
                 if "whale_bot" in ln or "./*.cpp" in ln:
@@ -85,12 +89,29 @@ class Policy(unittest.TestCase):
 
     def test_contract_with_main(self) -> None:
         h = code(read("ws_heads.h"))
-        funcs = re.findall(r"^\s*[\w:<>]+\s+(\w+)\(\);", h, flags=re.M)
+        funcs = re.findall(r"^\s*[\w:<>]+\s+(\w+)\(\)(?: noexcept)?;", h, flags=re.M)
         self.assertEqual(sorted(funcs), sorted(["startWsBsc", "stopWsBsc", "wsHeadsOk", "wsHeadsLatest", "wsHeadsActiveLabel"]))
         main = read("main.cpp")
         self.assertIn('#include "ws_heads.h"', main)
         self.assertNotIn("ws_heads_logic.h", main)
         self.assertNotIn("wsheads::", main)
+
+    def test_never_kills_the_bot(self) -> None:
+        # Сбой внутри модуля не выходит наружу: иначе std::terminate уронил бы
+        # весь бот. Сессия — под catch (...), запуск — noexcept с catch (...),
+        # соединение и «живой узел» закрываются при любом выходе (RAII).
+        src = code(read("ws_heads.cpp"))
+        loop = src.split("void loop() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("catch (...)", loop)
+        self.assertLess(loop.index("try {"), loop.index("session(url"))
+        start = src.split("void startWsBsc() noexcept {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("startThread();", start)
+        self.assertIn("catch (...)", start)
+        self.assertIn("void startWsBsc() noexcept;", code(read("ws_heads.h")))
+        self.assertIn("using Handle = std::unique_ptr<CURL, decltype(&curl_easy_cleanup)>;", src)
+        self.assertEqual(src.count("curl_easy_cleanup"), 2, "соединение закрывает только Handle")
+        self.assertIn("const NotLive guard;", src)
+        self.assertIn("curl_easy_setopt(c, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);", src)
 
     def test_clocks(self) -> None:
         # Настенные часы — только чтобы сравнить с меткой блока: сроки и паузы —

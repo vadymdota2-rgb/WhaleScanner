@@ -12,7 +12,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <ctime>
+#include <exception>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -47,6 +49,33 @@ int64_t monoSec() {
     return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+#ifdef WS_HEADS_TEST
+// Только в сборке живой проверки: WS_HEADS_TEST_FAULT=session — первая
+// сессия с блоком бросает исключение; =thread — поток «не создаётся».
+// В боте этого кода нет.
+bool testFault(std::string_view where) {
+    static std::atomic<bool> once{false};
+    const char* f = std::getenv("WS_HEADS_TEST_FAULT");  // NOLINT(concurrency-mt-unsafe)
+    return f != nullptr && where == f && !once.exchange(true);
+}
+#endif
+
+// Пойманное исключение — в журнал: «[WS] <prefix>: <текст> — <tail>». Без
+// выделения памяти (в обработчике сбоя её может не быть) и без управляющих
+// знаков. Вызывать только внутри catch.
+void logFault(const char* prefix, const char* tail) noexcept {
+    const char* what = "не std::exception";
+    try {
+        throw;
+    } catch (const std::exception& e) {
+        what = e.what();
+    } catch (...) {  // NOLINT(bugprone-empty-catch): текст уже задан выше
+    }
+    std::cerr << "[WS] " << prefix << ": ";
+    for (const char* p = what; *p != '\0'; ++p) std::cerr << (static_cast<unsigned char>(*p) < 0x20U ? '?' : *p);
+    std::cerr << " — " << tail << std::endl;
+}
+
 // Пока идёт соединение (до HANDSHAKE_SEC), остановка бота его прерывает.
 int onProgress(void* /*user*/, curl_off_t /*dlTotal*/, curl_off_t /*dlNow*/, curl_off_t /*ulTotal*/, curl_off_t /*ulNow*/) {
     return g_stop.load(std::memory_order_relaxed) ? 1 : 0;
@@ -70,7 +99,8 @@ bool sendText(CURL* c, std::string_view text) {
 
 // То, что узел уже прислал, — в правила. PING libcurl отвечает сам. Не
 // больше DRAIN_MAX кусков за раз: узел, который шлёт без пауз, не отнимет у
-// потока сроки (молчание, нет блоков) и остановку.
+// потока сроки (молчание, нет блоков) и остановку. Каждый кусок — в меру
+// потока (Session::traffic): поток без меры — другой узел.
 wsheads::Why drain(CURL* c, wsheads::Assembler& asm_, wsheads::Session& s) {
     std::array<char, size_t{16} << 10U> buf{};  // 16 КБ за раз
     for (int i = 0; i < wsheads::DRAIN_MAX; ++i) {
@@ -79,6 +109,7 @@ wsheads::Why drain(CURL* c, wsheads::Assembler& asm_, wsheads::Session& s) {
         const CURLcode rc = curl_ws_recv(c, buf.data(), buf.size(), &n, &meta);
         if (rc == CURLE_AGAIN) return wsheads::Why::None;
         if (rc != CURLE_OK || meta == nullptr || (meta->flags & CURLWS_CLOSE) != 0) return wsheads::Why::Closed;
+        if (const auto why = s.traffic(n, monoSec()); why != wsheads::Why::None) return why;
         // Двоичное и служебное (PONG) сборщик пропускает: text у них ложно.
         const bool text = (meta->flags & CURLWS_TEXT) != 0;
         const bool cont = (meta->flags & CURLWS_CONT) != 0;
@@ -105,12 +136,25 @@ void publish(const wsheads::Session& s, uint64_t& seen) {
     g_live.store(true, std::memory_order_relaxed);
 }
 
+// Соединение закрывается и «живого узла» нет при любом выходе из сессии —
+// и при исключении посреди неё.
+using Handle = std::unique_ptr<CURL, decltype(&curl_easy_cleanup)>;
+struct NotLive {
+    NotLive() = default;
+    NotLive(const NotLive&) = delete;
+    NotLive& operator=(const NotLive&) = delete;
+    NotLive(NotLive&&) = delete;
+    NotLive& operator=(NotLive&&) = delete;
+    ~NotLive() { g_live.store(false, std::memory_order_relaxed); }
+};
+
 // Одна сессия с узлом; ответ — сколько свежих блоков за неё пришло.
 uint64_t session(const std::string& url, size_t idx) {
     const std::string host = wsheads::hostOf(url);
     // curl_easy_init мог не выделить память — тогда все вызовы ниже с nullptr
     // отвечают «плохой аргумент», и сессия кончается как «нет соединения».
-    CURL* c = curl_easy_init();
+    const Handle h(curl_easy_init(), curl_easy_cleanup);
+    CURL* c = h.get();
     curl_easy_setopt(c, CURLOPT_URL, url.c_str());
     curl_easy_setopt(c, CURLOPT_CONNECT_ONLY, 2L);       // 2 — WebSocket: рукопожатие делает libcurl
     curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "wss");   // только шифрованный WebSocket, без перенаправлений
@@ -121,6 +165,7 @@ uint64_t session(const std::string& url, size_t idx) {
     curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 1L);
     curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 2L);
+    curl_easy_setopt(c, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);  // не ниже TLS 1.2
     curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, onProgress);
 #ifdef WS_HEADS_TEST
@@ -131,13 +176,13 @@ uint64_t session(const std::string& url, size_t idx) {
     const CURLcode rc = curl_easy_perform(c);
     if (rc != CURLE_OK) {
         std::cerr << "[WS] " << host << ": нет соединения — " << curl_easy_strerror(rc) << std::endl;
-        curl_easy_cleanup(c);
         return 0;
     }
     {
         const std::lock_guard<std::mutex> l(g_mu);
         g_active = idx;
     }
+    const NotLive guard;
     wsheads::Session s(monoSec(), g_head.load(std::memory_order_relaxed), g_headAt.load(std::memory_order_relaxed));
     wsheads::Assembler asm_;
     wsheads::Why why = wsheads::Why::Closed;
@@ -148,12 +193,13 @@ uint64_t session(const std::string& url, size_t idx) {
         while (why == wsheads::Why::None && !g_stop.load(std::memory_order_relaxed)) {
             why = drain(c, asm_, s);
             publish(s, seen);
+#ifdef WS_HEADS_TEST
+            if (s.blocks() > 0 && testFault("session")) throw std::runtime_error("сбой для проверки\nподделка");
+#endif
             if (why == wsheads::Why::None) why = s.onTick(monoSec());
             if (why == wsheads::Why::None) waitData(c, POLL_MS);
         }
     }
-    g_live.store(false, std::memory_order_relaxed);
-    curl_easy_cleanup(c);
     if (why != wsheads::Why::None) {
         std::cerr << "[WS] " << host << ": " << wsheads::whyText(why)
                   << (s.note().empty() ? "" : " — " + s.note()) << ", блоков за сессию " << s.blocks() << std::endl;
@@ -161,26 +207,34 @@ uint64_t session(const std::string& url, size_t idx) {
     return s.blocks();
 }
 
+// Поток модуля. Никакой сбой внутри (нехватка памяти, исключение
+// библиотеки) не выходит наружу: иначе std::terminate уронил бы весь бот —
+// алерты и оплату. Сбой — неудачная сессия: пауза и следующий узел.
 void loop() {
     int fails = 0;
     size_t next = 0;
+    size_t n = 1;
     while (!g_stop.load(std::memory_order_relaxed)) {
-        const auto [url, n] = [&] {
-            const std::lock_guard<std::mutex> l(g_mu);
-            return std::pair{g_urls[next % g_urls.size()], g_urls.size()};
-        }();
-        const size_t idx = next % n;
-        fails = wsheads::failsAfter(fails, session(url, idx));
-        next = idx + 1;
+        uint64_t blocks = 0;
+        try {
+            const auto [url, count] = [&] {
+                const std::lock_guard<std::mutex> l(g_mu);
+                return std::pair{g_urls[next % g_urls.size()], g_urls.size()};
+            }();
+            n = count;
+            blocks = session(url, next % n);
+        } catch (...) {
+            logFault("сбой в сессии", "дальше по кругу");
+        }
+        fails = wsheads::failsAfter(fails, blocks);
+        next = next % n + 1;
         const int wait = wsheads::waitSec(fails, n);
         for (int i = 0; i < wait * 1000 / POLL_MS && !g_stop.load(std::memory_order_relaxed); ++i)
             std::this_thread::sleep_for(std::chrono::milliseconds(POLL_MS));
     }
 }
 
-}  // namespace
-
-void startWsBsc() {
+void startThread() {
     if (g_thread.joinable()) return;
     const char* env = std::getenv("WHALE_WS_URL");  // NOLINT(concurrency-mt-unsafe): окружение не меняется
     if (env != nullptr && *env == '\0') {
@@ -202,7 +256,22 @@ void startWsBsc() {
     for (const auto& u : list.ok) std::cout << " " << wsheads::hostOf(u);
     std::cout << std::endl;
     g_stop.store(false, std::memory_order_relaxed);
+#ifdef WS_HEADS_TEST
+    if (testFault("thread")) throw 42;  // и не std::exception: чужой код может бросить что угодно
+#endif
     g_thread = std::thread(loop);
+}
+
+}  // namespace
+
+// Не запустился поток (нет памяти, предел потоков) — бот живёт дальше и
+// берёт номер блока по HTTP.
+void startWsBsc() noexcept {
+    try {
+        startThread();
+    } catch (...) {
+        logFault("поток не запущен", "номер блока по HTTP");
+    }
 }
 
 void stopWsBsc() {
