@@ -41,7 +41,7 @@ std::mutex g_mu;                       // список узлов, номер н
 std::vector<std::string> g_urls;
 size_t g_active = SIZE_MAX;
 std::string g_lastFail;                // «узел: причина» — для /stats (пусто — отказов не было)
-int64_t g_lastFailAt = 0;              // mono
+int64_t g_lastFailAt;                  // mono; пишется вместе с g_lastFail
 
 wsheads::LogGate g_gate;               // только поток модуля
 

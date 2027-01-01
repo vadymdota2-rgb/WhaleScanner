@@ -620,6 +620,8 @@ class Live(unittest.TestCase):
             self.assertGreaterEqual(len(node.conns), 2)
             self.assertLessEqual(len(node.conns), 3, f"{len(node.conns)} попыток за 4,5 с")
             # Тот же узел, та же причина — в журнал один раз (дальше — раз в 10 минут с числом).
+            why = "узел отказал — Too Many Requests" if script is refuses else "нет соединения — "
+            self.assertIn(f"@fail 127.0.0.1:{node.port}: {why}", log)   # последний отказ — для /stats
             lines = [ln for ln in log.splitlines() if ln.startswith(f"[WS] 127.0.0.1:{node.port}: ")]
             self.assertTrue(lines)
             self.assertEqual(len(lines), len(set(lines)), log)
