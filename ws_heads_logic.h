@@ -334,8 +334,16 @@ private:
         const auto num = field(*head, "number");
         const auto ts = field(*head, "timestamp");
         if (!num || !ts || *num <= 0) return Why::None;
-        if (*ts > wall + FUTURE_SEC) return Why::Future;
-        if (wall - *ts > LAG_SEC) return Why::Lagging;
+        // На сколько — в журнал: оба узла «отстают» на одно и то же — значит,
+        // сбились часы сервера, а не узлы.
+        if (*ts > wall + FUTURE_SEC) {
+            note_ = "впереди часов сервера на " + std::to_string(*ts - wall) + " с";
+            return Why::Future;
+        }
+        if (wall - *ts > LAG_SEC) {
+            note_ = "на " + std::to_string(wall - *ts) + " с";
+            return Why::Lagging;
+        }
         if (top_ > 0 && *num > top_ + JUMP_BASE + JUMP_PER_SEC * std::max<int64_t>(0, mono - topAt_)) return Why::Jump;
         ++blocks_;
         aliveAt_ = mono;

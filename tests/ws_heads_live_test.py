@@ -503,7 +503,7 @@ class Live(unittest.TestCase):
             for n in nodes:
                 n.close()
         self.assertIn("невозможный номер блока", log)
-        self.assertIn("узел отстал", log)
+        self.assertRegex(log, r"узел отстал — на 36\d\d с, блоков не было")   # на сколько — видно в журнале
         # Уходя с узла — кадр закрытия с кодом 1000 (RFC 6455).
         self.assertEqual(nodes[0].got(0).closes, [b"\x03\xe8"])
         self.assertEqual(nodes[1].got(0).closes, [b"\x03\xe8"])

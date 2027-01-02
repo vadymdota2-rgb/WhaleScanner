@@ -287,10 +287,12 @@ static void clocks() {
     Session f = ready(t);
     CHECK(f.onMessage(head("0xs1", 10, t + FUTURE_SEC), t, t) == Why::None && f.blocks() == 1);
     CHECK(f.onMessage(head("0xs1", 11, t + FUTURE_SEC + 1), t, t) == Why::Future);
+    CHECK(f.note() == "впереди часов сервера на 121 с");  // на сколько — в журнал
     // Отставание: LAG_SEC — ещё свежий, дальше — узел отстал.
     Session l = ready(t);
     CHECK(l.onMessage(head("0xs1", 10, t - LAG_SEC), t, t) == Why::None && l.blocks() == 1);
     CHECK(l.onMessage(head("0xs1", 11, t - LAG_SEC - 1), t, t) == Why::Lagging);
+    CHECK(l.note() == "на 11 с");
     // Скачок номера от лучшего известного: JUMP_BASE + JUMP_PER_SEC в секунду.
     Session j = ready(t, 1000, t - 10);
     CHECK(j.onMessage(head("0xs1", 1000 + JUMP_BASE + JUMP_PER_SEC * 10, t), t, t) == Why::None);
