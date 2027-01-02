@@ -19,8 +19,8 @@ systemctl show whalescanner -p ActiveEnterTimestamp -p NRestarts -p Result
 P=$(pgrep -o -x whale_bot); echo "pid=$P"; pgrep -c -x whale_bot     # один процесс
 ```
 
-Ожидаю: в журнале git есть коммит `ws_heads: строка «блоки идут»…` или
-новее; бот собран позже этого коммита; `NRestarts` не растёт.
+Ожидаю: в журнале git есть коммит `ws_heads: в журнале — на сколько узел
+отстал…` или новее; бот собран позже этого коммита; `NRestarts` не растёт.
 
 ## 2. Журнал модуля
 
