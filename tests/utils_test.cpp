@@ -141,9 +141,11 @@ static void hex() {
     CHECK(hexToLL("0", v) && v == 0);
     CHECK(hexToLL("0x7fffffffffffffff", v) && v == LLONG_MAX);
     CHECK(hexToLL("00000000000000000000000000000001", v) && v == 1);  // длинные нули — не переполнение
+    CHECK(hexToLL("0a", v) && v == 10);                            // «0» без «x» — цифра, не приставка
+    CHECK(hexToLL("00", v) && v == 0);
     v = 7;
     for (const char* bad : {"", "0x", "0X", "x1", "0x-1", "-1", "+1", "0x+1", "0xg", "g", " 1", "1 ", "0x1 ",
-                            "0x8000000000000000", "0xffffffffffffffffff", "0x0x1", "1.5"}) {
+                            "0x8000000000000000", "0xffffffffffffffffff", "0x0x1", "1.5", "1x1", "1X1"}) {  // «x» не на втором месте после «0» — не приставка
         CHECK(!hexToLL(bad, v));
         CHECK(v == 7);                                             // при отказе out не тронут
     }
@@ -159,6 +161,7 @@ static void addresses() {
     CHECK(!isValidAddress("1x" + std::string(40, 'a')));
     CHECK(!isValidAddress("0y" + std::string(40, 'a')));
     CHECK(!isValidAddress("0x" + std::string(39, 'a') + "g"));
+    CHECK(!isValidAddress("0xg" + std::string(39, 'a')));           // первый знак после «0x» тоже проверяется
     CHECK(!isValidAddress("0x" + std::string(39, 'a') + "/"));     // соседи цифр и букв
     CHECK(!isValidAddress("0x" + std::string(39, 'a') + ":"));
     CHECK(!isValidAddress("0x" + std::string(39, 'a') + "@"));

@@ -33,7 +33,26 @@ mutants = _m.mutants
 SRC = "utils.cpp"
 CXX = os.environ.get("CXX", "g++")
 
-EQUIV: dict[tuple[str, str], str] = {}
+END = "s[size()] — нулевой знак строки: не пробел, не 0xA0 и не продолжение буквы — тот же итог"
+RESERVE = "запас места заранее: на результат не влияет"
+EQUIV: dict[tuple[str, str], str] = {
+    ("if (c == 0xC2U && i + 1 < s.size() && static_cast<unsigned char>(s[i + 1]) == 0xA0U) return 2;", " < → <= @23"): END,
+    ("if (s.size() <= maxLen) return s;", " <= → < @12"): END + " (длина ровно maxLen — вся строка)",
+    ("while (a < s.size()) {", " < → <= @8"): END,
+    ("r.reserve(s.size() + 16);", "16→17@21"): RESERVE,
+    ("out.reserve(s.size() + s.size() / 3);", "3→4@34"): RESERVE,
+    ("std::array<char, 400> buf{};", "400→401@17"): "буфер и так больше самого длинного числа (309 цифр)",
+    ("if (v.size() >= 2 && v[0] == '0' && (v[1] == 'x' || v[1] == 'X')) v.remove_prefix(2);", " >= → > @12"):
+        "«0x» без цифр: без снятия приставки остаётся «0x» — «x» не цифра, тот же отказ",
+    ("if (v.size() >= 2 && v[0] == '0' && (v[1] == 'x' || v[1] == 'X')) v.remove_prefix(2);", "2→3@16"):
+        "то же: «0x» без цифр — отказ и со снятой приставкой, и без",
+    ("// from_chars принял бы и знак «-»: номер блока отрицательным не бывает. ⏎ if (v.empty() || !std::all_of(v.begin(), v.end(), isHex)) return false; ⏎ long long r = 0;", "0→1@14"):
+        "начальное значение перезаписывает from_chars, а при отказе r не читается",
+    ("const bool neg = nanos < 0;", " < → <= @22"): "ноль — «$0» без знака по ветке нуля, знак не читается",
+    ("const bool neg = nanos < 0;", "0→1@25"): "то же: nanos < 1 отличается от nanos < 0 только нулём",
+    ("return signOf(pct < 0, withPlus) + num + \"%\";", " < → <= @17"):
+        "сюда ноль не доходит (ветка нуля выше): pct < 0 и pct <= 0 совпадают",
+}
 
 
 def build_and_run(work: str) -> str:
