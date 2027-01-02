@@ -1637,8 +1637,9 @@ bool processBlock(long long bn) {
     if (block.is_null()||!block.is_object()||!block.contains("transactions")||!block["transactions"].is_array()) return false;
     std::string ph=block.value("parentHash",""), ep=getLastBlockHash();
     long long blockTs = 0;
-    if (block.contains("timestamp") && block["timestamp"].is_string())
-        hexToLL(block["timestamp"].get<std::string>(), blockTs);
+    // Метка не разобралась — 0, как без метки (что ставить вместо неё — при ревизии main.cpp).
+    if (block.contains("timestamp") && block["timestamp"].is_string() && !hexToLL(block["timestamp"].get<std::string>(), blockTs))
+        blockTs = 0;
     if (!ep.empty()&&ph!=ep&&bn>1) {
         g_stats.reorg_verifications.fetch_add(1); std::cerr << "[REORG?] Mismatch at " << bn << ", verifying..." << std::endl;
         size_t ai=(rpcIndex.load(std::memory_order_relaxed)+1)%RPC_ENDPOINTS.size();

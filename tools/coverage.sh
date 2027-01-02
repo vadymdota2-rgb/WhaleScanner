@@ -2,7 +2,8 @@
 # © 2026 Wallet Tracker. Все права защищены — см. LICENSE.
 # Покрытие тестами: 100 % строк, ветвлений, функций и областей у файлов
 # оплаты (premium.cpp, premium_logic.h — tests/premium_test.cpp) и у правил
-# узла WebSocket (ws_heads_logic.h — tests/ws_heads_test.cpp). clang +
+# узла WebSocket (ws_heads_logic.h — tests/ws_heads_test.cpp) и у общих
+# мелочей бота (utils.cpp — tests/utils_test.cpp). clang +
 # llvm-cov — ветвления считаются по исходнику, без скрытых веток исключений,
 # которые добавляет gcov. Ниже 100 % по любой мере — выход 1 и список
 # непокрытого. Соединение ws_heads.cpp — tools/coverage-ws-heads.sh (живая
@@ -57,4 +58,5 @@ PY
 
 cover premium premium.cpp,premium_logic.h tests/premium_test.cpp premium.cpp utils.cpp ru.cpp translations.cpp
 cover ws_heads ws_heads_logic.h tests/ws_heads_test.cpp
+cover utils utils.cpp tests/utils_test.cpp utils.cpp
 echo "покрытие: 100 % строк, ветвлений, функций и областей"

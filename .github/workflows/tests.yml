@@ -65,6 +65,22 @@ jobs:
       - name: Мутационная проверка оплаты (все порчи кода убиты)
         run: python3 tools/mutate.py
 
+  # Общие мелочи бота (utils.cpp, docs/utils.md): каждая порча кода убита
+  # тестами tests/utils_test.cpp.
+  utils-mutation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Зависимости
+        run: sudo apt-get update -q && sudo apt-get install -yq libsqlite3-dev
+      - name: Мутационная проверка utils (все порчи кода убиты)
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 tools/mutate-utils.py
+
   # Номер блока по WebSocket (ws_heads, docs/ws-heads.md) — вживую: настоящий
   # libcurl с WebSocket против узлов-обманщиков на 127.0.0.1. Такой libcurl —
   # в Debian 13, как на сервере (в Ubuntu 24.04 WebSocket выключен). Там же —
@@ -113,11 +129,11 @@ jobs:
           pipx run ruff==0.15.8 check --target-version py310
           --select E,F,W,B,UP,SIM,PL,RUF,S,BLE,I
           --ignore E501,PLR2004,RUF001,RUF002,RUF003,S310,S603,S607,PLR0911,PLR0912,PLR0913,PLR0915,PLR0917
-          tests/ws_heads_live_test.py tests/ws_heads_policy.py tools/mutate-ws-heads.py
+          tests/ws_heads_live_test.py tests/ws_heads_policy.py tools/mutate-ws-heads.py tools/mutate-utils.py
       - name: Строгие типы (mypy --strict)
         run: >-
           pipx run mypy==1.11.2 --strict --python-version 3.10
-          tests/ws_heads_live_test.py tests/ws_heads_policy.py tools/mutate-ws-heads.py
+          tests/ws_heads_live_test.py tests/ws_heads_policy.py tools/mutate-ws-heads.py tools/mutate-utils.py
 
   ws-heads-mutation:
     runs-on: ubuntu-latest

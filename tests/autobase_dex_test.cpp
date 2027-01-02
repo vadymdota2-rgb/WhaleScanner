@@ -145,7 +145,7 @@ int main() {
     long long from = 0, to = 0;
     bool down = false;
     g_node = [&](const std::string& m, const json& p) -> json {
-        const auto n = [](const json& x) { long long r = 0; hexToLL(x.get<std::string>(), r); return r; };
+        const auto n = [](const json& x) { long long r = 0; return hexToLL(x.get<std::string>(), r) ? r : 0; };
         std::ostringstream o; o << "0x" << std::hex << head;
         if (m == "eth_blockNumber") return o.str();
         if (m == "eth_getCode") return p[0] == user(3) ? "0x60" : p[0] == user(1) ? "0xef0100aa" : "0x";  // 1 — с расширением EIP-7702

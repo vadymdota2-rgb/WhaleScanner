@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Проверки бота, которым не нужна сеть: транзакции базы биткоина, кнопки по
-# типу чата, оплата Премиума, номер блока по WebSocket (ws_heads) и
+# типу чата, оплата Премиума, номер блока по WebSocket (ws_heads), общие
+# мелочи бота (utils) и
 # автокопирование. Журнал бота во время
 # проверки — в файл: на экран он выходит, только если проверка провалилась.
 #
@@ -42,6 +43,7 @@ run autobase_dex_test
 g++ "${STRICT[@]}" -I. -fsyntax-only premium.cpp
 g++ "${STRICT[@]}" -I. -fsyntax-only safe_http.cpp
 g++ "${STRICT[@]}" -I. -fsyntax-only ws_heads.cpp
+g++ "${STRICT[@]}" -I. -fsyntax-only utils.cpp
 g++ "${STRICT[@]}" -I. -DWS_HEADS_TEST -fsyntax-only ws_heads.cpp
 # И clang со всеми предупреждениями сразу (-Weverything), кроме тех, что про
 # совместимость с C++98, выравнивание и макросы curl. json.hpp — системным
@@ -50,18 +52,20 @@ g++ "${STRICT[@]}" -I. -DWS_HEADS_TEST -fsyntax-only ws_heads.cpp
 if command -v clang++ >/dev/null; then
     mkdir -p "$out/every"
     cp premium.cpp premium.h premium_logic.h safe_http.cpp safe_http.h utils.h telegram.h ru.h lifecycle.h \
-        ws_heads.cpp ws_heads.h ws_heads_logic.h "$out/every/"
-    for f in premium.cpp safe_http.cpp ws_heads.cpp; do
+        ws_heads.cpp ws_heads.h ws_heads_logic.h utils.cpp "$out/every/"
+    for f in premium.cpp safe_http.cpp ws_heads.cpp utils.cpp; do
         clang++ -std=c++20 -Weverything -Werror -Wno-c++98-compat -Wno-c++98-compat-pedantic -Wno-padded \
             -Wno-unsafe-buffer-usage -Wno-exit-time-destructors -Wno-global-constructors -Wno-disabled-macro-expansion \
             -isystem . -I"$out/every" -fsyntax-only "$out/every/$f"
     done
 fi
-echo "premium, ws_heads: строгая сборка — без замечаний"
+echo "premium, ws_heads, utils: строгая сборка — без замечаний"
 "$CXX" "${FLAGS[@]}" tests/premium_test.cpp premium.cpp utils.cpp ru.cpp translations.cpp -lsqlite3 -o "$out/premium_test"
 run premium_test
 "$CXX" "${FLAGS[@]}" tests/ws_heads_test.cpp -o "$out/ws_heads_test"
 run ws_heads_test
+"$CXX" "${FLAGS[@]}" tests/utils_test.cpp utils.cpp -lsqlite3 -o "$out/utils_test"
+run utils_test
 python3 tests/ws_heads_policy.py
 # Вживую — с узлами-обманщиками; без libcurl с WebSocket — пропуск (в CI —
 # Debian 13, как на сервере, и там обязательно).
@@ -84,12 +88,12 @@ python3 tests/autotrade_fuzz_test.py
 
 [ -n "${FULL:-}" ] || exit 0
 
-clang-tidy --quiet premium.cpp safe_http.cpp ws_heads.cpp -- -std=c++20 -I. >"$out/tidy.log" 2>&1 || {
+clang-tidy --quiet premium.cpp safe_http.cpp ws_heads.cpp utils.cpp -- -std=c++20 -I. >"$out/tidy.log" 2>&1 || {
     cat "$out/tidy.log"
     echo "ПРОВАЛ: clang-tidy" >&2
     exit 1
 }
-echo "premium, ws_heads: clang-tidy — без замечаний"
+echo "premium, ws_heads, utils: clang-tidy — без замечаний"
 
 mkdir -p "$out/corpus"
 cp tests/fuzz/corpus/* "$out/corpus/"
@@ -112,6 +116,17 @@ if ! "$out/ws_heads_fuzz" -max_total_time="${FUZZ_SECONDS:-20}" -artifact_prefix
     exit 1
 fi
 grep -E "^Done [0-9]+ runs" "$out/ws_fuzz.log" | sed 's/^/ws_heads: фаззинг — /'
+
+mkdir -p "$out/utils_corpus"
+cp tests/fuzz/utils_corpus/* "$out/utils_corpus/"
+clang++ -std=c++20 -g -O1 -I. -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all \
+    tests/fuzz/utils_fuzz.cpp utils.cpp -lsqlite3 -o "$out/utils_fuzz"
+if ! "$out/utils_fuzz" -max_total_time="${FUZZ_SECONDS:-20}" -artifact_prefix="$out/" "$out/utils_corpus" >"$out/utils_fuzz.log" 2>&1; then
+    tail -n 40 "$out/utils_fuzz.log"
+    echo "ПРОВАЛ: фаззинг utils (вход для повтора — crash-* выше)" >&2
+    exit 1
+fi
+grep -E "^Done [0-9]+ runs" "$out/utils_fuzz.log" | sed 's/^/utils: фаззинг — /'
 
 bash tools/coverage.sh | tail -n 1
 

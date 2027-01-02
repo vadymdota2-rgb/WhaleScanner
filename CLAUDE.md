@@ -40,4 +40,5 @@ Telegram-бот Wallet Tracker на C++ (алерты по кошелькам, �
 (устройство автоторговли), `docs/check-autotrade-server.md` (проверка на сервере),
 `docs/check-btc-server.md` (сканер биткоина на сервере),
 `docs/ws-heads.md` (номер блока BSC по WebSocket; проверка на сервере — `docs/check-ws-server.md`),
-`docs/bsccopy.md` (копирование спота на BSC: `tools/bsccopy_*.py`, отдельная служба).
+`docs/bsccopy.md` (копирование спота на BSC: `tools/bsccopy_*.py`, отдельная служба),
+`docs/utils.md` (общие мелочи бота: `utils.h`, `utils.cpp`).

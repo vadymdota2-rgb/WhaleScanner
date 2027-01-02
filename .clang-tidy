@@ -29,5 +29,5 @@ Checks: >
   -modernize-use-std-print,
   -performance-avoid-endl
 WarningsAsErrors: '*'
-HeaderFilterRegex: '(premium.*|safe_http|ws_heads.*)\.h$'
+HeaderFilterRegex: '(premium.*|safe_http|ws_heads.*|utils)\.h$'
 FormatStyle: none
